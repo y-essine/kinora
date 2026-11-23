@@ -13,11 +13,27 @@ extraction. The stream links in it stay valid for hours.
 With --audio the manifest holds only the audio, in the original language (the
 DJ plays music that way): it starts in about half the time and costs no video
 decoding.
+
+    kinora-prepare --serve
+
+A long-lived resolver for the DJ (see `serve`): it loads Python and yt-dlp once,
+then answers JSON lines on stdin with one JSON line each on stdout, handing out
+a direct HTTPS audio file (a webm/m4a the player can range-request and cache
+whole) and keeping the HLS audio manifest as the fallback. Stream links are
+never logged.
 """
-import copy
-import os
-import sys
 import time
+
+STARTED = time.time()
+
+import copy
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -55,13 +71,22 @@ BOT_CHECK = ("confirm you\u2019re not a bot", "confirm you're not a bot", "Sign 
 BOT_CHECK_HOLD = 30 * 60
 
 
-def extract(url, opts):
-    """A YoutubeDL set up as Clapper's, and the video's unprocessed info."""
+def new_ytdl(opts, youtube_only=False):
+    """A YoutubeDL set up as Clapper's. `youtube_only`: just YouTube's
+    extractor (the resolver only ever gets video ids; registering the
+    other thousand takes time for nothing)."""
     ytdl = YoutubeDL(opts, auto_init=False)
     ytdl.add_info_extractor(ClapperYoutubeIE())
-    for ie in gen_extractor_classes():
-        if ie._ENABLED and ie.ie_key() not in BLACKLIST:
-            ytdl.add_info_extractor(ie)
+    if not youtube_only:
+        for ie in gen_extractor_classes():
+            if ie._ENABLED and ie.ie_key() not in BLACKLIST:
+                ytdl.add_info_extractor(ie)
+    return ytdl
+
+
+def extract(url, opts):
+    """A YoutubeDL set up as Clapper's, and the video's unprocessed info."""
+    ytdl = new_ytdl(opts)
     return ytdl, ytdl.extract_info(url, download=False, process=False)
 
 
@@ -100,8 +125,346 @@ def checked_uris(manifest):
     return [u for u in uris if u.startswith("http")]
 
 
+def hls_manifest(ytdl, raw, out, audio):
+    """The HLS (or DASH) manifest of `raw`'s best streams, as (path, text).
+    Playlists that answer dead are dropped and the pick is made again."""
+    for _ in range(MAX_ROUNDS):
+        info = ytdl.process_ie_result(copy.deepcopy(raw), download=False)
+        if audio:
+            manifest = audio_manifest(info)
+            if manifest:
+                path = out + ".audio.m3u8"
+            elif manifest := dash.generate_manifest(info):
+                path = out + ".audio.mpd"
+                break  # DASH links are media files, not playlists: not checked
+            else:
+                sys.exit("kinora-prepare: no HLS or DASH audio")
+        elif manifest := hls.generate_manifest(info):
+            path = out + ".m3u8"
+        elif manifest := dash.generate_manifest(info):
+            path = out + ".mpd"
+            break  # DASH links are media files, not playlists: not checked
+        else:
+            sys.exit("kinora-prepare: no playable manifest")
+        uris = checked_uris(manifest)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            dead = {u for u, ok in zip(uris, pool.map(alive, uris)) if not ok}
+        if not dead:
+            break
+        print(f"kinora-prepare: {len(dead)} of {len(uris)} playlists dead, picking again",
+              file=sys.stderr)
+        before = len(raw.get("formats") or [])
+        formats = raw.get("formats") or []
+        # A dead video rendition takes its codec family with it (they fail
+        # together, and the generator would otherwise fall to tiny ones).
+        families = {(f.get("vcodec") or "")[:4] for f in formats
+                    if f.get("url") in dead and (f.get("vcodec") or "none") != "none"}
+        raw["formats"] = [
+            f for f in formats
+            if f.get("url") not in dead
+            and not (f.get("protocol") == "m3u8_native"
+                     and (f.get("vcodec") or "none")[:4] in families)]
+        if len(raw["formats"]) == before:
+            sys.exit("kinora-prepare: dead playlists, no formats left to drop")
+    else:
+        sys.exit("kinora-prepare: no working playlists")
+    return path, manifest
+
+
+# ---------------------------------------------------------------------------
+# --serve: the long-lived resolver
+# ---------------------------------------------------------------------------
+
+# Direct audio first: a plain HTTPS file (Opus when there is one) the player
+# can read in ranges, and the app can fetch whole, in parallel.
+DIRECT_FORMAT = "bestaudio[protocol=https][acodec=opus]/bestaudio[protocol=https]"
+HLS_FORMAT = ("bestaudio[protocol=m3u8_native]"
+              "/best[protocol=m3u8_native][height<=360][acodec^=mp4a.40.2]"
+              "/best[protocol=m3u8_native]")
+VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+# A link is good for hours; without an `expire` in it, count on this long.
+DEFAULT_LIFETIME = 5 * 3600
+# How many extractions are kept to pick again from (HLS after a refused file).
+KEPT_EXTRACTIONS = 6
+# Two extractions at a time at most: this is YouTube's traffic, and the
+# music being heard comes first.
+WORKERS = 2
+URL_IN_TEXT = re.compile(r"https?://\S+")
+
+
+def scrub(text):
+    """An error message without any link in it (stream links are secrets)."""
+    lines = URL_IN_TEXT.sub("<link>", str(text)).strip().splitlines()
+    return lines[-1][:300] if lines else "failed"
+
+
+def lifetime_of(url):
+    try:
+        expire = int(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["expire"][0])
+        return expire
+    except (KeyError, ValueError, IndexError):
+        return int(time.time()) + DEFAULT_LIFETIME
+
+
+def base_options(audio_format):
+    opts = dict(clapper.YTDL_OPTS)
+    opts.update(quiet=True, verbose=False, noprogress=True, no_warnings=True)
+    opts["format_sort"] = ["vcodec:" + c for c in CODECS_ORDER.split(",")] + [
+        "acodec:mp4a", "acodec:opus", "acodec:vorbis", "acodec:*"]
+    opts["format"] = audio_format
+    import shutil
+    runtimes = {r: {} for r in ("deno", "node", "bun") if shutil.which(r)}
+    if runtimes:
+        opts["js_runtimes"] = runtimes
+    return opts
+
+
+def direct_answer(info):
+    """The reply for a direct file, or None when `info` is not one."""
+    url = info.get("url")
+    if not url or info.get("protocol") not in ("https", "http"):
+        return None
+    size = info.get("filesize") or info.get("filesize_approx")
+    if not size:
+        try:
+            size = int(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["clen"][0])
+        except (KeyError, ValueError, IndexError):
+            size = None
+    headers = {k: v for k, v in (info.get("http_headers") or {}).items()
+               if isinstance(k, str) and isinstance(v, str)}
+    return {"kind": "direct", "url": url, "ext": info.get("ext") or "webm",
+            "size": int(size) if size else None,
+            "duration": info.get("duration"), "expires": lifetime_of(url),
+            "headers": headers, "format": str(info.get("format_id") or ""),
+            "acodec": info.get("acodec") or ""}
+
+
+class Resolver:
+    """Resolves video ids to streams; one per process, used from its workers."""
+
+    def __init__(self):
+        self.local = threading.local()
+        self.kept = {}  # video id -> raw extraction with its HLS formats, oldest first
+        self.lock = threading.Lock()
+
+    def anonymous_ytdl(self, light):
+        # One of each per worker: what yt-dlp learns (the player, its
+        # challenges) stays in it for the next video. `light` leaves out the
+        # HLS and DASH manifests: a direct file does not need them, and
+        # fetching them takes a request or two more.
+        name = "light" if light else "full"
+        ytdl = getattr(self.local, name, None)
+        if ytdl is None:
+            opts = base_options(DIRECT_FORMAT)
+            if light:
+                youtube = dict(opts["extractor_args"]["youtube"])
+                youtube["skip"] = list(youtube.get("skip", [])) + ["hls", "dash"]
+                opts["extractor_args"] = {**opts["extractor_args"], "youtube": youtube}
+            ytdl = new_ytdl(opts, youtube_only=True)
+            setattr(self.local, name, ytdl)
+        return ytdl
+
+    def remember(self, video, raw):
+        with self.lock:
+            self.kept.pop(video, None)
+            self.kept[video] = raw
+            while len(self.kept) > KEPT_EXTRACTIONS:
+                self.kept.pop(next(iter(self.kept)))
+
+    def extract(self, video, cookies, marker, light):
+        """(ytdl, raw, signed in): anonymous first, the account after a bot check."""
+        url = "https://www.youtube.com/watch?v=" + video
+        try:
+            held = time.time() - os.path.getmtime(marker) < BOT_CHECK_HOLD
+        except OSError:
+            held = False
+        if not (held and cookies):
+            ytdl = self.anonymous_ytdl(light)
+            try:
+                return ytdl, ytdl.extract_info(url, download=False, process=False), False
+            except Exception as e:  # noqa: BLE001  (yt-dlp raises DownloadError)
+                if not cookies or not any(s in str(e) for s in BOT_CHECK):
+                    raise
+                with open(marker, "w"):
+                    pass
+        import shutil
+        import tempfile
+        fd, copy_path = tempfile.mkstemp(suffix=".txt")
+        os.close(fd)
+        try:
+            shutil.copyfile(cookies, copy_path)
+            opts = base_options(HLS_FORMAT)
+            opts["cookiefile"] = copy_path
+            ytdl = new_ytdl(opts, youtube_only=True)
+            raw = ytdl.extract_info(url, download=False, process=False)
+        finally:
+            os.path.exists(copy_path) and os.remove(copy_path)
+        return ytdl, raw, True
+
+    def resolve(self, request):
+        video = request["video"]
+        if not VIDEO_ID.match(video):
+            raise ValueError("not a video id")
+        out = request["out"]
+        cookies = request.get("cookies") or os.environ.get("KINORA_COOKIES")
+        cookies = cookies if cookies and os.path.exists(cookies) else None
+        marker = os.path.join(os.path.dirname(os.path.abspath(out)), ".bot-check")
+        with self.lock:
+            kept = self.kept.get(video)
+        if request.get("mode") == "hls":
+            if kept:
+                # Picking again after a refused file: no new extraction.
+                ytdl, raw, signed = self.anonymous_ytdl(False), copy.deepcopy(kept), False
+            else:
+                ytdl, raw, signed = self.extract(video, cookies, marker, light=False)
+        else:
+            ytdl, raw, signed = self.extract(video, cookies, marker, light=True)
+            if not signed:
+                try:
+                    info = ytdl.process_ie_result(copy.deepcopy(raw), download=False)
+                    if answer := direct_answer(info):
+                        return answer
+                except Exception as e:  # noqa: BLE001
+                    if "format is not available" not in str(e):
+                        raise
+                # No direct file: the manifest needs the whole extraction.
+                ytdl, raw, signed = self.extract(video, cookies, marker, light=False)
+        if signed:
+            # Signed-in web clients' separate (DASH) streams answer 403
+            # without a PO token; their HLS streams play.
+            raw["formats"] = [f for f in raw.get("formats") or []
+                              if f.get("protocol") == "m3u8_native"]
+        else:
+            self.remember(video, copy.deepcopy(raw))
+        return self.hls(ytdl, raw, out)
+
+    def hls(self, ytdl, raw, out):
+        previous = ytdl.params.get("format")
+        ytdl.params["format"] = HLS_FORMAT
+        try:
+            path, manifest = hls_manifest(ytdl, raw, out, True)
+        finally:
+            ytdl.params["format"] = previous
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".part"
+        with open(tmp, "w") as f:
+            f.write(manifest)
+        os.replace(tmp, path)
+        return {"kind": "hls", "path": path, "expires": int(time.time()) + 3600}
+
+
+def serve():
+    """JSON lines in, JSON lines out; see the module's docstring.
+
+    In:  {"id": 1, "op": "resolve", "video": "<11 chars>", "out": "<path
+          without extension for a manifest>", "prio": 0 (heard now) or 1
+          (ahead of time), "mode": "auto" or "hls", "cookies": "<cookies.txt>"}
+         {"op": "cancel", "videos": [...]}   (drops what still waits, prio 1)
+         {"op": "ping", "id": 2}   {"op": "quit"}
+    Out: {"ready": true, "ms": N} once, then per request
+         {"id": 1, "ok": true, "kind": "direct", "url", "ext", "size",
+          "duration", "expires" (unix), "headers", "format", "acodec"}
+         {"id": 1, "ok": true, "kind": "hls", "path", "expires"}
+         {"id": 1, "ok": false, "error": "...", "bot_check": false}
+    A video asked for twice at once is extracted once, and answers both.
+    Nothing is printed otherwise, and links never leave in an error."""
+    import heapq
+    resolver = Resolver()
+    cond = threading.Condition()
+    heap = []  # (prio, seq, video, token)
+    inflight = {}  # video -> {"ids", "request", "prio", "token", "running"}
+    running = {0: 0, 1: 0}
+    write_lock = threading.Lock()
+    counter = iter(range(1 << 62))
+
+    def send(message):
+        line = json.dumps(message, separators=(",", ":"))
+        with write_lock:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+
+    def answer_all(ids, message):
+        for request_id in ids:
+            send({**message, "id": request_id})
+
+    def worker():
+        while True:
+            with cond:
+                while not heap:
+                    cond.wait()
+                prio, _, video, token = heapq.heappop(heap)
+                job = inflight.get(video)
+                if not job or job["token"] != token or job["running"]:
+                    continue  # (asked again with another priority, or cancelled)
+                # What is only coming up waits for what is heard, and goes
+                # one at a time: it is YouTube's traffic too.
+                if prio > 0 and (running[0] or running[1]):
+                    heapq.heappush(heap, (prio, next(counter), video, token))
+                    cond.wait(0.3)
+                    continue
+                job["running"] = True
+                running[min(prio, 1)] += 1
+                request = job["request"]
+            begun = time.time()
+            try:
+                answer = resolver.resolve(request)
+                answer.update(ok=True, ms=int((time.time() - begun) * 1000))
+            except BaseException as e:  # noqa: BLE001  (SystemExit: sys.exit("why"))
+                why = e.code if isinstance(e, SystemExit) and isinstance(e.code, str) else e
+                answer = {"ok": False, "error": scrub(why),
+                          "bot_check": any(s in str(e) for s in BOT_CHECK)}
+            with cond:
+                ids = inflight.pop(video, {"ids": []})["ids"]
+                running[min(prio, 1)] -= 1
+                cond.notify_all()
+            answer_all(ids, answer)
+
+    for _ in range(WORKERS):
+        threading.Thread(target=worker, daemon=True).start()
+    send({"ready": True, "ms": int((time.time() - STARTED) * 1000)})
+
+    for line in sys.stdin:
+        try:
+            request = json.loads(line)
+            op = request.get("op")
+            if op == "resolve":
+                video, prio = request["video"], request.get("prio", 0)
+                with cond:
+                    job = inflight.get(video)
+                    if job:
+                        # Already on its way: this answers too, and a more
+                        # urgent ask moves it up.
+                        job["ids"].append(request["id"])
+                        if not job["running"] and prio < job["prio"]:
+                            job.update(prio=prio, token=job["token"] + 1, request=request)
+                            heapq.heappush(heap, (prio, next(counter), video, job["token"]))
+                    else:
+                        inflight[video] = {"ids": [request["id"]], "request": request,
+                                           "prio": prio, "token": 0, "running": False}
+                        heapq.heappush(heap, (prio, next(counter), video, 0))
+                    cond.notify_all()
+            elif op == "cancel":
+                dropped = []
+                with cond:
+                    for video in request.get("videos") or []:
+                        job = inflight.get(video)
+                        if job and not job["running"] and job["prio"] > 0:
+                            dropped.append(inflight.pop(video)["ids"])
+                for ids in dropped:
+                    answer_all(ids, {"ok": False, "error": "cancelled", "bot_check": False})
+            elif op == "ping":
+                send({"id": request.get("id"), "ok": True, "kind": "pong"})
+            elif op == "quit":
+                break
+        except Exception as e:  # noqa: BLE001
+            send({"id": None, "ok": False, "error": scrub(e), "bot_check": False})
+    os._exit(0)
+
+
 def main():
     args = sys.argv[1:]
+    if args == ["--serve"]:
+        return serve()
     audio = "--audio" in args
     args = [a for a in args if a != "--audio"]
     if len(args) != 2:
@@ -167,46 +530,7 @@ def main():
         raw["formats"] = [f for f in raw.get("formats") or []
                           if f.get("protocol") == "m3u8_native"]
 
-    for _ in range(MAX_ROUNDS):
-        info = ytdl.process_ie_result(copy.deepcopy(raw), download=False)
-        if audio:
-            manifest = audio_manifest(info)
-            if manifest:
-                path = out + ".audio.m3u8"
-            elif manifest := dash.generate_manifest(info):
-                path = out + ".audio.mpd"
-                break  # DASH links are media files, not playlists: not checked
-            else:
-                sys.exit("kinora-prepare: no HLS or DASH audio")
-        elif manifest := hls.generate_manifest(info):
-            path = out + ".m3u8"
-        elif manifest := dash.generate_manifest(info):
-            path = out + ".mpd"
-            break  # DASH links are media files, not playlists: not checked
-        else:
-            sys.exit("kinora-prepare: no playable manifest")
-        uris = checked_uris(manifest)
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            dead = {u for u, ok in zip(uris, pool.map(alive, uris)) if not ok}
-        if not dead:
-            break
-        print(f"kinora-prepare: {len(dead)} of {len(uris)} playlists dead, picking again",
-              file=sys.stderr)
-        before = len(raw.get("formats") or [])
-        formats = raw.get("formats") or []
-        # A dead video rendition takes its codec family with it (they fail
-        # together, and the generator would otherwise fall to tiny ones).
-        families = {(f.get("vcodec") or "")[:4] for f in formats
-                    if f.get("url") in dead and (f.get("vcodec") or "none") != "none"}
-        raw["formats"] = [
-            f for f in formats
-            if f.get("url") not in dead
-            and not (f.get("protocol") == "m3u8_native"
-                     and (f.get("vcodec") or "none")[:4] in families)]
-        if len(raw["formats"]) == before:
-            sys.exit("kinora-prepare: dead playlists, no formats left to drop")
-    else:
-        sys.exit("kinora-prepare: no working playlists")
+    path, manifest = hls_manifest(ytdl, raw, out, audio)
 
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = path + ".part"

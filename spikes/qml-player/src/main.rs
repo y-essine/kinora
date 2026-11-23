@@ -5,6 +5,8 @@
 //! `KQ_TWO_DECK` opens the earlier two-deck test screen; `KQ_QML_DIR` loads the
 //! QML from that folder instead of the binary.
 
+mod analysis;
+mod audio_cache;
 mod bridge;
 #[allow(dead_code)]
 mod decks_bridge;
@@ -21,8 +23,12 @@ mod library;
 mod library_bridge;
 #[allow(dead_code)]
 mod media_session;
+mod resolver;
 #[allow(dead_code)]
 mod services;
+mod sources;
+mod timing;
+mod tracks;
 #[allow(dead_code)]
 mod waveform;
 #[allow(dead_code)]
@@ -73,7 +79,13 @@ fn real_engine() -> Result<Box<dyn DjDriver>, String> {
     let services = CoreServices::new(cache_dir(), account, Arc::new(MpvDecoder))?;
     let services: Arc<dyn engine::api::Services> = match std::env::var_os("KQ_LOCAL_TRACKS") {
         Some(folder) => Arc::new(local_services::LocalServices { folder: folder.into(), real: services }),
-        None => Arc::new(services),
+        None => {
+            // Python and yt-dlp load in the background; the Decks view finds
+            // a song's whole file when there is one.
+            services.warm_up();
+            decks_bridge::set_streams(services.streams());
+            Arc::new(services)
+        }
     };
     let mut engine = DjEngine::new(MpvDeck::new()?, MpvDeck::new()?, services);
     // What the user set last time; the first launch starts at a calm volume.
@@ -126,6 +138,7 @@ fn install_dj() -> Option<MediaSession> {
 }
 
 fn main() {
+    timing::begin();
     // SAFETY: takes no arguments and runs once, before any Qt object is created.
     unsafe { kq_setup() };
 
@@ -142,11 +155,14 @@ fn main() {
         _ => format!("qrc:/qt/qml/org/kinora/spike/qml/{screen}"),
     };
 
+    timing::app("engine_ready");
     let mut app = QGuiApplication::new();
+    timing::app("qt_app");
     let mut engine = QQmlApplicationEngine::new();
     if let Some(engine) = engine.as_mut() {
         engine.load(&QUrl::from(&QString::from(url.as_str())));
     }
+    timing::app("qml_loaded");
     if let Some(app) = app.as_mut() {
         app.exec();
     }

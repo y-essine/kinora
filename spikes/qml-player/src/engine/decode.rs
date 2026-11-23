@@ -1,10 +1,11 @@
 //! [`super::api::Decoder`] on libmpv: a short-lived player of its own for each
 //! stretch, writing to memory as fast as it can decode.
 
-use std::ffi::{CString, c_char, c_int, c_uint};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 
 use super::api::{Decoder, Pcm};
@@ -33,6 +34,17 @@ impl Decoder for MpvDecoder {
         timeout: Duration,
     ) -> Result<Pcm, String> {
         render(uri, start, seconds, rate, channels, timeout, None)
+    }
+
+    fn decode_all(
+        &self,
+        uri: &str,
+        rate: u32,
+        channels: usize,
+        timeout: Duration,
+        sink: &mut dyn FnMut(&[f32], f64) -> bool,
+    ) -> Result<f64, String> {
+        stream(uri, rate, channels, timeout, sink)
     }
 }
 
@@ -66,6 +78,150 @@ enum Outcome {
     TimedOut,
 }
 
+/// A libmpv that decodes `uri` as fast as it can into the file at `target`:
+/// `rate` Hz, `channels`, from `start` to `end` seconds (the whole of the
+/// rest without one), at `gain` when given.
+fn player(
+    uri: &CStr,
+    target: &str,
+    rate: u32,
+    channels: usize,
+    start: f64,
+    end: Option<f64>,
+    gain: Option<f64>,
+) -> Result<Mpv, String> {
+    let mpv = Mpv::create()?;
+    let (rate_text, layout_text) = (rate.to_string(), layout(channels));
+    for (name, value) in [
+        ("ao", "pcm"),
+        ("ao-pcm-file", target),
+        ("ao-pcm-waveheader", "no"),
+        ("audio-format", "float"),
+        ("audio-samplerate", rate_text.as_str()),
+        ("audio-channels", layout_text.as_str()),
+        ("untimed", "yes"),
+        ("vid", "no"),
+        ("vo", "null"),
+        ("sid", "no"),
+        ("audio-display", "no"),
+        ("terminal", "no"),
+        ("idle", "yes"),
+        ("hr-seek", "yes"),
+        ("demuxer-lavf-o", LAVF_OPTIONS),
+    ] {
+        mpv.option(name, value)?;
+    }
+    if let Some(end) = end {
+        mpv.option("end", &format!("{end:.6}"))?;
+    }
+    if start > 0.0 {
+        mpv.option("start", &format!("{start:.6}"))?;
+    }
+    if let Some(gain) = gain {
+        mpv.option("volume", &format!("{:.6}", volume_for(gain)))?;
+    }
+    if let Some(agent) = uri.to_str().ok().and_then(crate::sources::user_agent_for) {
+        mpv.option("user-agent", &agent)?;
+    }
+    mpv.initialize()?;
+    Ok(mpv)
+}
+
+/// [`Decoder::decode_all`]: one libmpv for the whole file. The audio is read
+/// from its memory file while mpv still writes it, so `sink` gets it as it
+/// is decoded. Returns the seconds decoded.
+fn stream(
+    uri: &str,
+    rate: u32,
+    channels: usize,
+    timeout: Duration,
+    sink: &mut dyn FnMut(&[f32], f64) -> bool,
+) -> Result<f64, String> {
+    if rate == 0 || channels == 0 {
+        return Err("no audio format asked for".into());
+    }
+    let deadline = Instant::now() + timeout;
+    let uri = CString::new(uri).map_err(|_| "invalid uri".to_string())?;
+    let memory = memory_file()?;
+    let target = format!("/proc/self/fd/{}", memory.as_raw_fd());
+    let mpv = player(&uri, &target, rate, channels, 0.0, None, None)?;
+    let status = mpv.command(&[c"loadfile", &uri]);
+    if status < 0 {
+        return Err(error_text(status));
+    }
+
+    let frame = 4 * channels;
+    let (mut read, mut frames) = (0u64, 0usize);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut last_error = String::new();
+    // Hands over what has been written since the last call; false: stop.
+    let mut drain = |pending: &mut Vec<u8>, read: &mut u64, frames: &mut usize| -> bool {
+        let mut chunk = vec![0u8; 256 * 1024];
+        loop {
+            match memory.read_at(&mut chunk, *read) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    *read += count as u64;
+                    pending.extend_from_slice(&chunk[..count]);
+                }
+            }
+        }
+        let whole = pending.len() / frame * frame;
+        if whole == 0 {
+            return true;
+        }
+        let samples: Vec<f32> = pending[..whole]
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        pending.drain(..whole);
+        let start = *frames as f64 / f64::from(rate);
+        *frames += samples.len() / channels;
+        sink(&samples, start)
+    };
+    let outcome = loop {
+        let left = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+        if left <= 0.0 {
+            break Outcome::TimedOut;
+        }
+        let event = mpv.wait(left.min(0.05));
+        match event.id {
+            ffi::EVENT_SHUTDOWN => break Outcome::Failed("the player went away".into()),
+            ffi::EVENT_LOG_MESSAGE => {
+                if let Some(text) = log_text(event) {
+                    last_error = text;
+                }
+            }
+            ffi::EVENT_END_FILE => {
+                // SAFETY: this event's data is this struct.
+                let end = unsafe { &*event.data.cast::<ffi::EndFile>() };
+                break if end.reason == ffi::END_ERROR {
+                    Outcome::Failed(error_text(end.error))
+                } else {
+                    Outcome::Finished
+                };
+            }
+            _ => {}
+        }
+        if !drain(&mut pending, &mut read, &mut frames) {
+            drop(mpv);
+            return Ok(frames as f64 / f64::from(rate));
+        }
+    };
+    // The audio output writes the last of it when it closes.
+    drop(mpv);
+    drain(&mut pending, &mut read, &mut frames);
+    if frames == 0 {
+        return Err(match outcome {
+            Outcome::TimedOut => "timed out".into(),
+            Outcome::Failed(error) if last_error.is_empty() => error,
+            Outcome::Failed(error) => format!("{error}: {last_error}"),
+            Outcome::Finished => "nothing decoded".into(),
+        });
+    }
+    Ok(frames as f64 / f64::from(rate))
+}
+
 /// [`Decoder::decode`], and with `gain` at a deck's volume.
 fn render(
     uri: &str,
@@ -86,40 +242,7 @@ fn render(
     let uri = CString::new(uri).map_err(|_| "invalid uri".to_string())?;
     let mut memory = memory_file()?;
     let target = format!("/proc/self/fd/{}", memory.as_raw_fd());
-
-    let mpv = Mpv::create()?;
-    let (rate_text, layout_text, end) = (
-        rate.to_string(),
-        layout(channels),
-        format!("{:.6}", start + seconds),
-    );
-    for (name, value) in [
-        ("ao", "pcm"),
-        ("ao-pcm-file", target.as_str()),
-        ("ao-pcm-waveheader", "no"),
-        ("audio-format", "float"),
-        ("audio-samplerate", rate_text.as_str()),
-        ("audio-channels", layout_text.as_str()),
-        ("untimed", "yes"),
-        ("vid", "no"),
-        ("vo", "null"),
-        ("sid", "no"),
-        ("audio-display", "no"),
-        ("terminal", "no"),
-        ("idle", "yes"),
-        ("hr-seek", "yes"),
-        ("end", end.as_str()),
-        ("demuxer-lavf-o", LAVF_OPTIONS),
-    ] {
-        mpv.option(name, value)?;
-    }
-    if start > 0.0 {
-        mpv.option("start", &format!("{start:.6}"))?;
-    }
-    if let Some(gain) = gain {
-        mpv.option("volume", &format!("{:.6}", volume_for(gain)))?;
-    }
-    mpv.initialize()?;
+    let mpv = player(&uri, &target, rate, channels, start, Some(start + seconds), gain)?;
     let status = mpv.command(&[c"loadfile", &uri]);
     if status < 0 {
         return Err(error_text(status));

@@ -1366,9 +1366,11 @@ dependencies = [
  "cxx-qt-build",
  "cxx-qt-lib",
  "kinora-core",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "url",
  "zbus",
 ]
 

@@ -463,6 +463,10 @@ struct Peaks {
     no_stream: bool,
     too_long: bool,
     touched: u64,
+    /// The last version of the analysis's live bins taken in.
+    ingested: u64,
+    /// What the analysis kept was looked for.
+    reprobed: bool,
 }
 
 impl Peaks {
@@ -481,6 +485,8 @@ impl Peaks {
             no_stream: false,
             too_long: length > LONGEST,
             touched: 0,
+            ingested: 0,
+            reprobed: false,
         }
     }
 
@@ -543,6 +549,8 @@ struct State {
 
 enum Job {
     Probe(String),
+    /// The bins the one-pass analysis has so far.
+    Ingest(String),
     Decode { id: String, piece: usize },
     AskMetered,
 }
@@ -557,6 +565,8 @@ struct Shared {
     decoder: Arc<dyn Decoder>,
     resolve: Resolver,
     metered: Box<dyn Fn() -> bool + Send + Sync>,
+    /// The one-pass analysis, which reads songs whose file is on disk.
+    analyser: Option<crate::analysis::Analyser>,
 }
 
 /// See the module's documentation.
@@ -575,14 +585,36 @@ impl Waveforms {
         resolve: Resolver,
         metered: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
-        Self(Arc::new(Shared {
+        Self::with_analyser(dir, decoder, resolve, metered, crate::analysis::global().cloned())
+    }
+
+    /// [`Self::new`], with the analysis whose results it takes.
+    pub fn with_analyser(
+        dir: PathBuf,
+        decoder: Arc<dyn Decoder>,
+        resolve: Resolver,
+        metered: impl Fn() -> bool + Send + Sync + 'static,
+        analyser: Option<crate::analysis::Analyser>,
+    ) -> Self {
+        let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
             dir,
             decoder,
             resolve,
             metered: Box::new(metered),
-        }))
+            analyser: analyser.clone(),
+        });
+        // The one-pass analysis says when it has bins or a whole waveform.
+        if let Some(analysis) = &analyser {
+            let weak = Arc::downgrade(&shared);
+            analysis.on_change(move || {
+                if let Some(shared) = weak.upgrade() {
+                    shared.wake.notify_all();
+                }
+            });
+        }
+        Self(shared)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -713,7 +745,40 @@ impl Waveforms {
         if let Some(want) = state.wants.iter().find(|want| state.tracks.get(&want.id).is_some_and(|peaks| !peaks.probed)) {
             return Some(Job::Probe(want.id.clone()));
         }
-        let open = |want: &&Want| state.tracks.get(&want.id).is_some_and(Peaks::open);
+        // A song whose file is there is read once, by the analysis: what it
+        // has is taken, and it is not decoded a second time here.
+        let analysis = self.0.analyser.as_ref();
+        if let Some(analysis) = analysis {
+            let mut reprobe = None;
+            for want in &state.wants {
+                let Some(peaks) = state.tracks.get(&want.id).filter(|peaks| !peaks.whole && peaks.open()) else {
+                    continue;
+                };
+                match analysis.phase(&want.id) {
+                    crate::analysis::Phase::Decoding => {
+                        if analysis.live(&want.id).is_some_and(|live| live.version > peaks.ingested) {
+                            return Some(Job::Ingest(want.id.clone()));
+                        }
+                    }
+                    crate::analysis::Phase::Wave | crate::analysis::Phase::Done if !peaks.reprobed => {
+                        reprobe = Some(want.id.clone());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(id) = reprobe {
+                // (Once: if what it kept cannot be read, the view decodes it itself.)
+                if let Some(peaks) = state.tracks.get_mut(&id) {
+                    peaks.reprobed = true;
+                }
+                return Some(Job::Probe(id));
+            }
+        }
+        let owned = |want: &Want| {
+            analysis.is_some_and(|analysis| matches!(analysis.phase(&want.id), crate::analysis::Phase::Pending | crate::analysis::Phase::Decoding))
+        };
+        let open = |want: &&Want| state.tracks.get(&want.id).is_some_and(Peaks::open) && !owned(want);
         if !state.wants.iter().any(|want| open(&want)) {
             return None;
         }
@@ -768,6 +833,7 @@ impl Waveforms {
                     self.state().metered = Some((metered, Instant::now()));
                 }
                 Job::Probe(id) => self.probe(&id),
+                Job::Ingest(id) => self.ingest(&id),
                 Job::Decode { id, piece } => self.decode(&id, piece),
             }
         }
@@ -793,6 +859,35 @@ impl Waveforms {
             peaks.pieces = kept.grids.iter().map(|grid| Piece { state: PieceState::Done, grid: *grid }).collect();
             peaks.picture = Some(picture);
             (peaks.whole, peaks.kept) = (true, true);
+        }
+    }
+
+    /// Takes in the bins the analysis has read so far, and draws them.
+    fn ingest(&self, id: &str) {
+        let Some(live) = self.0.analyser.as_ref().and_then(|analysis| analysis.live(id)) else {
+            return;
+        };
+        let mut state = self.state();
+        let Some(peaks) = state.tracks.get_mut(id) else {
+            return;
+        };
+        peaks.known = live.bins.iter().filter(|bin| bin.known).count();
+        peaks.bins = live.bins.to_vec();
+        peaks.total = peaks.total.max(live.total).max(peaks.bins.len());
+        peaks.ingested = live.version;
+        peaks.version += 1;
+        let (bins, total, version) = (peaks.bins.clone(), peaks.total, peaks.version);
+        drop(state);
+
+        let path = self.part_dir().join(format!("{id}-{version}.bmp"));
+        let written = write_whole(&path, &picture(&bins, total)).map(|()| path);
+        if version >= 2 {
+            let _ = std::fs::remove_file(self.part_dir().join(format!("{id}-{}.bmp", version - 2)));
+        }
+        if let Ok(path) = written
+            && let Some(peaks) = self.state().tracks.get_mut(id)
+        {
+            peaks.picture = Some(path);
         }
     }
 
@@ -886,6 +981,20 @@ impl Waveforms {
             peaks.whole = kept.is_some();
         }
     }
+}
+
+/// Keeps a whole waveform the way the view does, so it finds it next time
+/// (and now): the picture, and what says how to read it. `grids`: the beats
+/// of each piece of [`PIECE`] seconds.
+pub fn keep(dir: &Path, id: &str, bins: &[Bin], total: usize, grids: Vec<Option<BeatGrid>>) -> std::io::Result<PathBuf> {
+    if !safe_id(id) {
+        return Err(std::io::Error::other("not a video id"));
+    }
+    let picture_path = dir.join(format!("{id}.bmp"));
+    let about = Kept { version: CACHE_VERSION, per_second: PER_SECOND, bins: bins.len(), total, piece_seconds: PIECE, grids };
+    write_whole(&picture_path, &picture(bins, total))?;
+    write_whole(&dir.join(format!("{id}.json")), serde_json::to_string(&about).unwrap_or_default().as_bytes())?;
+    Ok(picture_path)
 }
 
 /// The bins of a finished waveform on disk.
@@ -1252,6 +1361,70 @@ mod tests {
         assert!((waves.look("live").known_seconds - 200.0).abs() < 0.1);
         assert!(waves.beats_near("live", 95.0).is_some());
         assert!(again.calls.lock().unwrap().is_empty(), "a replay costs no data");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// [`Clicks`] that stops at 90 s until it is let go.
+    struct Gated {
+        inner: Arc<Clicks>,
+        open: Arc<AtomicBool>,
+    }
+
+    impl Decoder for Gated {
+        fn decode(&self, uri: &str, start: f64, seconds: f64, rate: u32, channels: usize, timeout: Duration) -> Result<Pcm, String> {
+            while start >= 90.0 && !self.open.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.inner.decode(uri, start, seconds, rate, channels, timeout)
+        }
+    }
+
+    #[test]
+    fn a_song_the_analysis_reads_is_drawn_as_it_comes_and_decoded_only_once() {
+        use crate::analysis::{Analyser, Dirs};
+        let dir = scratch("analysis");
+        let clicks = Clicks::new(200.0);
+        let gate = Arc::new(AtomicBool::new(false));
+        let decoder = Arc::new(Gated { inner: clicks.clone(), open: gate.clone() });
+        let analyser = Analyser::new(Dirs::under(&dir), decoder.clone());
+        let waves = Waveforms::with_analyser(
+            dir.join("waveforms"),
+            decoder,
+            Box::new(|id| Some(format!("stream:{id}"))),
+            || false,
+            Some(analyser.clone()),
+        );
+        waves.set_open(true);
+        waves.want(&[want("song", 200.0, 0.0)]);
+        // The file is on its way: the view waits for it, and reads nothing itself.
+        analyser.expect("song");
+        wait("it looked", || waves.look("song").progress == Progress::Decoding);
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(clicks.calls.lock().unwrap().is_empty(), "the view does not decode a song that is being fetched");
+
+        analyser.submit("song", Path::new("/file/song.opus"), Some(200.0), true);
+        wait("the first bins are drawn", || waves.look("song").known_seconds > 20.0 && waves.look("song").picture.is_some());
+        let partial = waves.look("song");
+        assert_eq!(partial.progress, Progress::Decoding);
+        assert!(partial.picture.is_some() && partial.known_seconds < 150.0, "{partial:?}");
+
+        gate.store(true, Ordering::SeqCst);
+        wait("whole", || waves.look("song").progress == Progress::Whole);
+        let look = waves.look("song");
+        assert!(look.kept && (look.known_seconds - 200.0).abs() < 0.1, "{look:?}");
+        assert!(waves.beats_near("song", 95.0).is_some());
+        let calls = clicks.calls.lock().unwrap().clone();
+        assert!(calls.iter().all(|(uri, _)| uri == "/file/song.opus"), "only the analysis read it: {calls:?}");
+        let starts: Vec<f64> = calls.iter().map(|(_, start)| *start).collect();
+        assert_eq!(starts, [0.0, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0], "once through");
+        // A song the analysis could not read is decoded by the view after all.
+        analyser.expect("other");
+        waves.want(&[want("other", 100.0, 0.0)]);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(clicks.calls.lock().unwrap().iter().all(|(uri, _)| uri != "stream:other"));
+        analyser.abandon("other");
+        wait("the old way", || waves.look("other").progress == Progress::Whole);
+        assert!(clicks.calls.lock().unwrap().iter().any(|(uri, _)| uri == "stream:other"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
