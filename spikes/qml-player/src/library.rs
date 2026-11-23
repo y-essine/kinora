@@ -218,6 +218,9 @@ pub struct Found {
     pub lists: Vec<Item>,
     /// What was searched for instead, or nothing.
     pub corrected: String,
+    /// The albums and playlists are still to be asked for.
+    #[serde(skip)]
+    pub lists_wanted: bool,
 }
 
 impl Found {
@@ -225,15 +228,22 @@ impl Found {
         self.tracks.is_empty() && self.lists.is_empty()
     }
 
+    /// The tracks of a search. YouTube Music has albums and playlists to go
+    /// with them; the plain YouTube fallback does not.
     pub fn from_page(page: &SearchPage) -> Self {
-        let square = page.source == SearchSource::Music;
-        let mut lists: Vec<Item> = page.albums.iter().map(Item::from_album).collect();
-        lists.extend(page.playlists.iter().map(|card| Item::from_playlist(card, !square)));
         Self {
             tracks: page.tracks.iter().map(Item::from_track).collect(),
-            lists,
+            lists: Self::lists_of(page),
             corrected: page.corrected.clone().unwrap_or_default(),
+            lists_wanted: page.source == SearchSource::Music && !page.tracks.is_empty(),
         }
+    }
+
+    /// A search's albums, then its playlists, with YouTube Music's square covers.
+    pub fn lists_of(page: &SearchPage) -> Vec<Item> {
+        let mut lists: Vec<Item> = page.albums.iter().map(Item::from_album).collect();
+        lists.extend(page.playlists.iter().map(|card| Item::from_playlist(card, false)));
+        lists
     }
 }
 
@@ -347,7 +357,11 @@ pub trait Backend: Send + Sync + 'static {
     fn more(&self, token: &str) -> Result<FeedPage, String>;
     /// The account's playlists, Liked and Watch Later among them.
     fn playlists(&self) -> Result<Vec<Item>, String>;
+    /// The tracks for a query. [`Found::lists_wanted`] says whether
+    /// [`Self::search_lists`] has more to add.
     fn search(&self, query: &str) -> Result<Found, String>;
+    /// The albums and playlists for a query.
+    fn search_lists(&self, query: &str) -> Result<Vec<Item>, String>;
     /// The playlist id an album plays as.
     fn album(&self, id: &str) -> Result<String, String>;
 }
@@ -410,6 +424,10 @@ impl Backend for CoreBackend {
 
     fn search(&self, query: &str) -> Result<Found, String> {
         self.wait(self.core.search(query)).map(|page| Found::from_page(&page))
+    }
+
+    fn search_lists(&self, query: &str) -> Result<Vec<Item>, String> {
+        self.wait(self.core.search_lists(query)).map(|page| Found::lists_of(&page))
     }
 
     fn album(&self, id: &str) -> Result<String, String> {
@@ -745,6 +763,12 @@ impl Backend for DemoBackend {
         for track in &mut tracks {
             track.wide = false;
         }
+        Ok(Found { tracks, lists: Vec::new(), corrected: if query == "ambre" { "amber".to_owned() } else { String::new() }, lists_wanted: true })
+    }
+
+    fn search_lists(&self, query: &str) -> Result<Vec<Item>, String> {
+        let tracks = self.search(query)?.tracks;
+        let offset = query.trim().to_lowercase().bytes().map(usize::from).sum::<usize>();
         let mut lists = Vec::new();
         for (i, song) in tracks.iter().take(3).enumerate() {
             let mut album = self.list("album", &format!("MPREb_demo{i}"), &song.title, &format!("Album · {} · {}", song.subtitle, 2019 + i), "", 0);
@@ -758,7 +782,7 @@ impl Backend for DemoBackend {
             list.wide = false;
             lists.push(list);
         }
-        Ok(Found { tracks, lists, corrected: if query == "ambre" { "amber".to_owned() } else { String::new() } })
+        Ok(lists)
     }
 
     fn album(&self, id: &str) -> Result<String, String> {
@@ -824,6 +848,9 @@ mod tests {
             fn search(&self, query: &str) -> Result<Found, String> {
                 std::thread::sleep(Duration::from_millis(if query == "a" { 250 } else { 20 }));
                 Ok(Found { corrected: query.to_owned(), ..Found::default() })
+            }
+            fn search_lists(&self, _: &str) -> Result<Vec<Item>, String> {
+                Err(String::new())
             }
             fn album(&self, _: &str) -> Result<String, String> {
                 Err(String::new())
@@ -986,7 +1013,9 @@ mod tests {
         assert_ne!(more.videos[0].iid, first.videos[0].iid);
         assert!(full.playlists().unwrap().len() > 4);
         let found = full.search("song 1").unwrap();
-        assert!(found.tracks[0].title.contains("Song 1") && !found.lists.is_empty());
+        assert!(found.tracks[0].title.contains("Song 1") && found.lists.is_empty() && found.lists_wanted);
+        let lists = full.search_lists("song 1").unwrap();
+        assert!(lists.iter().any(|l| l.kind == "album") && lists.iter().any(|l| l.kind == "playlist"));
         assert!(full.search("zzz").unwrap().is_empty());
         assert!(full.search("fail").is_err());
         assert!(full.album("MPREb_demo1").unwrap().starts_with("OLAK5uy_"));

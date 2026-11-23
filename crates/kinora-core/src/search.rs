@@ -5,6 +5,10 @@
 //! fallback when YouTube Music gives nothing: its videos become tracks with
 //! the channel standing in for the artist.
 //!
+//! It comes in two parts, so that typing stays cheap: [`search`] for the
+//! tracks (one request), and [`lists`] for the albums and playlists (two
+//! more), which a frontend asks for once the tracks are on screen.
+//!
 //! A search is anonymous: it needs no account and tells YouTube nothing about
 //! one. Every result plays through the DJ: a [`Track`] as a seed
 //! ([`crate::dj::DjSeed::Video`]) or as a queued track, a [`PlaylistCard`] with
@@ -14,9 +18,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rustypipe::model::{
-    AlbumItem, AlbumType, MusicItem, MusicPlaylistItem, Thumbnail, TrackItem, TrackType, VideoItem,
-};
+use rustypipe::model::{AlbumItem, AlbumType, MusicPlaylistItem, Thumbnail, TrackItem, TrackType, VideoItem};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -54,7 +56,8 @@ pub struct AlbumCard {
     pub thumbnail: Option<Url>,
 }
 
-/// What a search found.
+/// What a search found: tracks from [`search`], albums and playlists from
+/// [`lists`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SearchPage {
     /// Songs first, then music videos, without repeats.
@@ -72,9 +75,8 @@ impl SearchPage {
     }
 }
 
-/// Search for `query`: YouTube Music's songs and its mixed first page (more
-/// songs, videos, albums, playlists) at the same time, two requests; regular
-/// YouTube, one more request, only when that found no track at all.
+/// The tracks for `query`: YouTube Music's songs and music videos, one
+/// request; regular YouTube's videos, one more, only when that found none.
 ///
 /// Fails when nothing could be asked; an answer without results is an empty
 /// page, not an error.
@@ -85,28 +87,13 @@ pub async fn search(storage_dir: PathBuf, query: &str) -> Result<SearchPage, Err
     }
     let rp = rusty_pipe(storage_dir).await?;
     let ask = rp.query().unauthenticated();
-    let (songs, mixed) = futures::join!(ask.music_search_tracks(query), ask.music_search_main(query));
 
     let mut page = SearchPage::default();
     let mut failure = None;
-    match songs {
+    match ask.music_search_tracks(query).await {
         Ok(found) => {
             page.corrected = found.corrected_query;
             page.tracks.extend(found.items.items.iter().filter_map(track));
-        }
-        Err(e) => failure = Some(e),
-    }
-    match mixed {
-        Ok(found) => {
-            page.corrected = page.corrected.or(found.corrected_query);
-            for item in &found.items.items {
-                match item {
-                    MusicItem::Track(item) => page.tracks.extend(track(item)),
-                    MusicItem::Album(item) => page.albums.extend(album(item)),
-                    MusicItem::Playlist(item) => page.playlists.extend(playlist(item)),
-                    _ => {}
-                }
-            }
         }
         Err(e) => failure = Some(e),
     }
@@ -126,6 +113,35 @@ pub async fn search(storage_dir: PathBuf, query: &str) -> Result<SearchPage, Err
         // YouTube Music answered and had nothing: that is the answer.
         Err(_) if failure.is_none() => Ok(page),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// The albums and playlists for `query` (YouTube Music's own playlists, not
+/// everyone's): two requests at the same time. One of them failing leaves
+/// the other's results; both failing is an error.
+pub async fn lists(storage_dir: PathBuf, query: &str) -> Result<SearchPage, Error> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(SearchPage::default());
+    }
+    let rp = rusty_pipe(storage_dir).await?;
+    let ask = rp.query().unauthenticated();
+    let (albums, playlists) = futures::join!(ask.music_search_albums(query), ask.music_search_playlists(query, false));
+
+    let mut page = SearchPage::default();
+    let mut failure = None;
+    match albums {
+        Ok(found) => page.albums.extend(found.items.items.iter().filter_map(album)),
+        Err(e) => failure = Some(e),
+    }
+    match playlists {
+        Ok(found) => page.playlists.extend(found.items.items.iter().filter_map(playlist)),
+        Err(e) => failure = failure.or(Some(e)),
+    }
+    tidy(&mut page);
+    match failure {
+        Some(e) if page.is_empty() => Err(e.into()),
+        _ => Ok(page),
     }
 }
 

@@ -357,8 +357,12 @@ impl qobject::LibraryController {
         }
         match page {
             Ok(mut page) => {
-                // A chip of playlists and mixes shows them as its feed.
+                // A chip of playlists and mixes shows them as its feed; in a
+                // feed of videos, the ones on the shelf above are not repeated.
                 let mut items = std::mem::take(&mut page.lists);
+                if !page.videos.is_empty() {
+                    items.retain(|list| self.mixes.iter().all(|mix| mix.iid != list.iid));
+                }
                 items.append(&mut page.videos);
                 if self.chip == 0 {
                     self.as_mut().rust_mut().all = Some((items.clone(), page.next.clone()));
@@ -448,8 +452,13 @@ impl qobject::LibraryController {
             return;
         }
         if let Some(found) = self.memory.get(&query).cloned() {
-            self.as_mut().rust_mut().search_tickets.cancel();
-            self.show_found(&query, &found);
+            let ticket = self.as_mut().rust_mut().search_tickets.issue();
+            self.as_mut().show_found(&query, &found);
+            // Remembered from an answer that was overtaken before its lists.
+            if found.lists_wanted {
+                let asked = query.clone();
+                self.ask(move |backend| backend.search_lists(&asked), move |controller, lists| controller.take_lists(ticket, query, lists));
+            }
             return;
         }
         let ticket = self.as_mut().rust_mut().search_tickets.issue();
@@ -467,12 +476,31 @@ impl qobject::LibraryController {
             return;
         }
         match found {
-            Ok(found) => self.show_found(&query, &found),
+            Ok(found) => {
+                self.as_mut().show_found(&query, &found);
+                // The songs are on screen: now what holds songs, under the
+                // same ticket, so a newer search drops this answer too.
+                if found.lists_wanted {
+                    let asked = query.clone();
+                    self.ask(move |backend| backend.search_lists(&asked), move |controller, lists| controller.take_lists(ticket, query, lists));
+                }
+            }
             Err(e) => {
                 self.as_mut().set_search_query(qs(&query));
                 self.as_mut().set_search_error(qs(&e));
                 self.as_mut().set_search_state(qs("error"));
             }
+        }
+    }
+
+    fn take_lists(mut self: Pin<&mut Self>, ticket: u64, query: String, lists: Result<Vec<Item>, String>) {
+        let Ok(lists) = lists else { return };
+        let Some(mut found) = self.memory.get(&query).cloned() else { return };
+        found.lists = lists;
+        found.lists_wanted = false;
+        self.as_mut().rust_mut().memory.put(&query, found.clone());
+        if self.search_tickets.is_current(ticket) {
+            self.show_found(&query, &found);
         }
     }
 

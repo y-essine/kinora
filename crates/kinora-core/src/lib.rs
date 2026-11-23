@@ -224,11 +224,16 @@ impl Core {
 
     // ---- Search ----
 
-    /// Search for music, anonymously: YouTube Music's songs, albums and
-    /// playlists, or regular YouTube's videos when it finds none. See
-    /// [`search`].
+    /// Search for music, anonymously: YouTube Music's songs and music
+    /// videos, or regular YouTube's videos when it finds none. See [`search`].
     pub async fn search(&self, query: &str) -> Result<search::SearchPage, Error> {
         search::search(self.paths.rustypipe_dir(), query).await
+    }
+
+    /// The albums and playlists for a search: ask once [`Self::search`]'s
+    /// tracks are on screen (it costs two more requests).
+    pub async fn search_lists(&self, query: &str) -> Result<search::SearchPage, Error> {
+        search::lists(self.paths.rustypipe_dir(), query).await
     }
 
     /// The playlist id an album from [`Self::search`] plays as (for

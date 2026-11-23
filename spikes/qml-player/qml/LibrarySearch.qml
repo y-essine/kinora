@@ -14,6 +14,7 @@ Item {
     readonly property bool settled: phase !== "loading" && library.searchQuery === view.query
     property string corrected: ""
     property int chosen: 0
+    property string shownQuery: ""
 
     function move(by) {
         if (tracks.count === 0)
@@ -52,6 +53,14 @@ Item {
         if (found.lists && found.lists.length > 0)
             lists.append(found.lists);
         corrected = found.corrected || "";
+        // The same search with more in it (its albums arrived) stays where it is.
+        const same = shownQuery === library.searchQuery && shownQuery.length > 0;
+        shownQuery = library.searchQuery;
+        if (same) {
+            chosen = Math.min(chosen, Math.max(0, tracks.count - 1));
+            list.settle();
+            return;
+        }
         chosen = 0;
         list.pinned = true;
         list.settle();
