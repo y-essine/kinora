@@ -7,9 +7,13 @@
 
 mod bridge;
 #[allow(dead_code)]
+mod decks_bridge;
+#[allow(dead_code)]
 mod dj_bridge;
 #[allow(dead_code)]
 mod engine;
+#[allow(dead_code)]
+mod fixture_dj;
 #[allow(dead_code)]
 mod library;
 #[allow(dead_code)]
@@ -18,6 +22,8 @@ mod library_bridge;
 mod media_session;
 #[allow(dead_code)]
 mod services;
+#[allow(dead_code)]
+mod waveform;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -55,6 +61,9 @@ fn cache_dir() -> PathBuf {
 }
 
 fn real_engine() -> Result<Box<dyn DjDriver>, String> {
+    if let Some(engine) = fixture_dj::from_env() {
+        return engine;
+    }
     let account = AccountConfig::new(std::env::var("KQ_ACCOUNT_CMD").unwrap_or_default());
     let services = CoreServices::new(cache_dir(), account, Arc::new(MpvDecoder))?;
     let mut engine = DjEngine::new(MpvDeck::new()?, MpvDeck::new()?, Arc::new(services));

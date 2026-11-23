@@ -14,10 +14,12 @@ Window {
     readonly property real gutter: width < 720 ? 16 : 24
     readonly property bool seen: visible && visibility !== Window.Minimized
     // Music plays and someone can see it: the only time anything loops.
-    readonly property bool live: dj.playing && seen && view === "player"
+    readonly property bool live: dj.playing && seen && view === "player" && !decksView.covering
 
     // Which of the two is in front: "library" or "player".
     property string page: "library"
+    // The two decks and their waveforms, over the player.
+    property bool decks: false
     readonly property string view: {
         if (!dj.connected)
             return "offline";
@@ -56,6 +58,7 @@ Window {
 
     // To the library, with the search field ready when asked.
     function browse(search) {
+        decks = false;
         page = "library";
         if (search)
             library.focusSearch();
@@ -95,8 +98,20 @@ Window {
     // Escape leaves the player for the library; in the library, with music
     // on and nothing being typed, it goes back to the player.
     Shortcut {
+        sequence: "D"
+        enabled: root.musicKeys
+        onActivated: {
+            if (root.view === "library") {
+                root.page = "player";
+                root.decks = true;
+            } else {
+                root.decks = !root.decks;
+            }
+        }
+    }
+    Shortcut {
         sequence: "Escape"
-        enabled: !root.typing && dj.connected && dj.phase !== "idle"
+        enabled: !root.typing && !root.decks && dj.connected && dj.phase !== "idle"
         onActivated: root.page = root.page === "library" ? "player" : "library"
     }
 
@@ -208,6 +223,7 @@ Window {
                 dj: dj
                 tone: root.tone
                 compact: !root.wide
+                onDecksRequested: root.decks = true
             }
         }
 
@@ -219,6 +235,17 @@ Window {
             width: root.wide ? root.queueWidth : root.stageWidth
             height: root.height - y - (root.wide ? root.gutter : 10)
         }
+    }
+
+    // ------------------------------------------------------------- the decks
+    DecksView {
+        id: decksView
+        anchors.fill: parent
+        dj: dj
+        open: root.decks && root.view === "player"
+        seen: root.seen
+        onCloseRequested: root.decks = false
+        Component.onCompleted: root.decks = dj.env("KQ_DECKS") !== ""
     }
 
     // ------------------------------------------------------------ the library
