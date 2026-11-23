@@ -9,7 +9,8 @@ Window {
 
     readonly property bool wide: width >= 1000
     readonly property real gutter: width < 720 ? 16 : 24
-    readonly property bool seen: visible && visibility !== Window.Minimized
+    // Whether the compositor shows the window (not on another workspace, not minimised).
+    readonly property bool seen: visible && visibility !== Window.Minimized && exposure.exposed
     // Music plays and someone can see it: the only time anything loops.
     readonly property bool live: dj.playing && seen && view === "player"
 
@@ -66,6 +67,9 @@ Window {
     visible: true
     color: Theme.bg
     title: dj.hasTrack ? dj.title + " · " + dj.artist + " – Kinora" : "Kinora DJ"
+
+    Kinora.WindowExposure { id: exposure; window: root }
+    onSeenChanged: dj.windowSeen(seen)
 
     Kinora.DjController {
         id: dj

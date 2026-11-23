@@ -285,3 +285,44 @@ void MpvItem::drainEvents()
         }
     }
 }
+
+void WindowExposure::setWindow(QQuickWindow *window)
+{
+    if (window == m_window)
+        return;
+    if (m_window)
+        m_window->removeEventFilter(this);
+    m_window = window;
+    if (m_window)
+        m_window->installEventFilter(this);
+    update();
+    emit windowChanged();
+}
+
+bool WindowExposure::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == m_window.data()) {
+        switch (event->type()) {
+        case QEvent::Expose:
+        case QEvent::Show:
+        case QEvent::Hide:
+        case QEvent::WindowStateChange:
+            // Asked after the window has handled it, once the event is through.
+            QMetaObject::invokeMethod(this, [this] { update(); }, Qt::QueuedConnection);
+            break;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
+void WindowExposure::update()
+{
+    // A window that is not on screen yet counts as seen: it is about to be.
+    const bool exposed = !m_window || !m_window->isVisible() || m_window->isExposed();
+    if (exposed == m_exposed)
+        return;
+    m_exposed = exposed;
+    emit exposedChanged();
+}

@@ -22,9 +22,17 @@ use cxx_qt_lib::QString;
 use kinora_core::dj::DjSeed;
 
 use crate::engine::api::{BeatView, Command, DjDriver, Phase, Snapshot, TrackView};
+use crate::settings::{Saver, Settings};
 
-/// How often the driver is ticked.
+/// How often the driver is ticked while sound plays or something is loading.
 const TICK: Duration = Duration::from_millis(20);
+/// How often it is ticked when nothing plays and nothing loads: commands tick
+/// it at once, so this only paces the background work it has noticed.
+const IDLE_TICK: Duration = Duration::from_millis(100);
+/// How often QML is told of the clock while it plays and is shown but not animating.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+/// How often it hears of a running crossfade: fine enough for the picture to blend smoothly.
+const MIX_EVERY: Duration = Duration::from_millis(33);
 
 /// A running DJ: send it commands, read its latest snapshot.
 #[derive(Clone)]
@@ -34,12 +42,41 @@ pub struct DjHost {
 }
 
 static HOST: OnceLock<DjHost> = OnceLock::new();
-/// Called (from a host's thread) whenever a snapshot differs from the one before.
+/// Called (from a host's thread) whenever QML has something new to show.
 static WAKE: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
+/// Whether anyone can see the window. While nobody can, QML is only told of
+/// changes that matter (a new track, pause, volume), not of the clock.
+static SHOWN: AtomicBool = AtomicBool::new(true);
+static SETTINGS: OnceLock<Saver> = OnceLock::new();
+
+/// Makes the settings a host saves go through `saver`; call before `spawn`.
+pub fn keep_settings_with(saver: Saver) {
+    let _ = SETTINGS.set(saver);
+}
+
+/// Writes any setting that is still waiting; call when the application ends.
+pub fn flush_settings() {
+    if let Some(saver) = SETTINGS.get() {
+        saver.flush();
+    }
+}
+
+/// Whether two snapshots differ in anything but how far along things are.
+fn differs_besides_progress(old: &mut Snapshot, new: &Snapshot) -> bool {
+    old.position = new.position;
+    old.mix = new.mix;
+    old.beat = new.beat;
+    *old != *new
+}
 
 impl DjHost {
     /// Starts the thread that drives `driver`: commands are applied as they
-    /// arrive, and it is ticked about every 20 ms.
+    /// arrive, and it is ticked every 20 ms while it plays.
+    ///
+    /// `latest` is always the engine's newest state, for whoever reads it
+    /// (MPRIS). QML is woken for what it shows only: at once for anything
+    /// but progress, and for progress about ten times a second (thirty while
+    /// mixing), not at all while the window is not seen.
     pub fn spawn(mut driver: Box<dyn DjDriver>) -> DjHost {
         let (commands, inbox) = mpsc::channel::<Command>();
         let latest = Arc::new(Mutex::new(driver.snapshot()));
@@ -48,30 +85,57 @@ impl DjHost {
             .name("kq-dj".into())
             .spawn(move || {
                 let mut due = Instant::now() + TICK;
+                let mut last_wake = Instant::now();
+                // Progress the screen has not been told of yet.
+                let mut behind = false;
+                let mut kept = Settings::of(&shared.lock().unwrap_or_else(|e| e.into_inner()));
                 loop {
+                    let mut ran = false;
                     match inbox.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                        Ok(command) => driver.command(command),
+                        Ok(command) => {
+                            driver.command(command);
+                            ran = true;
+                            // Whatever the command set in motion starts at once.
+                            due = Instant::now();
+                        }
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
                     let now = Instant::now();
                     if now >= due {
                         driver.tick();
-                        due += TICK;
-                        if due < now {
-                            due = now + TICK;
-                        }
+                        ran = true;
+                    }
+                    if !ran {
+                        continue;
                     }
                     let snapshot = driver.snapshot();
-                    let changed = {
+                    let busy = !matches!(snapshot.phase, Phase::Idle | Phase::Paused | Phase::Error);
+                    let mixing = snapshot.phase == Phase::Mixing;
+                    if now >= due {
+                        due = now + if busy { TICK } else { IDLE_TICK };
+                    }
+                    let (structure, progress, settings) = {
                         let mut latest = shared.lock().unwrap_or_else(|e| e.into_inner());
-                        let changed = *latest != snapshot;
-                        if changed {
-                            *latest = snapshot;
-                        }
-                        changed
+                        let (position, mix, beat) = (latest.position, latest.mix, latest.beat);
+                        let mut old = std::mem::replace(&mut *latest, snapshot);
+                        let progress = position != latest.position || mix != latest.mix || beat != latest.beat;
+                        (differs_besides_progress(&mut old, &latest), progress, Settings::of(&latest))
                     };
-                    if changed {
+                    if settings != kept {
+                        kept = settings;
+                        if let Some(saver) = SETTINGS.get() {
+                            saver.offer(settings);
+                        }
+                    }
+                    let shown = SHOWN.load(Ordering::Relaxed);
+                    behind |= progress;
+                    let every = if mixing { MIX_EVERY } else { PROGRESS_EVERY };
+                    let pushed = behind && shown && now.duration_since(last_wake) >= every;
+                    // (Coming back into view brings the screen up to date by itself.)
+                    if structure || pushed {
+                        last_wake = now;
+                        behind = false;
                         if let Some(wake) = WAKE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                             wake();
                         }
@@ -226,6 +290,11 @@ pub mod qobject {
         fn move_to(self: &Self, id: &QString, index: i32);
         #[qinvokable]
         fn env(self: &Self, name: &QString) -> QString;
+        /// Tells the DJ whether the window can be seen. While it cannot, the
+        /// clock and the crossfade are not pushed to QML; coming back brings
+        /// everything up to date at once.
+        #[qinvokable]
+        fn window_seen(self: Pin<&mut Self>, seen: bool);
     }
 
     impl cxx_qt::Threading for DjController {}
@@ -294,6 +363,8 @@ pub struct DjControllerRust {
     front: usize,
     queue: Vec<TrackView>,
     last_seed: Option<DjSeed>,
+    /// What the last refresh showed, to see what changed besides progress.
+    shown: Option<Snapshot>,
 }
 
 /// A refresh is already on its way to the Qt thread.
@@ -348,7 +419,25 @@ impl qobject::DjController {
     /// Brings the properties up to the host's latest snapshot.
     fn refresh(mut self: Pin<&mut Self>) {
         let Some(host) = host() else { return };
-        let snapshot = host.latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let snapshot = {
+            let latest = host.latest.lock().unwrap_or_else(|e| e.into_inner());
+            // Most wakes only bring progress (the clock, a crossfade's mix):
+            // then nothing else is looked at, and nothing is copied.
+            if let Some(mut shown) = self.as_mut().rust_mut().shown.take() {
+                let progress = (latest.position, latest.mix, latest.beat);
+                if !differs_besides_progress(&mut shown, &latest) {
+                    drop(latest);
+                    let (position, mix, beat) = progress;
+                    let incoming = shown.incoming.is_some();
+                    self.as_mut().rust_mut().shown = Some(shown);
+                    self.as_mut().show_progress(position, mix, incoming);
+                    self.show_beat(beat);
+                    return;
+                }
+            }
+            latest.clone()
+        };
+        self.as_mut().rust_mut().shown = Some(snapshot.clone());
 
         let phase = match snapshot.phase {
             Phase::Idle => "idle",
@@ -378,8 +467,6 @@ impl qobject::DjController {
             }
             None => sides = Default::default(),
         }
-        let towards = if snapshot.incoming.is_some() { snapshot.mix.clamp(0.0, 1.0) } else { 0.0 };
-        let blend = if front == 0 { towards } else { 1.0 - towards };
         if sides != self.sides || front != self.front {
             let [a, b] = sides.clone();
             self.as_mut().set_id_a(qs(&a.id));
@@ -395,8 +482,6 @@ impl qobject::DjController {
             rust.front = front;
         }
         self.as_mut().set_mixing(mixing);
-        self.as_mut().set_blend(blend);
-        self.as_mut().set_mix(snapshot.mix);
 
         let current = snapshot.current.as_ref();
         self.as_mut().set_has_track(current.is_some());
@@ -405,13 +490,6 @@ impl qobject::DjController {
 
         let duration = snapshot.duration.unwrap_or(0.0);
         self.as_mut().set_duration(duration);
-        // While it plays, a tenth of a second is fine enough for the clock
-        // and the line; anything else (a seek, a stop) is shown at once.
-        let step = (snapshot.position - self.position).abs();
-        if !advancing || step >= 0.1 || self.phase.to_string() != phase {
-            self.as_mut().set_position(snapshot.position);
-        }
-
         self.as_mut().set_phase(qs(phase));
         self.as_mut().set_playing(advancing);
         self.as_mut().set_busy(snapshot.phase == Phase::Starting);
@@ -422,19 +500,46 @@ impl qobject::DjController {
         self.as_mut().set_can_go_back(snapshot.can_go_back);
         self.as_mut().set_error(qs(snapshot.error.as_deref().unwrap_or("")));
 
-        let BeatView { bpm_out, bpm_in, stretch_percent, matched, error_ms } = snapshot.beat;
-        self.as_mut().set_has_beat(bpm_out.is_some() && bpm_in.is_some());
-        self.as_mut().set_beat_matched(matched);
-        self.as_mut().set_bpm_out(bpm_out.unwrap_or(0.0));
-        self.as_mut().set_bpm_in(bpm_in.unwrap_or(0.0));
-        self.as_mut().set_stretch_percent(stretch_percent.unwrap_or(0.0));
-        self.as_mut().set_beat_error_ms(error_ms.unwrap_or(-1.0));
+        self.as_mut().show_progress(snapshot.position, snapshot.mix, snapshot.incoming.is_some());
+        self.as_mut().show_beat(snapshot.beat);
 
         if snapshot.queue != self.queue {
             let json = serde_json::to_string(&snapshot.queue).unwrap_or_else(|_| "[]".into());
             self.as_mut().set_queue_count(snapshot.queue.len() as i32);
             self.as_mut().rust_mut().queue = snapshot.queue;
             self.as_mut().set_queue_json(qs(&json));
+        }
+    }
+
+    /// The clock and the crossfade's progress. The clock is only moved by
+    /// about a tenth of a second at a time while it plays (that is fine
+    /// enough for the clock and the line); a seek or a stop is shown at once.
+    fn show_progress(mut self: Pin<&mut Self>, position: f64, mix: f64, incoming: bool) {
+        // How far the picture is from side A (0) to side B (1).
+        let towards = if incoming { mix.clamp(0.0, 1.0) } else { 0.0 };
+        let blend = if self.front == 0 { towards } else { 1.0 - towards };
+        self.as_mut().set_blend(blend);
+        self.as_mut().set_mix(mix);
+        if !self.playing || (position - self.position).abs() >= 0.1 {
+            self.as_mut().set_position(position);
+        }
+    }
+
+    fn show_beat(mut self: Pin<&mut Self>, beat: BeatView) {
+        let BeatView { bpm_out, bpm_in, stretch_percent, matched, error_ms } = beat;
+        self.as_mut().set_has_beat(bpm_out.is_some() && bpm_in.is_some());
+        self.as_mut().set_beat_matched(matched);
+        self.as_mut().set_bpm_out(bpm_out.unwrap_or(0.0));
+        self.as_mut().set_bpm_in(bpm_in.unwrap_or(0.0));
+        self.as_mut().set_stretch_percent(stretch_percent.unwrap_or(0.0));
+        self.as_mut().set_beat_error_ms(error_ms.unwrap_or(-1.0));
+    }
+
+    pub fn window_seen(self: Pin<&mut Self>, seen: bool) {
+        SHOWN.store(seen, Ordering::Relaxed);
+        if seen {
+            // Whatever was held back while it could not be seen.
+            self.refresh();
         }
     }
 

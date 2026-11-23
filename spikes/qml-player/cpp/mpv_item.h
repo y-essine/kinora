@@ -1,7 +1,9 @@
 #pragma once
 
+#include <QtCore/QPointer>
 #include <QtQml/qqmlregistration.h>
 #include <QtQuick/QQuickFramebufferObject>
+#include <QtQuick/QQuickWindow>
 
 #include <memory>
 #include <mutex>
@@ -81,4 +83,35 @@ private:
     double m_cached = 0;
     int m_dropped = 0;
     int m_videoHeight = 0;
+};
+
+/// Whether the compositor shows a window: false once it is on another
+/// workspace, covered or minimised (Wayland tells the application so, and Qt
+/// answers with an expose event). Qt stops drawing then; this lets QML stop
+/// everything else that only exists to be seen.
+class WindowExposure : public QObject {
+    Q_OBJECT
+    QML_ELEMENT
+    Q_PROPERTY(QQuickWindow *window READ window WRITE setWindow NOTIFY windowChanged)
+    Q_PROPERTY(bool exposed READ exposed NOTIFY exposedChanged)
+
+public:
+    explicit WindowExposure(QObject *parent = nullptr) : QObject(parent) {}
+
+    QQuickWindow *window() const { return m_window; }
+    void setWindow(QQuickWindow *window);
+    bool exposed() const { return m_exposed; }
+
+Q_SIGNALS:
+    void windowChanged();
+    void exposedChanged();
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
+private:
+    void update();
+
+    QPointer<QQuickWindow> m_window;
+    bool m_exposed = true;
 };
