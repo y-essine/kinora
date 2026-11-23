@@ -1,3 +1,4 @@
 target/
 build.log
 .qmlls.ini
+check.log

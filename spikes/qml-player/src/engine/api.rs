@@ -1,0 +1,215 @@
+//! The contract between the audio backend, the DJ engine and the UI.
+//!
+//! Nothing here knows about Qt or mpv, so the engine runs and is tested without
+//! a window, and another platform only has to provide its own [`Deck`] and
+//! [`Decoder`] (AVFoundation on macOS).
+
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+
+use kinora_core::beats::{BeatGrid, TrackBeats};
+use kinora_core::dj::{DjSeed, DjSession, RadioPage, RadioRequest, Track};
+use serde::Serialize;
+
+/// What a deck is doing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeckState {
+    /// Nothing loaded.
+    #[default]
+    Idle,
+    /// Opening a stream or seeking.
+    Loading,
+    /// Loaded and held at its position, ready to start immediately.
+    Paused,
+    Playing,
+    /// Reached the end of the track.
+    Ended,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeckEvent {
+    /// The track is open and held paused at the asked start.
+    Loaded,
+    Ended,
+    Failed(String),
+}
+
+/// One audio player. Every call returns immediately.
+pub trait Deck: Send {
+    /// Opens `uri` and holds it paused at `start` seconds.
+    fn load(&mut self, uri: &str, start: f64);
+    fn play(&mut self);
+    fn pause(&mut self);
+    /// Unloads the track and returns to [`DeckState::Idle`].
+    fn stop(&mut self);
+    fn seek(&mut self, seconds: f64);
+    /// Linear amplitude, `0.0..=1.0`: what [`kinora_core::dj::equal_power`] gives.
+    fn set_gain(&mut self, gain: f64);
+    /// Playback rate at unchanged pitch and without a gap, about `0.9..=1.1`.
+    fn set_rate(&mut self, rate: f64);
+    fn state(&self) -> DeckState;
+    /// The position being heard now, in seconds of the track.
+    fn position(&self) -> f64;
+    fn duration(&self) -> Option<f64>;
+    /// The events since the last call, in order.
+    fn poll_events(&mut self) -> Vec<DeckEvent>;
+}
+
+/// Decoded audio. `samples` are interleaved.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Pcm {
+    pub samples: Vec<f32>,
+    pub rate: u32,
+    pub channels: usize,
+    /// Where the first sample is in its track, in seconds.
+    pub start: f64,
+}
+
+/// Decodes a stretch of a track for beat analysis, faster than real time and
+/// silently. Blocking: called on a background thread.
+pub trait Decoder: Send + Sync {
+    fn decode(
+        &self,
+        uri: &str,
+        start: f64,
+        seconds: f64,
+        rate: u32,
+        channels: usize,
+        timeout: Duration,
+    ) -> Result<Pcm, String>;
+}
+
+/// The slow work the engine asks for. Each call returns at once and answers
+/// once on its channel, so the engine's tick never blocks.
+pub trait Services: Send + Sync + 'static {
+    /// A session from a seed; nothing plays yet (call `advance` for the first track).
+    fn start(&self, seed: DjSeed) -> Receiver<Result<DjSession, String>>;
+    /// More tracks, for [`DjSession::refill_request`].
+    fn refill(&self, request: RadioRequest) -> Receiver<Result<RadioPage, String>>;
+    /// A playable audio URI for a video id.
+    fn prepare(&self, video_id: &str) -> Receiver<Result<String, String>>;
+    /// The beats of a track's start (kept on disk); `entry`: also where its
+    /// drums come in, for "Start on the Beat".
+    fn track_beats(
+        &self,
+        video_id: &str,
+        uri: &str,
+        entry: bool,
+        length: Option<f64>,
+    ) -> Receiver<Option<TrackBeats>>;
+    /// The beats of `seconds` of a track from `start`, around `near` BPM when
+    /// given. Replaces reading what the player just played: it is known
+    /// before the fade starts.
+    fn grid_of(
+        &self,
+        uri: &str,
+        start: f64,
+        seconds: f64,
+        near: Option<f64>,
+    ) -> Receiver<Option<BeatGrid>>;
+}
+
+/// What the UI can ask for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    Start(DjSeed),
+    Play,
+    Pause,
+    TogglePlay,
+    Next,
+    Previous,
+    Seek(f64),
+    /// The overall volume, linear, `0.0..=1.0`.
+    SetMaster(f64),
+    /// Seconds, `0.0..=12.0`; 0 means cuts.
+    SetCrossfade(f64),
+    SetMatchBeats(bool),
+    SetStartOnBeat(bool),
+    /// Moves a queued track (by id) to right after the current one.
+    PlayNext(String),
+    /// Removes a queued track (by id).
+    Remove(String),
+    /// Moves a queued track (by id) to this index of the queue.
+    MoveTo(String, usize),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TrackView {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub cover: Option<String>,
+    pub duration: Option<f64>,
+}
+
+impl From<&Track> for TrackView {
+    fn from(track: &Track) -> Self {
+        Self {
+            id: track.id.clone(),
+            title: track.title.clone(),
+            artist: track.artists_line(),
+            cover: track.thumbnail.as_ref().map(ToString::to_string),
+            duration: track.duration.map(|d| d.as_secs_f64()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Phase {
+    /// No session.
+    #[default]
+    Idle,
+    /// Getting the session or the first track ready.
+    Starting,
+    Playing,
+    Paused,
+    /// Both decks are heard.
+    Mixing,
+    /// Stopped by an error; `Snapshot::error` says why.
+    Error,
+}
+
+/// How the current or last transition is beat-matched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct BeatView {
+    pub bpm_out: Option<f64>,
+    pub bpm_in: Option<f64>,
+    /// How much the incoming track is stretched, in percent.
+    pub stretch_percent: Option<f64>,
+    pub matched: bool,
+    /// How far apart the beats are now, in milliseconds.
+    pub error_ms: Option<f64>,
+}
+
+/// Everything the UI shows; the engine makes one per tick.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Snapshot {
+    pub phase: Phase,
+    pub current: Option<TrackView>,
+    /// The track fading in during a mix.
+    pub incoming: Option<TrackView>,
+    pub queue: Vec<TrackView>,
+    /// Of the current track, in seconds.
+    pub position: f64,
+    pub duration: Option<f64>,
+    /// Progress of the running crossfade, `0.0..=1.0`.
+    pub mix: f64,
+    pub master: f64,
+    pub crossfade: f64,
+    pub match_beats: bool,
+    pub start_on_beat: bool,
+    pub beat: BeatView,
+    pub can_go_back: bool,
+    pub error: Option<String>,
+}
+
+/// What the UI bridge drives: the real engine, or a simulated one for UI work.
+pub trait DjDriver: Send {
+    fn command(&mut self, command: Command);
+    /// Called about every 20 ms on one background thread; never blocks.
+    fn tick(&mut self);
+    fn snapshot(&self) -> Snapshot;
+}

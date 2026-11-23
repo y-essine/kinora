@@ -1,6 +1,14 @@
 //! Spike: a two-deck Kinora player in Qt Quick, on libmpv and `kinora-core`.
 
 mod bridge;
+#[allow(dead_code)]
+mod dj_bridge;
+#[allow(dead_code)]
+mod engine;
+#[allow(dead_code)]
+mod media_session;
+#[allow(dead_code)]
+mod services;
 
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QUrl};
 
