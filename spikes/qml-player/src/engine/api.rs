@@ -133,6 +133,14 @@ pub enum Command {
     Remove(String),
     /// Moves a queued track (by id) to this index of the queue.
     MoveTo(String, usize),
+    /// Adds a track from outside the session (a search result, a card) at
+    /// the end of the queue; one that waits there already keeps its place.
+    /// Nothing happens without a session.
+    Enqueue(Track),
+    /// Puts a track from outside the session right after the current one;
+    /// one that is queued already moves up. Followed by [`Command::Next`] it
+    /// is "play this now", crossfading into it.
+    PlayNextTrack(Track),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]

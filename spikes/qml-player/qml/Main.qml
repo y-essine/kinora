@@ -2,8 +2,11 @@ import QtQuick
 import QtQuick.Window
 import org.kinora.spike as Kinora
 
-// Kinora's DJ: what plays (large, with its record), the controls, the queue.
-// One column in a narrow window; the queue moves beside it in a wide one.
+// Kinora: the library (Home and search) and the DJ's player, one over the
+// other. The player is always there once music plays, so going between the
+// two changes nothing about the music.
+// The player: what plays (large, with its record), the controls, the queue;
+// one column in a narrow window, the queue beside it in a wide one.
 Window {
     id: root
 
@@ -13,20 +16,21 @@ Window {
     // Music plays and someone can see it: the only time anything loops.
     readonly property bool live: dj.playing && seen && view === "player"
 
-    // The link field was asked for while a session exists.
-    property bool picking: false
+    // Which of the two is in front: "library" or "player".
+    property string page: "library"
     readonly property string view: {
         if (!dj.connected)
             return "offline";
-        if (dj.phase === "idle")
-            return "start";
+        if (page === "library" || dj.phase === "idle")
+            return "library";
         if (dj.phase === "error")
-            return picking ? "start" : "error";
+            return "error";
         return dj.hasTrack ? "player" : "loading";
     }
-    readonly property bool sheetOpen: picking && view === "player"
-    readonly property bool typing: startView.typing || sheetStart.typing
-    readonly property bool keys: view === "player" && !sheetOpen && !typing
+    readonly property bool typing: library.typing
+    readonly property bool keys: view === "player"
+    // The keys that only steer the music also work while browsing.
+    readonly property bool musicKeys: (view === "player" || (view === "library" && dj.hasTrack)) && !typing
 
     // How far the picture is from side A (0) to side B (1). It follows the
     // crossfade exactly; a cut is softened into a short fade.
@@ -50,13 +54,17 @@ Window {
         ? Math.round(barY + barHeight + Math.max(8, (height - barY - barHeight - gutter - column.height) / 2 - 6))
         : barY + barHeight + 6
 
-    function pick() {
-        if (view === "start") {
-            startView.focusField();
-        } else if (view === "player" || view === "error") {
-            picking = true;
-            (view === "player" ? sheetStart : startView).focusField();
-        }
+    // To the library, with the search field ready when asked.
+    function browse(search) {
+        page = "library";
+        if (search)
+            library.focusSearch();
+    }
+
+    Component.onCompleted: {
+        // Started with something to play: straight to the player.
+        if (dj.phase !== "idle" || dj.env("KQ_DJ_SEED").length > 0)
+            page = "player";
     }
 
     width: 1280
@@ -75,21 +83,21 @@ Window {
     ToneProbe { id: probeA; source: dj.coverA }
     ToneProbe { id: probeB; source: dj.coverB }
 
-    Shortcut { sequence: "Space"; enabled: root.keys; onActivated: dj.togglePlay() }
-    Shortcut { sequence: "N"; enabled: root.keys; onActivated: dj.next() }
-    Shortcut { sequence: "P"; enabled: root.keys; onActivated: dj.previous() }
+    Shortcut { sequence: "Space"; enabled: root.musicKeys; onActivated: dj.togglePlay() }
+    Shortcut { sequence: "N"; enabled: root.musicKeys; onActivated: dj.next() }
+    Shortcut { sequence: "P"; enabled: root.musicKeys; onActivated: dj.previous() }
     Shortcut { sequence: "Right"; enabled: root.keys && !dj.mixing; onActivated: dj.seek(Math.min(dj.duration - 1, dj.position + 5)) }
     Shortcut { sequence: "Left"; enabled: root.keys && !dj.mixing; onActivated: dj.seek(Math.max(0, dj.position - 5)) }
     Shortcut { sequence: "Up"; enabled: root.keys; onActivated: dj.setVolume(Math.pow(Math.min(1, Math.cbrt(dj.master) + 0.05), 3)) }
     Shortcut { sequence: "Down"; enabled: root.keys; onActivated: dj.setVolume(Math.pow(Math.max(0, Math.cbrt(dj.master) - 0.05), 3)) }
-    Shortcut { sequence: "/"; enabled: !root.typing; onActivated: root.pick() }
+    Shortcut { sequence: "/"; enabled: !root.typing && dj.connected; onActivated: root.browse(true) }
+    Shortcut { sequence: "Ctrl+K"; enabled: dj.connected; onActivated: root.browse(true) }
+    // Escape leaves the player for the library; in the library, with music
+    // on and nothing being typed, it goes back to the player.
     Shortcut {
         sequence: "Escape"
-        enabled: root.picking || root.typing
-        onActivated: {
-            root.picking = false;
-            root.contentItem.forceActiveFocus();
-        }
+        enabled: !root.typing && dj.connected && dj.phase !== "idle"
+        onActivated: root.page = root.page === "library" ? "player" : "library"
     }
 
     Ambient {
@@ -118,7 +126,7 @@ Window {
         anchors.fill: parent
         opacity: root.view === "player" ? 1 : 0
         visible: opacity > 0
-        enabled: root.view === "player" && !root.sheetOpen
+        enabled: root.view === "player"
 
         Behavior on opacity { NumberAnimation { duration: Theme.slow } }
 
@@ -129,8 +137,19 @@ Window {
             width: root.stageWidth
             height: root.barHeight
 
+            LibraryButton {
+                id: back
+                anchors { left: parent.left; verticalCenter: parent.verticalCenter }
+                icon: "back"
+                label: bar.width > 520 ? "Library" : ""
+                hint: "Library"
+                size: 36
+                iconSize: 22
+                onActivated: root.browse(false)
+            }
+
             Row {
-                anchors { left: parent.left; leftMargin: 4; verticalCenter: parent.verticalCenter }
+                anchors { left: back.right; leftMargin: 14; verticalCenter: parent.verticalCenter }
                 spacing: 9
 
                 Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 8; height: 8; radius: 4; color: Theme.accent }
@@ -144,7 +163,7 @@ Window {
                 }
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    width: Math.min(implicitWidth, bar.width - 230)
+                    width: Math.min(implicitWidth, bar.width - back.width - 220)
                     elide: Text.ElideRight
                     text: dj.mixing ? "Mixing into " + (root.incomingIsB ? dj.titleB : dj.titleA)
                                     : (dj.phase === "paused" ? "Paused" : dj.seedLabel)
@@ -154,14 +173,14 @@ Window {
                 Spinner { anchors.verticalCenter: parent.verticalCenter; size: 16; visible: dj.busy }
             }
 
-            IconButton {
+            LibraryButton {
                 anchors { right: parent.right; verticalCenter: parent.verticalCenter }
-                icon: "add"
-                label: bar.width > 420 ? "New mix" : ""
-                hint: "New mix"
+                icon: "search"
+                label: bar.width > 420 ? "Search" : ""
+                hint: "Search"
                 size: 36
                 iconSize: 18
-                onActivated: root.pick()
+                onActivated: root.browse(true)
             }
         }
 
@@ -202,20 +221,35 @@ Window {
         }
     }
 
-    // ----------------------------------------------- start, loading, trouble
-    StartView {
-        id: startView
-        anchors.fill: parent
+    // ------------------------------------------------------------ the library
+    LibraryView {
+        id: library
+        anchors { fill: parent; bottomMargin: mini.shown ? mini.height : 0 }
         dj: dj
-        opacity: root.view === "start" ? 1 : 0
+        active: root.view === "library"
+        opacity: root.view === "library" ? 1 : 0
         visible: opacity > 0
-        enabled: root.view === "start"
-        onStarted: root.picking = false
-        onDismissed: root.picking = false
+        enabled: root.view === "library"
 
         Behavior on opacity { NumberAnimation { duration: Theme.slow } }
     }
 
+    MiniPlayer {
+        id: mini
+
+        readonly property bool shown: root.view === "library" && dj.phase !== "idle"
+
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+        dj: dj
+        opacity: shown ? 1 : 0
+        visible: opacity > 0
+        enabled: shown
+        onOpened: root.page = "player"
+
+        Behavior on opacity { NumberAnimation { duration: Theme.slow } }
+    }
+
+    // ---------------------------------------------------- loading, trouble
     Item {
         anchors.fill: parent
         opacity: root.view === "loading" || root.view === "error" || root.view === "offline" ? 1 : 0
@@ -237,65 +271,10 @@ Window {
                    : (last === "offline" ? "This build has no audio engine connected. Run it with KQ_DJ_DEMO=1 to try the DJ on made-up music."
                                          : dj.seedLabel)
             primary: last === "error" ? "Try Again" : ""
-            secondary: last === "error" ? "Start Something Else" : ""
+            secondary: last === "offline" ? "" : "Back to the Library"
             onPrimaryActivated: dj.retry()
-            onSecondaryActivated: root.pick()
-            Component.onCompleted: if (now !== "player" && now !== "start") last = now
-        }
-    }
-
-    // --------------------------------------- the link field, over the music
-    Item {
-        id: sheet
-
-        anchors.fill: parent
-        opacity: root.sheetOpen ? 1 : 0
-        visible: opacity > 0
-        enabled: root.sheetOpen
-
-        Behavior on opacity { NumberAnimation { duration: Theme.normal } }
-
-        Rectangle {
-            anchors.fill: parent
-            color: Qt.rgba(0.02, 0.02, 0.03, 0.72)
-            MouseArea { anchors.fill: parent; hoverEnabled: true; onClicked: root.picking = false; onWheel: wheel => wheel.accepted = true }
-        }
-
-        Shadow { anchors.fill: card; radius: card.radius; spread: 50; drop: 18; color: Qt.rgba(0, 0, 0, 0.6) }
-
-        Rectangle {
-            id: card
-            anchors.centerIn: parent
-            width: Math.min(580, parent.width - 32)
-            height: sheetStart.implicitHeight + 64
-            radius: 22
-            color: Theme.surface1
-            border.width: 1
-            border.color: Theme.line
-            scale: root.sheetOpen ? 1 : 0.97
-
-            Behavior on scale { NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
-
-            MouseArea { anchors.fill: parent }
-
-            StartView {
-                id: sheetStart
-                anchors { fill: parent; margins: 30; topMargin: 34 }
-                dj: dj
-                sheet: true
-                onStarted: root.picking = false
-                onDismissed: root.picking = false
-            }
-
-            IconButton {
-                anchors { right: parent.right; top: parent.top; margins: 12 }
-                icon: "close"
-                hint: "Close"
-                size: 34
-                iconSize: 18
-                quiet: true
-                onActivated: root.picking = false
-            }
+            onSecondaryActivated: root.browse(false)
+            Component.onCompleted: if (now !== "player" && now !== "library") last = now
         }
     }
 }

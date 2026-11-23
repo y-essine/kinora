@@ -11,6 +11,10 @@ mod dj_bridge;
 #[allow(dead_code)]
 mod engine;
 #[allow(dead_code)]
+mod library;
+#[allow(dead_code)]
+mod library_bridge;
+#[allow(dead_code)]
 mod media_session;
 #[allow(dead_code)]
 mod services;
