@@ -1,16 +1,78 @@
-use cxx_qt_build::{CxxQtBuilder, QmlModule};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use cxx_qt_build::{CxxQtBuilder, QmlFile, QmlModule};
+
+/// The screens and their parts. They find each other as files of one folder
+/// (see `qml/qmldir`), so the same files also run straight from disk
+/// (`KQ_QML_DIR`).
+const QML: &[&str] = &[
+    "Main", "TwoDeck", "Ambient", "Art", "BeatSync", "Controls", "Glyph", "IconButton", "NowPlaying", "PlayButton",
+    "QueuePanel", "QueueRow", "Record", "SeekBar", "Shadow", "Spinner", "StartView", "StatusCard", "TextButton", "TinySlider",
+    "ToggleChip", "ToneProbe",
+];
+const SHADERS: &[&str] = &["ambient", "art", "shadow", "vinyl", "wave"];
+
+fn qsb() -> PathBuf {
+    let from_qmake = |name: &str| {
+        let out = Command::new(name).args(["-query", "QT_HOST_LIBEXECS"]).output().ok()?;
+        let dir = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+        [dir.join("qsb"), dir.join("../bin/qsb")].into_iter().find(|p| p.exists())
+    };
+    std::env::var_os("QSB")
+        .map(PathBuf::from)
+        .or_else(|| from_qmake("qmake6"))
+        .or_else(|| from_qmake("qmake"))
+        .or_else(|| ["/usr/lib/qt6/bin/qsb", "/usr/lib64/qt6/bin/qsb"].iter().map(PathBuf::from).find(|p| p.exists()))
+        .unwrap_or_else(|| PathBuf::from("qsb"))
+}
 
 fn main() {
-    let builder = CxxQtBuilder::new_qml_module(
-        QmlModule::new("org.kinora.spike").qml_file("qml/Main.qml"),
+    let module = QmlModule::new("org.kinora.spike")
+        .qml_file(QmlFile::from("qml/Theme.qml").singleton(true))
+        .qml_files(QML.iter().map(|name| format!("qml/{name}.qml")));
+
+    // Qt Quick only takes baked shaders: bake them next to the build.
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let qsb = qsb();
+    let mut baked_files = String::new();
+    for name in SHADERS {
+        let source = format!("qml/shaders/{name}.frag");
+        let baked = out.join(format!("{name}.frag.qsb"));
+        let status = Command::new(&qsb)
+            .args(["--glsl", "100 es,120,150", "--hlsl", "50", "--msl", "12", "-o"])
+            .arg(&baked)
+            .arg(&source)
+            .status()
+            .unwrap_or_else(|e| panic!("could not run {}: {e} (set QSB to Qt's shader baker)", qsb.display()));
+        assert!(status.success(), "{source} did not compile");
+        println!("cargo:rerun-if-changed={source}");
+        baked_files += &format!("<file alias=\"{name}.frag.qsb\">{}</file>\n", baked.display());
+    }
+    // The folder's own qmldir goes in too, for the theme singleton.
+    let qmldir = Path::new(env!("CARGO_MANIFEST_DIR")).join("qml/qmldir");
+    let extras = out.join("kq_extras.qrc");
+    std::fs::write(
+        &extras,
+        format!(
+            "<RCC>\n<qresource prefix=\"/kq/shaders\">\n{baked_files}</qresource>\n\
+             <qresource prefix=\"/qt/qml/org/kinora/spike/qml\">\n<file alias=\"qmldir\">{}</file>\n</qresource>\n</RCC>\n",
+            qmldir.display()
+        ),
     )
-    .qt_module("Gui")
-    .qt_module("Qml")
-    .qt_module("Quick")
-    .qt_module("OpenGL")
-    .file("src/bridge.rs")
-    .cpp_file("cpp/mpv_item.h")
-    .cpp_file("cpp/mpv_item.cpp");
+    .expect("write the resource list");
+    println!("cargo:rerun-if-changed=qml/qmldir");
+
+    let builder = CxxQtBuilder::new_qml_module(module)
+        .qt_module("Gui")
+        .qt_module("Qml")
+        .qt_module("Quick")
+        .qt_module("OpenGL")
+        .file("src/bridge.rs")
+        .file("src/dj_bridge.rs")
+        .cpp_file("cpp/mpv_item.h")
+        .cpp_file("cpp/mpv_item.cpp")
+        .qrc(&extras);
 
     // SAFETY: only adds this crate's own header folder to the C++ include path.
     let builder = unsafe {
@@ -21,5 +83,7 @@ fn main() {
     builder.build();
 
     println!("cargo:rustc-link-lib=mpv");
-    println!("cargo:rerun-if-changed=qml/Main.qml");
+    for name in QML.iter().chain(&["Theme"]) {
+        println!("cargo:rerun-if-changed={}", Path::new("qml").join(format!("{name}.qml")).display());
+    }
 }
