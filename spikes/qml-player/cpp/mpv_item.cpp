@@ -21,6 +21,25 @@ extern "C" void kq_setup()
     QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
 }
 
+// The media controls call these from their own thread.
+extern "C" void kq_raise()
+{
+    if (auto *app = QCoreApplication::instance())
+        QMetaObject::invokeMethod(app, [] {
+            for (auto *window : QGuiApplication::topLevelWindows()) {
+                window->show();
+                window->raise();
+                window->requestActivate();
+            }
+        }, Qt::QueuedConnection);
+}
+
+extern "C" void kq_quit()
+{
+    if (auto *app = QCoreApplication::instance())
+        QMetaObject::invokeMethod(app, [] { QCoreApplication::quit(); }, Qt::QueuedConnection);
+}
+
 namespace {
 
 void *procAddress(void *, const char *name)

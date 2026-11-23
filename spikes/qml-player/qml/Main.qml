@@ -80,8 +80,8 @@ Window {
     Shortcut { sequence: "P"; enabled: root.keys; onActivated: dj.previous() }
     Shortcut { sequence: "Right"; enabled: root.keys && !dj.mixing; onActivated: dj.seek(Math.min(dj.duration - 1, dj.position + 5)) }
     Shortcut { sequence: "Left"; enabled: root.keys && !dj.mixing; onActivated: dj.seek(Math.max(0, dj.position - 5)) }
-    Shortcut { sequence: "Up"; enabled: root.keys; onActivated: dj.setVolume(Math.min(1, dj.master + 0.05)) }
-    Shortcut { sequence: "Down"; enabled: root.keys; onActivated: dj.setVolume(Math.max(0, dj.master - 0.05)) }
+    Shortcut { sequence: "Up"; enabled: root.keys; onActivated: dj.setVolume(Math.pow(Math.min(1, Math.cbrt(dj.master) + 0.05), 3)) }
+    Shortcut { sequence: "Down"; enabled: root.keys; onActivated: dj.setVolume(Math.pow(Math.max(0, Math.cbrt(dj.master) - 0.05), 3)) }
     Shortcut { sequence: "/"; enabled: !root.typing; onActivated: root.pick() }
     Shortcut {
         sequence: "Escape"

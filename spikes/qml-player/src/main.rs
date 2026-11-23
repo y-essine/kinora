@@ -1,8 +1,9 @@
 //! Spike: Kinora's DJ in Qt Quick, on libmpv and `kinora-core`.
 //!
-//! `KQ_DJ_DEMO[=scene]` runs the DJ screen on made-up data (no sound, no
-//! network); `KQ_TEST=A,B` or `KQ_TWO_DECK` opens the earlier two-deck test
-//! screen; `KQ_QML_DIR` loads the QML from that folder instead of the binary.
+//! `KQ_DJ_SEED` starts the DJ from a video or playlist link; `KQ_DJ_DEMO[=scene]`
+//! runs the DJ screen on made-up data (no sound, no network); `KQ_TEST=A,B` or
+//! `KQ_TWO_DECK` opens the earlier two-deck test screen; `KQ_QML_DIR` loads the
+//! QML from that folder instead of the binary.
 
 mod bridge;
 #[allow(dead_code)]
@@ -14,21 +15,78 @@ mod media_session;
 #[allow(dead_code)]
 mod services;
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QString, QUrl};
+use engine::api::{Command, DjDriver};
+use engine::decode::MpvDecoder;
+use engine::dj::DjEngine;
+use engine::mpv_deck::MpvDeck;
+use kinora_core::AccountConfig;
+use media_session::MediaSession;
+use services::CoreServices;
+
+/// Linear amplitude: 40 % on the loudness slider.
+const START_VOLUME: f64 = 0.064;
 
 unsafe extern "C" {
     /// Selects OpenGL for Qt Quick; must run before the application exists.
     fn kq_setup();
+    /// Brings the window up, from any thread.
+    fn kq_raise();
+    /// Quits the application, from any thread.
+    fn kq_quit();
 }
 
-/// The DJ the screen drives. The demo for now; the real engine is installed
-/// here once it exists (`DjHost::spawn(Box::new(engine))`), and whatever else
-/// follows it (MPRIS) takes its `commands` and `latest` from the same host.
-fn install_dj() {
-    if let Ok(scene) = std::env::var("KQ_DJ_DEMO") {
-        let demo = dj_bridge::DemoDriver::from_env(&scene);
-        dj_bridge::install_host(dj_bridge::DjHost::spawn(Box::new(demo)));
+fn cache_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("KQ_CACHE") {
+        return dir.into();
     }
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("kinora-qml")
+}
+
+fn real_engine() -> Result<Box<dyn DjDriver>, String> {
+    let account = AccountConfig::new(std::env::var("KQ_ACCOUNT_CMD").unwrap_or_default());
+    let services = CoreServices::new(cache_dir(), account, Arc::new(MpvDecoder))?;
+    let mut engine = DjEngine::new(MpvDeck::new()?, MpvDeck::new()?, Arc::new(services));
+    engine.command(Command::SetMaster(START_VOLUME));
+    Ok(Box::new(engine))
+}
+
+/// Starts the DJ the screen drives, and the system's media controls on it.
+/// The returned session has to outlive the application.
+fn install_dj() -> Option<MediaSession> {
+    let driver: Box<dyn DjDriver> = match std::env::var("KQ_DJ_DEMO") {
+        Ok(scene) => Box::new(dj_bridge::DemoDriver::from_env(&scene)),
+        Err(_) => match real_engine() {
+            Ok(engine) => engine,
+            Err(e) => {
+                eprintln!("DJ: could not start the audio engine: {e}");
+                return None;
+            }
+        },
+    };
+    let host = dj_bridge::DjHost::spawn(driver);
+    if let Ok(text) = std::env::var("KQ_DJ_SEED")
+        && let Some(seed) = dj_bridge::seed_from_text(&text)
+    {
+        let _ = host.commands.send(Command::Start(seed));
+    }
+    dj_bridge::install_host(host.clone());
+    MediaSession::spawn(
+        host.commands,
+        host.latest,
+        // SAFETY: both only post to the Qt thread, and check the application exists.
+        Box::new(|| unsafe { kq_raise() }),
+        Box::new(|| unsafe { kq_quit() }),
+    )
+    .map_err(|e| eprintln!("MPRIS: {e}"))
+    .ok()
 }
 
 fn main() {
@@ -36,10 +94,11 @@ fn main() {
     unsafe { kq_setup() };
 
     let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let mut media_session = None;
     let screen = if set("KQ_TEST") || set("KQ_TWO_DECK") {
         "TwoDeck.qml"
     } else {
-        install_dj();
+        media_session = install_dj();
         "Main.qml"
     };
     let url = match std::env::var("KQ_QML_DIR") {
@@ -55,4 +114,5 @@ fn main() {
     if let Some(app) = app.as_mut() {
         app.exec();
     }
+    drop(media_session);
 }

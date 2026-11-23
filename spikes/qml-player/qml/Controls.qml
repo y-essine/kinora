@@ -61,15 +61,15 @@ Column {
                 Glyph {
                     anchors.centerIn: parent
                     size: 20
-                    name: controls.dj.master <= 0.001 ? "mute" : (controls.dj.master < 0.5 ? "volume-low" : "volume")
+                    name: controls.dj.master <= 0.0001 ? "mute" : (controls.dj.master < 0.125 ? "volume-low" : "volume")
                     color: Theme.textDim
                 }
                 MouseArea {
-                    property real before: 0.8
+                    property real before: 0.064
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
-                        if (controls.dj.master > 0.001) {
+                        if (controls.dj.master > 0.0001) {
                             before = controls.dj.master;
                             controls.dj.setVolume(0);
                         } else {
@@ -81,9 +81,10 @@ Column {
             TinySlider {
                 anchors.verticalCenter: parent.verticalCenter
                 width: controls.compact ? 76 : 104
-                value: controls.dj.master
+                // The slider follows loudness; the engine takes linear amplitude.
+                value: Math.cbrt(controls.dj.master)
                 Accessible.name: "Volume"
-                onMoved: value => controls.dj.setVolume(value)
+                onMoved: value => controls.dj.setVolume(value * value * value)
             }
         }
 
