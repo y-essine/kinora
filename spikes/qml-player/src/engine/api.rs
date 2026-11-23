@@ -4,10 +4,11 @@
 //! a window, and another platform only has to provide its own [`Deck`] and
 //! [`Decoder`] (AVFoundation on macOS).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use kinora_core::beats::{BeatGrid, TrackBeats};
+use kinora_core::beats::{BeatGrid, Entry, TrackBeats};
 use kinora_core::dj::{DjSeed, DjSession, RadioPage, RadioRequest, Track};
 use serde::Serialize;
 
@@ -184,6 +185,113 @@ pub struct BeatView {
     pub error_ms: Option<f64>,
 }
 
+/// What a deck is there for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeckRole {
+    /// Nothing the DJ still needs is on it.
+    #[default]
+    Idle,
+    /// The track that is heard.
+    Live,
+    /// The track that is heard, while the other one fades in over it.
+    Outgoing,
+    /// The track of a transition that has begun: held for its beat, or
+    /// fading in.
+    Incoming,
+    /// The session's next track, being got ready or resting ready.
+    Next,
+}
+
+/// Which analysis a deck's grid is from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GridFrom {
+    #[default]
+    None,
+    /// The track's first seconds.
+    Intro,
+    /// From where its drums come in ("Start on the Beat").
+    Entry,
+    /// The stretch right before its fade out.
+    Tail,
+}
+
+/// How the track on a deck is, or will be, matched to the one it follows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case", tag = "kind")]
+pub enum SyncView {
+    /// This deck is not the one that comes in.
+    #[default]
+    None,
+    /// "Match Beats" is off.
+    Off,
+    /// The transition is a cut: nothing overlaps.
+    Cut,
+    /// The beats of a track are still being read.
+    Pending,
+    /// The beats did not arrive in time for the fade.
+    Late,
+    /// The track that plays has no clear beat (where it was read).
+    NoBeatOut,
+    /// The track that comes in has no clear beat.
+    NoBeatIn,
+    /// The outgoing track ended before the beats could be lined up.
+    OutGone,
+    /// A tempo outside what is matched, in BPM.
+    OutOfRange { bpm: f64 },
+    /// The tempos are this far apart (0.12: twelve percent), more than is stretched.
+    TooFar { stretch: f64 },
+    /// Matched: the incoming track plays at `rate`, counted at `multiple`
+    /// times its own tempo. `forecast`: the fade has not begun, and this
+    /// is what the grids known now come to.
+    Matched { rate: f64, multiple: f64, forecast: bool },
+}
+
+/// One deck as the engine has it: what it plays or holds, and everything
+/// about it that a transition goes by.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct DeckView {
+    pub track: Option<TrackView>,
+    pub role: DeckRole,
+    pub state: DeckState,
+    /// For [`DeckRole::Next`] and [`DeckRole::Incoming`]: loaded and resting
+    /// where it will start.
+    pub ready: bool,
+    /// Seconds of the track, as heard now.
+    pub position: f64,
+    pub duration: Option<f64>,
+    /// The rate the deck was last set to (1.03: three percent faster).
+    pub rate: f64,
+    /// The linear gain the deck was last set to, the master included.
+    pub gain: f64,
+    /// The beats the engine goes by on this deck now.
+    pub grid: Option<BeatGrid>,
+    pub grid_from: GridFrom,
+    /// An analysis of this track is under way.
+    pub beats_pending: bool,
+    /// What "Start on the Beat" found; `None`: not looked for.
+    pub entry: Option<Entry>,
+    /// Where the track came in, or will.
+    pub start: f64,
+    /// The planned or running fade on this deck, from and to, in seconds of
+    /// its track.
+    pub fade: Option<(f64, f64)>,
+    pub sync: SyncView,
+}
+
+/// Whether anyone looks at [`Snapshot::decks`]: while not, the engine leaves
+/// it empty.
+static DECKS_WATCHED: AtomicBool = AtomicBool::new(false);
+
+pub fn watch_decks(on: bool) {
+    DECKS_WATCHED.store(on, Ordering::Relaxed);
+}
+
+pub fn decks_watched() -> bool {
+    DECKS_WATCHED.load(Ordering::Relaxed)
+}
+
 /// Everything the UI shows; the engine makes one per tick.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Snapshot {
@@ -204,6 +312,9 @@ pub struct Snapshot {
     pub beat: BeatView,
     pub can_go_back: bool,
     pub error: Option<String>,
+    /// Both decks, in their fixed order (A, B), while [`watch_decks`] is on;
+    /// empty otherwise.
+    pub decks: Vec<DeckView>,
 }
 
 /// What the UI bridge drives: the real engine, or a simulated one for UI work.

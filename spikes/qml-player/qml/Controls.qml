@@ -8,6 +8,7 @@ Column {
     required property var dj
     property color tone: Theme.accent
     property bool compact: false
+    signal decksRequested()
 
     spacing: compact ? 10 : 20
 
@@ -136,6 +137,15 @@ Column {
                 compact: controls.compact
                 checked: controls.dj.startOnBeat
                 onToggled: on => controls.dj.setOnBeat(on)
+            }
+            IconButton {
+                anchors.verticalCenter: parent.verticalCenter
+                icon: "grip"
+                label: "Decks"
+                hint: "Decks: both waveforms and the beat match (D)"
+                size: controls.compact ? 30 : 34
+                iconSize: 16
+                onActivated: controls.decksRequested()
             }
         }
     }

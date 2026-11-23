@@ -34,14 +34,15 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use kinora_core::beats::{self, BeatGrid, BeatMatch, TrackBeats};
+use kinora_core::beats::{self, BeatGrid, BeatMatch, NoMatch, TrackBeats};
 use kinora_core::dj::{
     DEFAULT_CROSSFADE, DjSeed, DjSession, MAX_CROSSFADE, RadioPage, RadioRequest, Track,
-    equal_power, plan_transition,
+    TransitionPlan, equal_power, plan_transition,
 };
 
 use super::api::{
-    BeatView, Command, Deck, DeckEvent, DeckState, DjDriver, Phase, Services, Snapshot, TrackView,
+    self, BeatView, Command, Deck, DeckEvent, DeckRole, DeckState, DeckView, DjDriver, GridFrom,
+    Phase, Services, Snapshot, SyncView, TrackView,
 };
 
 /// The next track is got ready once the current one has been on for this long.
@@ -301,12 +302,36 @@ struct Nudge {
     until: Option<f64>,
     /// When it has been heard in full and the beats can be compared again.
     heard: f64,
+    /// The rate the deck is at until [`Self::until`].
+    rate: f64,
 }
 
 enum Decision {
     Wait,
-    Plain,
+    /// A plain crossfade, and why.
+    Plain(SyncView),
     Match(BeatMatch),
+}
+
+fn no_match(why: NoMatch) -> SyncView {
+    match why {
+        NoMatch::OutOfRange(bpm) => SyncView::OutOfRange { bpm },
+        NoMatch::TooFar(stretch) => SyncView::TooFar { stretch },
+    }
+}
+
+/// The grid a track's fade in goes by when it starts at `start`, and which
+/// of its analyses that is.
+fn grid_from(known: &TrackBeats, start: f64) -> Option<(BeatGrid, GridFrom)> {
+    let at_entry = known
+        .entry
+        .is_some_and(|entry| entry.start > 0.0 && (start - entry.start).abs() < 1.0);
+    let from = if at_entry {
+        GridFrom::Entry
+    } else {
+        GridFrom::Intro
+    };
+    known.grid_at(start).map(|grid| (grid, from))
 }
 
 /// The beat matching of one fade.
@@ -337,11 +362,12 @@ impl BeatSync {
                     self.known_in = Some(known);
                     match known.grid_at(from).filter(BeatGrid::is_usable) {
                         Some(grid) => self.incoming = Some(grid),
-                        None => return Decision::Plain,
+                        None => return Decision::Plain(SyncView::NoBeatIn),
                     }
                 }
                 Some(Answer::Waiting) => {}
-                _ => return Decision::Plain,
+                Some(Answer::Ready(None)) => return Decision::Plain(SyncView::NoBeatIn),
+                _ => return Decision::Plain(SyncView::Late),
             }
         }
         if self.outgoing.is_none() {
@@ -351,19 +377,20 @@ impl BeatSync {
                     self.outgoing = Some(grid);
                 }
                 Some(Answer::Waiting) => {}
-                _ => return Decision::Plain,
+                Some(Answer::Ready(_)) => return Decision::Plain(SyncView::NoBeatOut),
+                _ => return Decision::Plain(SyncView::Late),
             }
         }
         let (Some(incoming), Some(outgoing)) = (self.incoming, self.outgoing) else {
             return if waited < BEATS_WAIT {
                 Decision::Wait
             } else {
-                Decision::Plain
+                Decision::Plain(SyncView::Late)
             };
         };
         match beats::match_tempo(outgoing.bpm, rate_out, incoming.bpm, beats::MAX_STRETCH) {
             Ok(matched) => Decision::Match(matched),
-            Err(_) => Decision::Plain,
+            Err(why) => Decision::Plain(no_match(why)),
         }
     }
 }
@@ -378,6 +405,8 @@ struct Mix {
     fade: f64,
     stage: Stage,
     sync: Option<BeatSync>,
+    /// Without [`Self::sync`]: why this is a plain crossfade.
+    why: SyncView,
     /// The incoming deck's rate.
     rate: f64,
     /// The outgoing track has ended or failed.
@@ -974,25 +1003,30 @@ impl<D: Deck> DjEngine<D> {
         }
     }
 
-    /// What it takes to beat-match the cue with what is heard, or `None`
-    /// for a plain crossfade.
-    fn beat_sync(&mut self, cue: &mut Cue, now: f64) -> Option<BeatSync> {
+    /// What it takes to beat-match the cue with what is heard, or why this
+    /// is a plain crossfade.
+    fn beat_sync(&mut self, cue: &mut Cue, now: f64) -> Result<BeatSync, SyncView> {
         if !self.match_beats {
-            return None;
+            return Err(SyncView::Off);
         }
         let (incoming, arriving_in) = match (&cue.known, cue.beats_ask.take()) {
             (Some(known), _) => (
-                Some(known.grid_at(cue.start).filter(BeatGrid::is_usable)?),
+                Some(
+                    known
+                        .grid_at(cue.start)
+                        .filter(BeatGrid::is_usable)
+                        .ok_or(SyncView::NoBeatIn)?,
+                ),
                 None,
             ),
             (None, Some(ask)) => (None, Some(ask)),
-            (None, None) => return None,
+            (None, None) => return Err(SyncView::NoBeatIn),
         };
         let generation = self.generation;
         let deck = &self.decks[self.live];
         let position = deck.position();
         let length = deck.duration();
-        let heard = self.heard.as_mut()?;
+        let heard = self.heard.as_mut().ok_or(SyncView::OutGone)?;
         let fresh = heard
             .grid
             .take()
@@ -1003,10 +1037,10 @@ impl<D: Deck> DjEngine<D> {
             }) => (Some(grid), None),
             Some(TailGrid { ask: Some(ask), .. }) => (None, Some(ask)),
             // (Asked, and the track has no clear beat there.)
-            Some(_) => return None,
+            Some(_) => return Err(SyncView::NoBeatOut),
             None => {
                 if length.or(length_of(&heard.track)).unwrap_or(0.0) < SHORTEST_TAIL {
-                    return None;
+                    return Err(SyncView::NoBeatOut);
                 }
                 let near = heard
                     .known
@@ -1018,7 +1052,7 @@ impl<D: Deck> DjEngine<D> {
                 (None, Some(Ask { generation, answer }))
             }
         };
-        Some(BeatSync {
+        Ok(BeatSync {
             incoming,
             arriving_in,
             known_in: None,
@@ -1084,7 +1118,10 @@ impl<D: Deck> DjEngine<D> {
         self.ease = None;
         self.recover = None;
         self.beat = BeatView::default();
-        let sync = self.beat_sync(&mut cue, now);
+        let (sync, why) = match self.beat_sync(&mut cue, now) {
+            Ok(sync) => (Some(sync), SyncView::Pending),
+            Err(why) => (None, why),
+        };
         let plain = sync.is_none();
         self.mix = Some(Mix {
             track: cue.track,
@@ -1094,6 +1131,7 @@ impl<D: Deck> DjEngine<D> {
             fade,
             stage: Stage::Waiting { since: now },
             sync,
+            why,
             rate: 1.0,
             out_gone: false,
         });
@@ -1154,10 +1192,12 @@ impl<D: Deck> DjEngine<D> {
     }
 
     /// Give up matching: the incoming track plays at its own tempo, now.
-    fn go_plain(&mut self, now: f64) {
+    fn go_plain(&mut self, why: SyncView, now: f64) {
         let other = self.other();
         if let Some(mix) = self.mix.as_mut() {
-            mix.sync = None;
+            if mix.sync.take().is_some() {
+                mix.why = why;
+            }
             if mix.rate != 1.0 {
                 mix.rate = 1.0;
                 self.decks[other].set_rate(1.0);
@@ -1202,16 +1242,18 @@ impl<D: Deck> DjEngine<D> {
                 let from = mix.start;
                 let gone = mix.out_gone;
                 let Some(sync) = mix.sync.as_mut() else {
-                    return self.go_plain(now);
+                    let why = mix.why;
+                    return self.go_plain(why, now);
                 };
                 if gone || !match_on {
-                    return self.go_plain(now);
+                    let why = if gone { SyncView::OutGone } else { SyncView::Off };
+                    return self.go_plain(why, now);
                 }
                 match sync.decide(generation, from, rate_out, now - since) {
                     Decision::Wait => {}
-                    Decision::Plain => {
+                    Decision::Plain(why) => {
                         self.show_beats();
-                        self.go_plain(now);
+                        self.go_plain(why, now);
                     }
                     Decision::Match(matched) => {
                         sync.matched = Some(matched);
@@ -1223,7 +1265,8 @@ impl<D: Deck> DjEngine<D> {
             }
             Stage::Held { due, reheld } => {
                 if mix.out_gone || !match_on {
-                    return self.go_plain(now);
+                    let why = if mix.out_gone { SyncView::OutGone } else { SyncView::Off };
+                    return self.go_plain(why, now);
                 }
                 if now < due - LET_GO_EARLY {
                     return;
@@ -1307,10 +1350,12 @@ impl<D: Deck> DjEngine<D> {
             // seconds takes `by * lasts` seconds off the lead.
             let by = (middle / NUDGE_OVER).clamp(-NUDGE_MOST, NUDGE_MOST);
             let lasts = middle / by;
-            self.decks[other].set_rate(matched.rate * (1.0 - by));
+            let rate = matched.rate * (1.0 - by);
+            self.decks[other].set_rate(rate);
             sync.nudge = Some(Nudge {
                 until: Some(now + lasts),
                 heard: now + lasts + NUDGE_HEARD + 0.1,
+                rate,
             });
         }
     }
@@ -1387,6 +1432,7 @@ impl<D: Deck> DjEngine<D> {
                 self.decks[new].set_rate(1.0);
                 mix.rate = 1.0;
                 mix.sync = None;
+                mix.why = SyncView::Late;
                 self.beat.matched = false;
                 self.beat.stretch_percent = None;
                 self.beat.error_ms = None;
@@ -1761,6 +1807,198 @@ impl<D: Deck> DjEngine<D> {
         deck.seek(to);
     }
 
+    // ---- The decks, for whoever watches them ----
+
+    /// The transition into the warm track as it is planned now.
+    fn planned(&self) -> Option<TransitionPlan> {
+        let heard = self.heard.as_ref()?;
+        let cue = self.cue.as_ref().filter(|cue| !cue.now)?;
+        let deck = &self.decks[self.live];
+        let length = deck.duration().or_else(|| length_of(&heard.track));
+        let next_length = cue
+            .loaded_at
+            .and_then(|_| self.decks[self.other()].duration())
+            .or_else(|| length_of(&cue.track));
+        Some(plan_transition(
+            length.map(seconds),
+            seconds(deck.position()),
+            next_length.map(seconds),
+            seconds(self.crossfade),
+        ))
+    }
+
+    /// How the fade into `cue` would be matched, by what is known now. The
+    /// fade decides for itself when it begins, by the same rules.
+    fn forecast(&self, cue: &Cue, plan: Option<&TransitionPlan>) -> SyncView {
+        let Some(heard) = &self.heard else {
+            return SyncView::None;
+        };
+        if self.crossfade <= 0.0 || plan.is_some_and(TransitionPlan::is_cut) {
+            return SyncView::Cut;
+        }
+        if !self.match_beats {
+            return SyncView::Off;
+        }
+        let incoming = match &cue.known {
+            Some(known) => match known.grid_at(cue.start).filter(BeatGrid::is_usable) {
+                Some(grid) => grid,
+                None => return SyncView::NoBeatIn,
+            },
+            None if cue.beats_ask.is_some() || !cue.beats_asked => return SyncView::Pending,
+            None => return SyncView::NoBeatIn,
+        };
+        let outgoing = match &heard.grid {
+            Some(TailGrid {
+                grid: Some(grid), ..
+            }) => *grid,
+            Some(TailGrid { ask: None, .. }) => return SyncView::NoBeatOut,
+            // (Its last seconds are read shortly before the fade; until
+            // then, its start says what tempo to expect.)
+            _ => match heard
+                .known
+                .and_then(|known| known.grid_at(heard.start))
+                .filter(BeatGrid::is_usable)
+            {
+                Some(grid) => grid,
+                None => return SyncView::Pending,
+            },
+        };
+        match beats::match_tempo(outgoing.bpm, heard.rate, incoming.bpm, beats::MAX_STRETCH) {
+            Ok(matched) => SyncView::Matched {
+                rate: matched.rate,
+                multiple: matched.multiple,
+                forecast: true,
+            },
+            Err(why) => no_match(why),
+        }
+    }
+
+    /// Both decks as they are: [`Snapshot::decks`].
+    fn deck_views(&self, now: f64) -> Vec<DeckView> {
+        let mut views: Vec<DeckView> = (0..2)
+            .map(|index| {
+                let deck = &self.decks[index];
+                DeckView {
+                    state: deck.state(),
+                    position: deck.position(),
+                    duration: deck.duration(),
+                    rate: 1.0,
+                    gain: Some(self.gains[index])
+                        .filter(|gain| gain.is_finite())
+                        .unwrap_or(0.0),
+                    ..DeckView::default()
+                }
+            })
+            .collect();
+        let (live, other) = (self.live, self.other());
+        let plan = self.planned();
+        let fading = plan
+            .as_ref()
+            .filter(|plan| !plan.is_cut())
+            .and_then(|plan| Some((plan.start_at?.as_secs_f64(), plan.fade.as_secs_f64())));
+        // The fade that runs: how long it has, and how much of that is done.
+        let at = self.paused_at.unwrap_or(now);
+        let running = self.mix.as_ref().and_then(|mix| match mix.stage {
+            Stage::Running { began } => Some((mix.fade, (at - began).clamp(0.0, mix.fade))),
+            _ => None,
+        });
+        let around = |view: &DeckView, (fade, done): (f64, f64)| {
+            (
+                view.position - done * view.rate,
+                view.position + (fade - done) * view.rate,
+            )
+        };
+
+        if let Some(heard) = &self.heard {
+            let view = &mut views[live];
+            let sync = self.mix.as_ref().and_then(|mix| mix.sync.as_ref());
+            let tail = heard.grid.as_ref();
+            view.track = Some(TrackView::from(&heard.track));
+            view.role = if running.is_some() {
+                DeckRole::Outgoing
+            } else {
+                DeckRole::Live
+            };
+            view.duration = view.duration.or_else(|| length_of(&heard.track));
+            view.rate = heard.rate;
+            view.start = heard.start;
+            view.entry = heard.known.and_then(|known| known.entry);
+            let read_late = sync
+                .and_then(|sync| sync.outgoing)
+                .or(tail.and_then(|tail| tail.grid));
+            (view.grid, view.grid_from) = match read_late {
+                Some(grid) => (Some(grid), GridFrom::Tail),
+                None => heard
+                    .known
+                    .and_then(|known| grid_from(&known, heard.start))
+                    .map_or((None, GridFrom::None), |(grid, from)| (Some(grid), from)),
+            };
+            view.beats_pending = tail.is_some_and(|tail| tail.ask.is_some())
+                || sync.is_some_and(|sync| sync.arriving_out.is_some());
+            view.fade = match (running, &self.mix, fading) {
+                (Some(fade), ..) => Some(around(view, fade)),
+                (None, Some(mix), _) => Some(around(view, (mix.fade, 0.0))),
+                (None, None, Some((start, fade))) => Some((start, start + fade * view.rate)),
+                (None, None, None) => None,
+            };
+        }
+
+        if let Some(mix) = &self.mix {
+            let view = &mut views[other];
+            let sync = mix.sync.as_ref();
+            let known = mix.known.or(sync.and_then(|sync| sync.known_in));
+            let own = known.and_then(|known| grid_from(&known, mix.start));
+            view.track = Some(TrackView::from(&mix.track));
+            view.role = DeckRole::Incoming;
+            view.ready = true;
+            view.duration = view.duration.or_else(|| length_of(&mix.track));
+            view.rate = sync
+                .and_then(|sync| sync.nudge)
+                .filter(|nudge| nudge.until.is_some())
+                .map_or(mix.rate, |nudge| nudge.rate);
+            view.start = mix.start;
+            view.entry = known.and_then(|known| known.entry);
+            view.grid = sync
+                .and_then(|sync| sync.incoming)
+                .or(own.map(|(grid, _)| grid));
+            view.grid_from = match (view.grid, own) {
+                (None, _) => GridFrom::None,
+                (Some(_), Some((_, from))) => from,
+                (Some(_), None) => GridFrom::Intro,
+            };
+            view.beats_pending = sync.is_some_and(|sync| sync.arriving_in.is_some());
+            view.sync = match sync {
+                Some(sync) => sync.matched.map_or(SyncView::Pending, |matched| {
+                    SyncView::Matched {
+                        rate: matched.rate,
+                        multiple: matched.multiple,
+                        forecast: false,
+                    }
+                }),
+                None => mix.why,
+            };
+            view.fade = Some(match running {
+                Some(fade) => around(view, fade),
+                None => (mix.start, mix.start + mix.fade * view.rate),
+            });
+        } else if let Some(cue) = &self.cue {
+            let view = &mut views[other];
+            let own = cue.known.and_then(|known| grid_from(&known, cue.start));
+            view.track = Some(TrackView::from(&cue.track));
+            view.role = DeckRole::Next;
+            view.ready = cue.usable();
+            view.duration = view.duration.or_else(|| length_of(&cue.track));
+            view.start = cue.start;
+            view.entry = cue.known.and_then(|known| known.entry);
+            (view.grid, view.grid_from) =
+                own.map_or((None, GridFrom::None), |(grid, from)| (Some(grid), from));
+            view.beats_pending = cue.beats_ask.is_some();
+            view.sync = self.forecast(cue, plan.as_ref());
+            view.fade = fading.map(|(_, fade)| (cue.start, cue.start + fade));
+        }
+        views
+    }
+
     fn phase(&self) -> Phase {
         if self.error.is_some() {
             Phase::Error
@@ -1896,6 +2134,11 @@ impl<D: Deck> DjDriver for DjEngine<D> {
             beat: self.beat,
             can_go_back: session.is_some_and(DjSession::can_go_back),
             error: self.error.clone(),
+            decks: if api::decks_watched() {
+                self.deck_views(now)
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -3859,5 +4102,230 @@ mod tests {
         fn is_send<T: Send>(_: &T) {}
         let rig = Rig::new();
         is_send(&rig.engine);
+    }
+
+    // ---- The decks view ----
+
+    /// Both decks as the engine has them, and which holds what.
+    fn decks(rig: &Rig) -> (DeckView, DeckView) {
+        let views = rig.engine.deck_views(*rig.clock.lock().unwrap());
+        assert_eq!(views.len(), 2);
+        let live = rig.engine.live;
+        (views[live].clone(), views[1 - live].clone())
+    }
+
+    #[test]
+    fn the_decks_show_what_plays_and_what_is_warm() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.cmd(Command::SetMaster(0.5));
+        rig.run(1.0);
+        let (playing, idle) = decks(&rig);
+        assert_eq!(playing.track.as_ref().unwrap().id, "a");
+        assert_eq!(playing.role, DeckRole::Live);
+        assert_eq!(playing.state, DeckState::Playing);
+        assert!(close(playing.position, rig.position_of("a"), 1e-9));
+        assert_eq!((playing.rate, playing.gain), (1.0, 0.5));
+        assert_eq!(playing.duration, Some(200.0));
+        // The first track of a session was never analysed: no grid is made up.
+        assert_eq!((playing.grid, playing.grid_from), (None, GridFrom::None));
+        assert_eq!(playing.fade, None, "nothing to fade into yet");
+        assert_eq!((idle.role, idle.track, idle.sync), (DeckRole::Idle, None, SyncView::None));
+
+        rig.run(3.0);
+        let (playing, next) = decks(&rig);
+        assert_eq!(next.track.as_ref().unwrap().id, "b");
+        assert_eq!(next.role, DeckRole::Next);
+        assert!(next.ready);
+        assert_eq!(next.state, DeckState::Paused);
+        assert_eq!((next.position, next.gain, next.rate), (0.0, 0.0, 1.0));
+        assert_eq!((next.grid, next.grid_from), (Some(grid(124.0, 0.1)), GridFrom::Intro));
+        // Planned: six seconds from 194 s, onto the first six of the next.
+        assert_eq!(playing.fade, Some((194.0, 200.0)));
+        assert_eq!(next.fade, Some((0.0, 6.0)));
+        // The playing track's beats are read 20 s before the fade.
+        assert_eq!(next.sync, SyncView::Pending);
+        assert!(!playing.beats_pending);
+    }
+
+    #[test]
+    fn the_warm_deck_says_ahead_whether_it_will_match() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.warm_and_seek(180.0);
+        rig.run(0.2);
+        let (playing, next) = decks(&rig);
+        assert_eq!((playing.grid, playing.grid_from), (Some(grid(120.0, 0.0)), GridFrom::Tail));
+        assert_eq!(
+            next.sync,
+            SyncView::Matched { rate: 120.0 / 124.0, multiple: 1.0, forecast: true }
+        );
+        assert_eq!(next.rate, 1.0, "not stretched before the fade");
+
+        // 120 to 96 BPM is 25 % apart, at half or double time more still.
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.script().beats.insert("b".to_owned(), TrackBeats::new(Some(grid(96.0, 0.1)), 45.0));
+        rig.warm_and_seek(180.0);
+        rig.run(0.2);
+        let (_, next) = decks(&rig);
+        assert_eq!(next.sync, SyncView::TooFar { stretch: 120.0 / 96.0 - 1.0 });
+        // The fade then says the same.
+        assert!(rig.run_until(16.0, |s| s.phase == Phase::Mixing));
+        let (outgoing, incoming) = decks(&rig);
+        assert_eq!(incoming.sync, SyncView::TooFar { stretch: 120.0 / 96.0 - 1.0 });
+        assert_eq!((outgoing.rate, incoming.rate), (1.0, 1.0));
+        assert_eq!(rig.snap().beat.error_ms, None);
+    }
+
+    #[test]
+    fn the_decks_of_a_matched_fade_are_what_the_engine_goes_by() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.cmd(Command::SetMaster(0.8));
+        rig.warm_and_seek(170.0);
+        assert!(rig.run_until(26.0, |s| s.incoming.is_some()));
+        // Held for its beat: there, at the matched rate, not yet heard.
+        rig.step(TICK);
+        let (live, held) = decks(&rig);
+        assert_eq!((live.role, held.role), (DeckRole::Live, DeckRole::Incoming));
+        assert_eq!(held.state, DeckState::Paused);
+        assert!(close(held.rate, 120.0 / 124.0, 1e-9));
+        assert_eq!(held.sync, SyncView::Matched { rate: 120.0 / 124.0, multiple: 1.0, forecast: false });
+
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Mixing));
+        rig.run(3.0);
+        let (outgoing, incoming) = decks(&rig);
+        let snap = rig.snap();
+        assert_eq!((outgoing.role, incoming.role), (DeckRole::Outgoing, DeckRole::Incoming));
+        assert_eq!(outgoing.track.as_ref().unwrap().id, "a");
+        assert_eq!(incoming.track.as_ref().unwrap().id, "b");
+        assert_eq!(outgoing.grid, Some(grid(120.0, 0.0)));
+        assert_eq!(incoming.grid, Some(grid(124.0, 0.1)));
+        assert!(close(outgoing.position, rig.position_of("a"), 1e-9));
+        assert!(close(incoming.position, rig.position_of("b"), 1e-9));
+        assert!(close(incoming.rate, rig.rate_of("b"), 1e-9));
+        // The gains are the ones on the decks: the curve times the master.
+        let gains = equal_power(snap.mix);
+        assert!(close(outgoing.gain, gains.outgoing * 0.8, 1e-6));
+        assert!(close(incoming.gain, gains.incoming * 0.8, 1e-6));
+        assert!(close(outgoing.gain, rig.gain_of("a"), 1e-9));
+        // The fade's ends, in each track's own seconds.
+        // (Up to its end: the wait for the beat came off its six seconds.)
+        let (from, to) = outgoing.fade.unwrap();
+        let fade = to - from;
+        assert!((5.4..=6.0).contains(&fade) && close(to, 200.0, 0.05), "{from}..{to}");
+        let (from, to) = incoming.fade.unwrap();
+        assert!(close(to - from, fade * incoming.rate, 1e-6) && close(from, 0.0, 0.05), "{from}..{to}");
+        // The distance shown is the one these positions and grids give.
+        let matched = beats::match_tempo(120.0, outgoing.rate, 124.0, beats::MAX_STRETCH).unwrap();
+        let error = matched.error(
+            &outgoing.grid.unwrap(),
+            outgoing.position,
+            &incoming.grid.unwrap(),
+            incoming.position,
+        );
+        assert!(close(snap.beat.error_ms.unwrap(), error * 1000.0, 1e-6));
+
+        // Afterwards the decks have swapped, and the next one is warmed.
+        assert!(rig.run_until(4.0, |s| s.phase == Phase::Playing));
+        rig.run(0.5);
+        let (live, next) = decks(&rig);
+        assert_eq!(live.track.as_ref().unwrap().id, "b");
+        assert_eq!(live.role, DeckRole::Live);
+        assert!(live.rate < 1.0, "still stretched, on its way home");
+        assert_eq!((live.grid, live.grid_from), (Some(grid(124.0, 0.1)), GridFrom::Intro));
+        assert_eq!(next.track.as_ref().unwrap().id, "c");
+        assert_eq!(next.role, DeckRole::Next);
+    }
+
+    #[test]
+    fn a_nudge_shows_in_the_rate_of_its_deck() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.cmd(Command::SetCrossfade(12.0));
+        rig.warm_and_seek(165.0);
+        assert!(rig.run_until(26.0, |s| s.phase == Phase::Mixing));
+        rig.deck_of("b").unwrap().inner.lock().unwrap().position += 0.03;
+        rig.run(CLOCK_SETTLES + 0.3);
+        let (_, incoming) = decks(&rig);
+        assert!(close(incoming.rate, 120.0 / 124.0 * 0.96, 1e-6), "{}", incoming.rate);
+        assert!(close(incoming.rate, rig.rate_of("b"), 1e-9));
+        rig.run(0.8);
+        let (_, incoming) = decks(&rig);
+        assert!(close(incoming.rate, 120.0 / 124.0, 1e-9));
+    }
+
+    #[test]
+    fn a_plain_crossfade_says_why() {
+        let why = |change: &dyn Fn(&mut Rig)| {
+            let mut rig = matched_rig(&["a", "b", "c"]);
+            change(&mut rig);
+            rig.run_into_fade();
+            decks(&rig).1.sync
+        };
+        assert_eq!(why(&|rig| rig.script().beats.clear()), SyncView::NoBeatIn);
+        assert_eq!(why(&|rig| rig.script().grid = None), SyncView::NoBeatOut);
+        assert_eq!(why(&|rig| rig.cmd(Command::SetMatchBeats(false))), SyncView::Off);
+        assert_eq!(
+            why(&|rig| {
+                let vague = BeatGrid { confidence: 0.05, ..grid(124.0, 0.1) };
+                rig.script().beats.insert("b".to_owned(), TrackBeats::new(Some(vague), 45.0));
+            }),
+            SyncView::NoBeatIn
+        );
+        assert_eq!(
+            why(&|rig| {
+                rig.script().beats.insert("b".to_owned(), TrackBeats::new(Some(grid(150.0, 0.1)), 45.0));
+            }),
+            SyncView::TooFar { stretch: 120.0 / 150.0 - 1.0 }
+        );
+
+        // Beats that do not come in time.
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.script().hold_grid = true;
+        rig.warm_and_seek(193.0);
+        assert!(rig.run_until(2.0, |s| s.incoming.is_some()));
+        assert_eq!(decks(&rig).1.sync, SyncView::Pending);
+        assert!(decks(&rig).0.beats_pending);
+        assert!(rig.run_until(2.0, |s| s.phase == Phase::Mixing));
+        assert_eq!(decks(&rig).1.sync, SyncView::Late);
+
+        // No overlap at all.
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.cmd(Command::SetCrossfade(0.0));
+        rig.run(4.0);
+        let (playing, next) = decks(&rig);
+        assert_eq!(next.sync, SyncView::Cut);
+        assert_eq!((playing.fade, next.fade), (None, None));
+    }
+
+    #[test]
+    fn the_decks_show_the_entry_a_track_comes_in_at() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::SetMatchBeats(true));
+        rig.cmd(Command::SetStartOnBeat(true));
+        rig.script().beats.insert("b".to_owned(), with_entry(24.5));
+        rig.play_session(tracks(&["a", "b", "c"]), 0);
+        rig.run(4.0);
+        let (_, next) = decks(&rig);
+        assert_eq!(next.entry.map(|entry| entry.start), Some(24.5));
+        assert_eq!((next.start, next.position), (24.5, 24.5));
+        assert_eq!(next.grid_from, GridFrom::Entry);
+        assert_eq!(next.grid.map(|grid| grid.anchor), Some(24.5));
+        assert_eq!(next.fade, Some((24.5, 30.5)));
+    }
+
+    #[test]
+    fn the_snapshot_holds_the_decks_only_while_they_are_watched() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.run(4.0);
+        // (Other tests do not look at this field, so the switch can move
+        // under them.)
+        api::watch_decks(false);
+        assert!(rig.snap().decks.is_empty());
+        api::watch_decks(true);
+        let snap = rig.snap();
+        api::watch_decks(false);
+        assert_eq!(snap.decks.len(), 2);
+        // In the decks' own order, whichever is heard.
+        let live = rig.engine.live;
+        assert_eq!(snap.decks[live].track.as_ref().unwrap().id, "a");
+        assert_eq!(snap.decks[1 - live].track.as_ref().unwrap().id, "b");
     }
 }

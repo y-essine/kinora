@@ -9,9 +9,9 @@ use cxx_qt_build::{CxxQtBuilder, QmlFile, QmlModule};
 const QML: &[&str] = &[
     "Main", "TwoDeck", "Ambient", "Art", "BeatSync", "Controls", "Glyph", "IconButton", "NowPlaying", "PlayButton",
     "QueuePanel", "QueueRow", "Record", "SeekBar", "Shadow", "Spinner", "StartView", "StatusCard", "TextButton", "TinySlider",
-    "ToggleChip", "ToneProbe",
+    "ToggleChip", "ToneProbe", "DecksView", "DecksBoard", "DecksLane", "DecksHeader", "DecksMix",
 ];
-const SHADERS: &[&str] = &["ambient", "art", "shadow", "vinyl", "wave"];
+const SHADERS: &[&str] = &["ambient", "art", "shadow", "vinyl", "wave", "waveform"];
 
 fn qsb() -> PathBuf {
     let from_qmake = |name: &str| {
@@ -70,6 +70,7 @@ fn main() {
         .qt_module("OpenGL")
         .file("src/bridge.rs")
         .file("src/dj_bridge.rs")
+        .file("src/decks_bridge.rs")
         .cpp_file("cpp/mpv_item.h")
         .cpp_file("cpp/mpv_item.cpp")
         .qrc(&extras);

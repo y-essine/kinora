@@ -11,10 +11,12 @@ Window {
     readonly property real gutter: width < 720 ? 16 : 24
     readonly property bool seen: visible && visibility !== Window.Minimized
     // Music plays and someone can see it: the only time anything loops.
-    readonly property bool live: dj.playing && seen && view === "player"
+    readonly property bool live: dj.playing && seen && view === "player" && !decksView.covering
 
     // The link field was asked for while a session exists.
     property bool picking: false
+    // The two decks and their waveforms, over the player.
+    property bool decks: false
     readonly property string view: {
         if (!dj.connected)
             return "offline";
@@ -83,6 +85,7 @@ Window {
     Shortcut { sequence: "Up"; enabled: root.keys; onActivated: dj.setVolume(Math.pow(Math.min(1, Math.cbrt(dj.master) + 0.05), 3)) }
     Shortcut { sequence: "Down"; enabled: root.keys; onActivated: dj.setVolume(Math.pow(Math.max(0, Math.cbrt(dj.master) - 0.05), 3)) }
     Shortcut { sequence: "/"; enabled: !root.typing; onActivated: root.pick() }
+    Shortcut { sequence: "D"; enabled: root.keys; onActivated: root.decks = !root.decks }
     Shortcut {
         sequence: "Escape"
         enabled: root.picking || root.typing
@@ -189,6 +192,7 @@ Window {
                 dj: dj
                 tone: root.tone
                 compact: !root.wide
+                onDecksRequested: root.decks = true
             }
         }
 
@@ -200,6 +204,16 @@ Window {
             width: root.wide ? root.queueWidth : root.stageWidth
             height: root.height - y - (root.wide ? root.gutter : 10)
         }
+    }
+
+    DecksView {
+        id: decksView
+        anchors.fill: parent
+        dj: dj
+        open: root.decks && root.view === "player"
+        seen: root.seen
+        onCloseRequested: root.decks = false
+        Component.onCompleted: root.decks = dj.env("KQ_DECKS") !== ""
     }
 
     // ----------------------------------------------- start, loading, trouble
