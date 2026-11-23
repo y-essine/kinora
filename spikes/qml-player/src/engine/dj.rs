@@ -1,1 +1,3863 @@
-//! The DJ engine: a [`super::api::DjDriver`] over two decks.
+//! The DJ engine: a [`DjDriver`] over two decks, with no UI toolkit in it.
+//!
+//! This is the loop of the GTK frontend's `src/gui/dj.rs`, on the
+//! [`Deck`] and [`Services`] contract instead of video pages:
+//!
+//! - while a track plays, the next one is prepared and held loaded and paused
+//!   on the other deck (*warm*), and the transition is planned from the decks'
+//!   real lengths, again on every tick, so a seek replans it by itself;
+//! - at the planned start both fade on the equal-power curve times the master
+//!   volume. The gains are worked out from the clock on every tick, so a late
+//!   tick causes no jump;
+//! - a cut (short or live tracks, crossfade 0) waits for the end of the track;
+//! - Next and Previous are the same crossfade, asked for by hand;
+//! - a track that cannot be prepared or loaded is dropped while the music goes
+//!   on. Several in a row end the session in [`Phase::Error`], but only once
+//!   what is playing has ended;
+//! - the queue is topped up in the background.
+//!
+//! [`DjDriver::tick`] never blocks: everything slow is a [`Services`] call
+//! whose answer is polled. An answer belongs to the request that holds its
+//! receiver and to a session's generation, so a late one has nowhere to land.
+//!
+//! # The session and the decks
+//!
+//! As in GTK, the session moves on when a transition *starts*
+//! (`advance`/`skip`/`back`), not when it ends: from then on the queue no
+//! longer holds the incoming track, so no edit of the queue can pull it from
+//! under a running fade. The engine keeps what is heard itself ([`Heard`]);
+//! [`Snapshot::current`] is that track until the fade is over, and
+//! [`Snapshot::incoming`] the one on its way. If the incoming track fails or
+//! a seek calls the fade off, the session is put back ([`DjEngine::unwind`]).
+
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+use kinora_core::beats::{self, BeatGrid, BeatMatch, TrackBeats};
+use kinora_core::dj::{
+    DEFAULT_CROSSFADE, DjSeed, DjSession, MAX_CROSSFADE, RadioPage, RadioRequest, Track,
+    equal_power, plan_transition,
+};
+
+use super::api::{
+    BeatView, Command, Deck, DeckEvent, DeckState, DjDriver, Phase, Services, Snapshot, TrackView,
+};
+
+/// The next track is got ready once the current one has been on for this long.
+const WARM_AFTER: f64 = 3.0;
+/// "Previous" within this many seconds of where a track came in goes back one
+/// track; later it starts the track over.
+const RESTART_AFTER: f64 = 3.0;
+/// A track that played this long counts as working: the failures in a row
+/// start again from zero.
+const PROVEN_AFTER: f64 = 3.0;
+/// This many tracks failing in a row end the session.
+const MAX_FAILURES: u32 = 4;
+/// Give up on a session, a stream, a load or a page of tracks after this long.
+const REQUEST_TIMEOUT: f64 = 40.0;
+/// After a failed request for more tracks, wait before asking again...
+const REFILL_PAUSE: f64 = 15.0;
+/// ...but not that long when the music has stopped for lack of tracks.
+const STARVED_REFILL_PAUSE: f64 = 1.0;
+/// A fade cut short (another change of track), or a deck brought back to full
+/// volume, takes this long.
+const CUT_SHORT: f64 = 0.15;
+
+// ---- Start on the Beat ----
+
+/// A warm track waits this long for its entry to be worked out before it
+/// counts as ready (at its start).
+const ENTRY_WAIT: f64 = 12.0;
+/// A track asked for by hand waits only this long for it.
+const ENTRY_WAIT_NOW: f64 = 0.4;
+/// A deck that does not get to its entry in this long plays from where it is.
+const ENTRY_SEEK_TIMEOUT: f64 = 2.5;
+/// A deck this close to its entry is there, in seconds.
+const ENTRY_THERE: f64 = 0.25;
+
+// ---- Beat matching ----
+
+/// The outgoing beats are asked for this long before the planned fade.
+const GRID_AHEAD: f64 = 20.0;
+/// How much of the outgoing track they are read from, in seconds.
+const GRID_WINDOW: f64 = 12.0;
+/// A track shorter than this has too little to find its beats in.
+const SHORTEST_TAIL: f64 = 5.0;
+/// Beats read for a stretch this close to where the fade starts still count.
+const GRID_FRESH: f64 = 4.0;
+/// A fade waits this long, at most, for beats that have not arrived.
+const BEATS_WAIT: f64 = 0.6;
+/// After a matched fade, the track goes back to its own tempo over this long.
+const TEMPO_HOME: f64 = 8.0;
+/// A held track that is let go later than this after its beat waits for the
+/// next one instead (at most [`MOST_REHELD`] times).
+const LET_GO_LATE: f64 = 0.015;
+const MOST_REHELD: u8 = 3;
+/// Half a tick: a beat due before the next tick is better taken on this one.
+const LET_GO_EARLY: f64 = 0.01;
+/// The incoming track is held at least this long, in seconds.
+const SHORTEST_HOLD: f64 = 0.04;
+/// Beats further apart than this are nudged together, in seconds...
+const NUDGE_FROM: f64 = 0.012;
+/// ...by playing a little faster or slower: by this much at most, for about
+/// this long.
+const NUDGE_MOST: f64 = 0.04;
+const NUDGE_OVER: f64 = 0.6;
+/// A tempo set now is heard about this much later.
+const NUDGE_HEARD: f64 = 1.2;
+/// A deck's clock is only to be trusted to a few milliseconds once it has
+/// played for this long.
+const CLOCK_SETTLES: f64 = 8.0;
+/// How often the beats are compared during a fade.
+const READ_EVERY: f64 = 0.05;
+/// A rate is only sent to a deck when it changed by this much.
+const RATE_STEP: f64 = 0.0005;
+
+/// A request to [`Services`] under way, for one session.
+struct Ask<T> {
+    generation: u64,
+    answer: Receiver<T>,
+}
+
+enum Answer<T> {
+    Waiting,
+    Ready(T),
+    /// The other side is gone, or this request is of an old session.
+    Lost,
+}
+
+impl<T> Ask<T> {
+    fn poll(&self, generation: u64) -> Answer<T> {
+        if self.generation != generation {
+            return Answer::Lost;
+        }
+        match self.answer.try_recv() {
+            Ok(value) => Answer::Ready(value),
+            Err(TryRecvError::Empty) => Answer::Waiting,
+            Err(TryRecvError::Disconnected) => Answer::Lost,
+        }
+    }
+}
+
+/// What a deck said since the last tick. An event its state contradicts is
+/// about what it held before (or a seek since), and is left out: `Ended` and
+/// `Failed` count from the state itself, with the event giving the reason.
+#[derive(Default)]
+struct Seen {
+    loaded: bool,
+    ended: bool,
+    failed: Option<String>,
+}
+
+fn read<D: Deck>(deck: &mut D) -> Seen {
+    let events = deck.poll_events();
+    let state = deck.state();
+    let mut seen = Seen {
+        ended: state == DeckState::Ended,
+        ..Seen::default()
+    };
+    for event in events {
+        match event {
+            DeckEvent::Loaded => {
+                seen.loaded |= matches!(state, DeckState::Paused | DeckState::Playing);
+            }
+            DeckEvent::Failed(why) if state == DeckState::Failed => seen.failed = Some(why),
+            DeckEvent::Failed(_) | DeckEvent::Ended => {}
+        }
+    }
+    if state == DeckState::Failed && seen.failed.is_none() {
+        seen.failed = Some("the player failed".to_owned());
+    }
+    seen
+}
+
+fn seconds(value: f64) -> Duration {
+    if value.is_finite() && value > 0.0 {
+        Duration::from_secs_f64(value.min(1e9))
+    } else {
+        Duration::ZERO
+    }
+}
+
+fn length_of(track: &Track) -> Option<f64> {
+    track.duration.map(|d| d.as_secs_f64())
+}
+
+fn progress(at: f64, began: f64, fade: f64) -> f64 {
+    if fade <= 0.0 {
+        1.0
+    } else {
+        ((at - began) / fade).clamp(0.0, 1.0)
+    }
+}
+
+/// A track being got ready on the deck that is not heard.
+struct Cue {
+    track: Track,
+    /// Asked for (Next, Previous, the first track, a cut): the session is on
+    /// it already, and it takes over as soon as it is ready. Otherwise it is
+    /// the session's next track, warm.
+    now: bool,
+    /// The first track of a session: it starts at its start.
+    first: bool,
+    /// When the stream, then the load, was asked for.
+    asked: f64,
+    prepare: Option<Ask<Result<String, String>>>,
+    uri: Option<String>,
+    load_sent: bool,
+    loaded_at: Option<f64>,
+    /// Where the deck is held.
+    start: f64,
+    /// Told to go to [`Self::start`], at this time.
+    seeking: Option<f64>,
+    /// Waiting to hear where its entry is.
+    waiting_entry: bool,
+    beats_ask: Option<Ask<Option<TrackBeats>>>,
+    beats_asked: bool,
+    /// The last request also looked for the entry.
+    beats_for_entry: bool,
+    known: Option<TrackBeats>,
+}
+
+impl Cue {
+    fn new(
+        track: Track,
+        now: bool,
+        first: bool,
+        ask: Ask<Result<String, String>>,
+        at: f64,
+    ) -> Self {
+        Self {
+            track,
+            now,
+            first,
+            asked: at,
+            prepare: Some(ask),
+            uri: None,
+            load_sent: false,
+            loaded_at: None,
+            start: 0.0,
+            seeking: None,
+            waiting_entry: false,
+            beats_ask: None,
+            beats_asked: false,
+            beats_for_entry: false,
+            known: None,
+        }
+    }
+
+    /// Loaded and resting where it should be, as far as that is known.
+    fn usable(&self) -> bool {
+        self.loaded_at.is_some() && self.seeking.is_none()
+    }
+
+    /// [`Self::usable`], and no longer waiting to hear about its entry.
+    fn ready(&self, now: f64) -> bool {
+        let Some(loaded) = self.loaded_at.filter(|_| self.seeking.is_none()) else {
+            return false;
+        };
+        let wait = if self.now { ENTRY_WAIT_NOW } else { ENTRY_WAIT };
+        !self.waiting_entry || now - loaded >= wait
+    }
+}
+
+/// The beats of the track that is heard, for the stretch before a fade.
+struct TailGrid {
+    /// Where in the track that stretch ends.
+    until: f64,
+    ask: Option<Ask<Option<BeatGrid>>>,
+    grid: Option<BeatGrid>,
+}
+
+/// The track on the live deck.
+struct Heard {
+    track: Track,
+    uri: String,
+    /// Where it came in.
+    start: f64,
+    since: f64,
+    proven: bool,
+    known: Option<TrackBeats>,
+    /// The rate its deck is at.
+    rate: f64,
+    grid: Option<TailGrid>,
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    /// The incoming track rests, until the beats are known.
+    Waiting { since: f64 },
+    /// It rests until its beats will land on the outgoing ones.
+    Held { due: f64, reheld: u8 },
+    /// Both play, on the curve.
+    Running { began: f64 },
+}
+
+/// A nudge under way.
+#[derive(Clone, Copy)]
+struct Nudge {
+    /// When to go back to the matched rate.
+    until: Option<f64>,
+    /// When it has been heard in full and the beats can be compared again.
+    heard: f64,
+}
+
+enum Decision {
+    Wait,
+    Plain,
+    Match(BeatMatch),
+}
+
+/// The beat matching of one fade.
+struct BeatSync {
+    incoming: Option<BeatGrid>,
+    arriving_in: Option<Ask<Option<TrackBeats>>>,
+    /// What arrived for the incoming track, for its own fade later.
+    known_in: Option<TrackBeats>,
+    outgoing: Option<BeatGrid>,
+    arriving_out: Option<Ask<Option<BeatGrid>>>,
+    matched: Option<BeatMatch>,
+    /// The incoming track plays at the matched rate from here on.
+    matched_from: f64,
+    let_go: Option<f64>,
+    last_read: f64,
+    readings: Vec<f64>,
+    nudge: Option<Nudge>,
+    error: Option<f64>,
+}
+
+impl BeatSync {
+    /// Are both tracks' beats there, and do the tempos match?
+    fn decide(&mut self, generation: u64, from: f64, rate_out: f64, waited: f64) -> Decision {
+        if self.incoming.is_none() {
+            match self.arriving_in.as_ref().map(|ask| ask.poll(generation)) {
+                Some(Answer::Ready(Some(known))) => {
+                    self.arriving_in = None;
+                    self.known_in = Some(known);
+                    match known.grid_at(from).filter(BeatGrid::is_usable) {
+                        Some(grid) => self.incoming = Some(grid),
+                        None => return Decision::Plain,
+                    }
+                }
+                Some(Answer::Waiting) => {}
+                _ => return Decision::Plain,
+            }
+        }
+        if self.outgoing.is_none() {
+            match self.arriving_out.as_ref().map(|ask| ask.poll(generation)) {
+                Some(Answer::Ready(Some(grid))) if grid.is_usable() => {
+                    self.arriving_out = None;
+                    self.outgoing = Some(grid);
+                }
+                Some(Answer::Waiting) => {}
+                _ => return Decision::Plain,
+            }
+        }
+        let (Some(incoming), Some(outgoing)) = (self.incoming, self.outgoing) else {
+            return if waited < BEATS_WAIT {
+                Decision::Wait
+            } else {
+                Decision::Plain
+            };
+        };
+        match beats::match_tempo(outgoing.bpm, rate_out, incoming.bpm, beats::MAX_STRETCH) {
+            Ok(matched) => Decision::Match(matched),
+            Err(_) => Decision::Plain,
+        }
+    }
+}
+
+/// A transition from the live deck to the other one.
+struct Mix {
+    track: Track,
+    uri: String,
+    start: f64,
+    known: Option<TrackBeats>,
+    /// How long the fade takes.
+    fade: f64,
+    stage: Stage,
+    sync: Option<BeatSync>,
+    /// The incoming deck's rate.
+    rate: f64,
+    /// The outgoing track has ended or failed.
+    out_gone: bool,
+}
+
+/// A deck fading out quickly before it is stopped.
+#[derive(Clone, Copy)]
+struct Tail {
+    deck: usize,
+    from: f64,
+    at: f64,
+}
+
+struct Refill {
+    request: RadioRequest,
+    ask: Ask<Result<RadioPage, String>>,
+    asked: f64,
+}
+
+/// See the module's documentation.
+pub struct DjEngine<D: Deck> {
+    decks: [D; 2],
+    /// The deck of the track that is heard; the other one is for the next.
+    live: usize,
+    /// The gains last sent to the decks (`NAN`: unknown).
+    gains: [f64; 2],
+    services: Arc<dyn Services>,
+    clock: Box<dyn Fn() -> f64 + Send>,
+    /// Counts sessions.
+    generation: u64,
+    session: Option<DjSession>,
+    starting: Option<(Ask<Result<DjSession, String>>, f64)>,
+    refill: Option<Refill>,
+    refill_after: f64,
+    heard: Option<Heard>,
+    cue: Option<Cue>,
+    mix: Option<Mix>,
+    tail: Option<Tail>,
+    /// The live deck comes back to full volume: from this share, since then.
+    recover: Option<(f64, f64)>,
+    /// The live deck goes back to its own tempo: from this rate, since then.
+    ease: Option<(f64, f64)>,
+    paused: bool,
+    paused_at: Option<f64>,
+    master: f64,
+    crossfade: f64,
+    match_beats: bool,
+    start_on_beat: bool,
+    failures: u32,
+    /// Too many tracks failed while one still plays: what to say when it ends.
+    gave_up: Option<String>,
+    error: Option<String>,
+    beat: BeatView,
+}
+
+impl<D: Deck> DjEngine<D> {
+    pub fn new(deck_a: D, deck_b: D, services: Arc<dyn Services>) -> Self {
+        let origin = Instant::now();
+        Self::with_clock(deck_a, deck_b, services, move || {
+            origin.elapsed().as_secs_f64()
+        })
+    }
+
+    /// With `clock` (monotonic seconds) instead of the real time.
+    pub fn with_clock(
+        deck_a: D,
+        deck_b: D,
+        services: Arc<dyn Services>,
+        clock: impl Fn() -> f64 + Send + 'static,
+    ) -> Self {
+        Self {
+            decks: [deck_a, deck_b],
+            live: 0,
+            gains: [f64::NAN; 2],
+            services,
+            clock: Box::new(clock),
+            generation: 0,
+            session: None,
+            starting: None,
+            refill: None,
+            refill_after: 0.0,
+            heard: None,
+            cue: None,
+            mix: None,
+            tail: None,
+            recover: None,
+            ease: None,
+            paused: false,
+            paused_at: None,
+            master: 1.0,
+            crossfade: DEFAULT_CROSSFADE.as_secs_f64(),
+            match_beats: false,
+            start_on_beat: false,
+            failures: 0,
+            gave_up: None,
+            error: None,
+            beat: BeatView::default(),
+        }
+    }
+
+    fn other(&self) -> usize {
+        1 - self.live
+    }
+
+    fn ask<T>(&self, answer: Receiver<T>) -> Ask<T> {
+        Ask {
+            generation: self.generation,
+            answer,
+        }
+    }
+
+    // ---- The decks ----
+
+    /// Stop a deck and forget what it said.
+    fn clear(&mut self, deck: usize) {
+        self.decks[deck].stop();
+        let _ = self.decks[deck].poll_events();
+        self.gains[deck] = f64::NAN;
+    }
+
+    fn set_gain(&mut self, deck: usize, gain: f64) {
+        let gain = gain.clamp(0.0, 1.0);
+        // (`NAN` differs from everything: a deck of unknown gain is told.)
+        if self.gains[deck] != gain {
+            self.gains[deck] = gain;
+            self.decks[deck].set_gain(gain);
+        }
+    }
+
+    /// Send both decks the volume they should be at now.
+    fn push_gains(&mut self, now: f64) {
+        let master = self.master;
+        let (live, other) = (self.live, self.other());
+        if let Some(mix) = &self.mix {
+            let (out, inc) = match mix.stage {
+                Stage::Running { began } => {
+                    let at = self.paused_at.unwrap_or(now);
+                    let gains = equal_power(progress(at, began, mix.fade));
+                    (gains.outgoing, gains.incoming)
+                }
+                _ => (1.0, 0.0),
+            };
+            self.set_gain(live, out * master);
+            self.set_gain(other, inc * master);
+        } else if self.heard.is_some() {
+            let share = match self.recover {
+                Some((from, at)) => {
+                    let done = (now - at) / CUT_SHORT;
+                    if done >= 1.0 {
+                        self.recover = None;
+                        1.0
+                    } else {
+                        from + (1.0 - from) * done.max(0.0)
+                    }
+                }
+                None => 1.0,
+            };
+            self.set_gain(live, share * master);
+        }
+    }
+
+    fn step_tail(&mut self, now: f64) {
+        let Some(tail) = self.tail else {
+            return;
+        };
+        let done = (now - tail.at) / CUT_SHORT;
+        if done >= 1.0 {
+            self.clear(tail.deck);
+            self.tail = None;
+        } else {
+            self.set_gain(tail.deck, tail.from * (1.0 - done.max(0.0)) * self.master);
+        }
+    }
+
+    /// The live deck goes back to its own tempo, from wherever it is.
+    fn ease_home(&mut self, now: f64) {
+        self.ease = self
+            .heard
+            .as_ref()
+            .filter(|heard| (heard.rate - 1.0).abs() > 1e-6)
+            .map(|heard| (heard.rate, now));
+    }
+
+    fn step_ease(&mut self, now: f64) {
+        if self.paused || self.mix.is_some() {
+            return;
+        }
+        let (Some((from, began)), Some(heard)) = (self.ease, self.heard.as_mut()) else {
+            return;
+        };
+        let done = ((now - began) / TEMPO_HOME).clamp(0.0, 1.0);
+        // (Smooth at both ends.)
+        let eased = done * done * (3.0 - 2.0 * done);
+        let rate = if done >= 1.0 {
+            1.0
+        } else {
+            from + (1.0 - from) * eased
+        };
+        if done >= 1.0 || (rate - heard.rate).abs() >= RATE_STEP {
+            heard.rate = rate;
+            self.decks[self.live].set_rate(rate);
+        }
+        if done >= 1.0 {
+            self.ease = None;
+        }
+    }
+
+    // ---- Sessions ----
+
+    /// Back to nothing, with the settings kept.
+    fn reset(&mut self) {
+        for deck in 0..2 {
+            self.clear(deck);
+            self.decks[deck].set_rate(1.0);
+        }
+        self.session = None;
+        self.starting = None;
+        self.refill = None;
+        self.refill_after = 0.0;
+        self.heard = None;
+        self.cue = None;
+        self.mix = None;
+        self.tail = None;
+        self.recover = None;
+        self.ease = None;
+        self.paused = false;
+        self.paused_at = None;
+        self.failures = 0;
+        self.gave_up = None;
+        self.error = None;
+        self.beat = BeatView::default();
+    }
+
+    fn start(&mut self, seed: DjSeed, now: f64) {
+        self.reset();
+        self.generation += 1;
+        let ask = self.ask(self.services.start(seed));
+        self.starting = Some((ask, now));
+    }
+
+    fn poll_start(&mut self, now: f64) {
+        let Some((ask, asked)) = &self.starting else {
+            return;
+        };
+        let answer = match ask.poll(self.generation) {
+            Answer::Waiting if now - asked < REQUEST_TIMEOUT => return,
+            Answer::Waiting => Err("no answer in time".to_owned()),
+            Answer::Ready(answer) => answer,
+            Answer::Lost => Err("the request was lost".to_owned()),
+        };
+        self.starting = None;
+        match answer {
+            Ok(mut session) => {
+                let first = session
+                    .current()
+                    .cloned()
+                    .or_else(|| session.advance().cloned());
+                self.session = Some(session);
+                match first {
+                    Some(track) => self.cue_now(track, true, now),
+                    None => self.fail("The DJ could not find music to play".to_owned()),
+                }
+            }
+            Err(why) => self.fail(format!("The DJ could not start: {why}")),
+        }
+    }
+
+    /// Stop the music and say why. The session is kept: Play or Next tries
+    /// once more.
+    fn fail(&mut self, message: String) {
+        for deck in 0..2 {
+            self.clear(deck);
+        }
+        self.heard = None;
+        self.cue = None;
+        self.mix = None;
+        self.tail = None;
+        self.recover = None;
+        self.ease = None;
+        self.gave_up = None;
+        self.paused = false;
+        self.paused_at = None;
+        self.error = Some(message);
+    }
+
+    fn retry(&mut self) {
+        if self.session.is_some() {
+            self.error = None;
+            self.failures = MAX_FAILURES - 1;
+        }
+    }
+
+    fn poll_refill(&mut self, now: f64) {
+        if let Some(refill) = &self.refill {
+            let answer = match refill.ask.poll(self.generation) {
+                Answer::Waiting if now - refill.asked < REQUEST_TIMEOUT => return,
+                Answer::Waiting => Err("no answer in time".to_owned()),
+                Answer::Ready(answer) => answer,
+                Answer::Lost => Err("the request was lost".to_owned()),
+            };
+            let Some(refill) = self.refill.take() else {
+                return;
+            };
+            let Some(session) = self.session.as_mut() else {
+                return;
+            };
+            match answer {
+                Ok(page) => {
+                    session.extend(&refill.request, page);
+                }
+                Err(_) => {
+                    session.fetch_failed(&refill.request);
+                    let pause = if self.heard.is_some() {
+                        REFILL_PAUSE
+                    } else {
+                        STARVED_REFILL_PAUSE
+                    };
+                    self.refill_after = now + pause;
+                }
+            }
+            return;
+        }
+        if now < self.refill_after {
+            return;
+        }
+        let Some(request) = self.session.as_ref().and_then(DjSession::refill_request) else {
+            return;
+        };
+        let ask = self.ask(self.services.refill(request.clone()));
+        self.refill = Some(Refill {
+            request,
+            ask,
+            asked: now,
+        });
+    }
+
+    // ---- Getting a track ready ----
+
+    fn new_cue(&self, track: Track, now_flag: bool, first: bool, now: f64) -> Cue {
+        let ask = self.ask(self.services.prepare(&track.id));
+        Cue::new(track, now_flag, first, ask, now)
+    }
+
+    fn drop_cue(&mut self) {
+        if let Some(cue) = self.cue.take()
+            && cue.load_sent
+        {
+            self.clear(self.other());
+        }
+    }
+
+    /// `track`, which the session is on, is to take over as soon as it is
+    /// ready.
+    fn cue_now(&mut self, track: Track, first: bool, now: f64) {
+        if let Some(cue) = self.cue.as_mut()
+            && cue.track.id == track.id
+        {
+            cue.now = true;
+            return;
+        }
+        self.drop_cue();
+        self.cue = Some(self.new_cue(track, true, first, now));
+    }
+
+    /// The session's next track is the one that is warm, or is got ready.
+    fn ensure_warm(&mut self, now: f64) {
+        let Some(heard) = &self.heard else {
+            return;
+        };
+        if self.cue.as_ref().is_some_and(|cue| cue.now) {
+            return;
+        }
+        let due = now - heard.since >= WARM_AFTER;
+        let next = self
+            .session
+            .as_ref()
+            .and_then(|session| session.peek_next().cloned());
+        let same = match (&self.cue, &next) {
+            (Some(cue), Some(next)) => cue.track.id == next.id,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.drop_cue();
+        if due
+            && self.gave_up.is_none()
+            && let Some(next) = next
+        {
+            self.cue = Some(self.new_cue(next, false, false, now));
+        }
+    }
+
+    /// One step of getting the cue ready; `Err`: it cannot be played.
+    fn advance_cue(&mut self, seen: Seen, now: f64) -> Result<(), String> {
+        let other = 1 - self.live;
+        let generation = self.generation;
+        let want_entry = self.start_on_beat;
+        let want_beats = self.match_beats || want_entry;
+        let tail_busy = self.tail.is_some();
+        let Some(cue) = self.cue.as_mut() else {
+            return Ok(());
+        };
+
+        if let Some(ask) = &cue.prepare {
+            match ask.poll(generation) {
+                Answer::Waiting if now - cue.asked < REQUEST_TIMEOUT => {}
+                Answer::Waiting => return Err("its stream took too long".to_owned()),
+                Answer::Ready(Ok(uri)) => {
+                    cue.prepare = None;
+                    cue.uri = Some(uri);
+                }
+                Answer::Ready(Err(why)) => return Err(why),
+                Answer::Lost => return Err("its stream was not found".to_owned()),
+            }
+        }
+
+        // (What the deck said is about this load only once it was sent.)
+        if cue.load_sent && cue.loaded_at.is_none() {
+            if let Some(why) = seen.failed {
+                return Err(why);
+            }
+            if seen.loaded {
+                cue.loaded_at = Some(now);
+            } else if now - cue.asked >= REQUEST_TIMEOUT {
+                return Err("it took too long to load".to_owned());
+            }
+        } else if cue.load_sent
+            && let Some(why) = seen.failed
+        {
+            return Err(why);
+        }
+        if !cue.load_sent
+            && !tail_busy
+            && let Some(uri) = cue.uri.clone()
+        {
+            cue.load_sent = true;
+            cue.asked = now;
+            self.decks[other].stop();
+            let _ = self.decks[other].poll_events();
+            self.decks[other].set_rate(1.0);
+            self.decks[other].set_gain(0.0);
+            self.gains[other] = 0.0;
+            self.decks[other].load(&uri, 0.0);
+        }
+
+        // Its beats: the first track of a session has no fade to go by them.
+        let want_entry = want_entry && !cue.first;
+        if want_beats
+            && !cue.first
+            && cue.beats_ask.is_none()
+            && (!cue.beats_asked || (want_entry && !cue.beats_for_entry))
+            && let Some(uri) = &cue.uri
+        {
+            let answer =
+                self.services
+                    .track_beats(&cue.track.id, uri, want_entry, length_of(&cue.track));
+            cue.beats_ask = Some(Ask { generation, answer });
+            cue.beats_asked = true;
+            cue.beats_for_entry = want_entry;
+        }
+        if let Some(ask) = &cue.beats_ask {
+            match ask.poll(generation) {
+                Answer::Waiting => {}
+                Answer::Ready(known) => {
+                    cue.known = known.or(cue.known);
+                    cue.beats_ask = None;
+                }
+                Answer::Lost => cue.beats_ask = None,
+            }
+        }
+
+        // "Start on the Beat": the loaded deck waits at the track's entry.
+        if cue.loaded_at.is_some() {
+            let wanted = if !want_entry {
+                Some(0.0)
+            } else if let Some(known) = &cue.known {
+                Some(known.entry_start())
+            } else if cue.beats_ask.is_some() {
+                None
+            } else {
+                Some(0.0)
+            };
+            cue.waiting_entry = wanted.is_none();
+            if let Some(at) = wanted
+                && (at - cue.start).abs() > 0.05
+            {
+                self.decks[other].seek(at);
+                cue.start = at;
+                cue.seeking = Some(now);
+            }
+            if let Some(since) = cue.seeking {
+                let deck = &self.decks[other];
+                let there = deck.state() == DeckState::Paused
+                    && (deck.position() - cue.start).abs() < ENTRY_THERE;
+                if there || now - since >= ENTRY_SEEK_TIMEOUT {
+                    cue.seeking = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The cue cannot be played: it is dropped, and the music goes on.
+    fn cue_failed(&mut self, why: String, now: f64) {
+        let Some(cue) = self.cue.take() else {
+            return;
+        };
+        if cue.load_sent {
+            self.clear(self.other());
+        }
+        self.failures += 1;
+        let give_up = self.failures >= MAX_FAILURES;
+        let message = format!("Could not play {} tracks in a row: {why}", self.failures);
+        let heard = self.heard.as_ref().map(|heard| heard.track.id.clone());
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if !cue.now {
+            session.remove(&cue.track.id);
+        } else if session.back().is_some() {
+            // (The session was on it: back on what came before, without it.)
+            session.remove(&cue.track.id);
+        }
+        if give_up {
+            if heard.is_some() {
+                self.gave_up = Some(message);
+            } else {
+                self.fail(message);
+            }
+            return;
+        }
+        // Asked for by hand: on to the one after it, as the user wanted to
+        // move on. (With nothing heard, the loop looks for the next track.)
+        if cue.now
+            && let Some(heard) = heard
+            && session.peek_next().is_some()
+        {
+            let next = session.skip().cloned();
+            if let Some(next) = next.filter(|next| next.id != heard) {
+                self.cue_now(next, false, now);
+            }
+        }
+    }
+
+    // ---- Transitions ----
+
+    /// The cue is next in the session: the session moves on to it.
+    fn commit_cue(&mut self) -> bool {
+        let (Some(cue), Some(session)) = (self.cue.as_mut(), self.session.as_mut()) else {
+            return false;
+        };
+        if cue.now {
+            return true;
+        }
+        if session
+            .peek_next()
+            .is_none_or(|next| next.id != cue.track.id)
+        {
+            return false;
+        }
+        session.advance();
+        cue.now = true;
+        true
+    }
+
+    /// The cue takes over at once, without a fade.
+    fn take_cue(&mut self, now: f64) {
+        let Some(cue) = self.cue.take() else {
+            return;
+        };
+        let Some(uri) = cue.uri else {
+            return;
+        };
+        self.clear(self.live);
+        self.live = self.other();
+        self.recover = None;
+        self.ease = None;
+        self.heard = Some(Heard {
+            track: cue.track,
+            uri,
+            start: cue.start,
+            since: now,
+            proven: false,
+            known: cue.known,
+            rate: 1.0,
+            grid: None,
+        });
+        self.set_gain(self.live, self.master);
+        if !self.paused {
+            self.decks[self.live].play();
+        }
+    }
+
+    /// What it takes to beat-match the cue with what is heard, or `None`
+    /// for a plain crossfade.
+    fn beat_sync(&mut self, cue: &mut Cue, now: f64) -> Option<BeatSync> {
+        if !self.match_beats {
+            return None;
+        }
+        let (incoming, arriving_in) = match (&cue.known, cue.beats_ask.take()) {
+            (Some(known), _) => (
+                Some(known.grid_at(cue.start).filter(BeatGrid::is_usable)?),
+                None,
+            ),
+            (None, Some(ask)) => (None, Some(ask)),
+            (None, None) => return None,
+        };
+        let generation = self.generation;
+        let deck = &self.decks[self.live];
+        let position = deck.position();
+        let length = deck.duration();
+        let heard = self.heard.as_mut()?;
+        let fresh = heard
+            .grid
+            .take()
+            .filter(|tail| (tail.until - position).abs() <= GRID_FRESH);
+        let (outgoing, arriving_out) = match fresh {
+            Some(TailGrid {
+                grid: Some(grid), ..
+            }) => (Some(grid), None),
+            Some(TailGrid { ask: Some(ask), .. }) => (None, Some(ask)),
+            // (Asked, and the track has no clear beat there.)
+            Some(_) => return None,
+            None => {
+                if length.or(length_of(&heard.track)).unwrap_or(0.0) < SHORTEST_TAIL {
+                    return None;
+                }
+                let near = heard
+                    .known
+                    .and_then(|known| known.intro)
+                    .filter(BeatGrid::is_usable)
+                    .map(|grid| grid.bpm);
+                let from = (position - GRID_WINDOW).max(0.0);
+                let answer = self.services.grid_of(&heard.uri, from, GRID_WINDOW, near);
+                (None, Some(Ask { generation, answer }))
+            }
+        };
+        Some(BeatSync {
+            incoming,
+            arriving_in,
+            known_in: None,
+            outgoing,
+            arriving_out,
+            matched: None,
+            matched_from: 0.0,
+            let_go: None,
+            last_read: now,
+            readings: Vec::new(),
+            nudge: None,
+            error: None,
+        })
+    }
+
+    /// Ask for the beats of the stretch before a planned fade ahead of time,
+    /// so that they are there when it starts.
+    fn read_tail_ahead(&mut self, start: f64, position: f64) {
+        if !self.match_beats || position < start - GRID_AHEAD {
+            return;
+        }
+        let generation = self.generation;
+        let Some(heard) = self.heard.as_mut() else {
+            return;
+        };
+        if let Some(tail) = heard.grid.as_mut() {
+            if let Some(ask) = &tail.ask {
+                match ask.poll(generation) {
+                    Answer::Waiting => {}
+                    Answer::Ready(grid) => {
+                        tail.grid = grid.filter(BeatGrid::is_usable);
+                        tail.ask = None;
+                    }
+                    Answer::Lost => tail.ask = None,
+                }
+            }
+            if (tail.until - start).abs() <= 1.0 {
+                return;
+            }
+        }
+        let near = heard
+            .known
+            .and_then(|known| known.intro)
+            .filter(BeatGrid::is_usable)
+            .map(|grid| grid.bpm);
+        let from = (start - GRID_WINDOW).max(0.0);
+        let answer = self.services.grid_of(&heard.uri, from, GRID_WINDOW, near);
+        heard.grid = Some(TailGrid {
+            until: start,
+            ask: Some(Ask { generation, answer }),
+            grid: None,
+        });
+    }
+
+    /// The cue fades in over `fade` seconds; the session has moved on to it.
+    fn begin_mix(&mut self, fade: f64, now: f64) {
+        let Some(mut cue) = self.cue.take() else {
+            return;
+        };
+        let Some(uri) = cue.uri.clone() else {
+            return;
+        };
+        self.ease = None;
+        self.recover = None;
+        self.beat = BeatView::default();
+        let sync = self.beat_sync(&mut cue, now);
+        let plain = sync.is_none();
+        self.mix = Some(Mix {
+            track: cue.track,
+            uri,
+            start: cue.start,
+            known: cue.known,
+            fade,
+            stage: Stage::Waiting { since: now },
+            sync,
+            rate: 1.0,
+            out_gone: false,
+        });
+        if plain {
+            self.run_incoming(now);
+        }
+    }
+
+    /// The incoming track plays and the curve starts. The fade never
+    /// outlasts the outgoing track.
+    fn run_incoming(&mut self, now: f64) {
+        let other = self.other();
+        let outgoing = &self.decks[self.live];
+        let left = match (outgoing.state(), outgoing.duration()) {
+            (DeckState::Playing, Some(length)) => Some((length - outgoing.position()).max(0.0)),
+            _ => None,
+        };
+        let Some(mix) = self.mix.as_mut() else {
+            return;
+        };
+        if mix.out_gone {
+            mix.fade = 0.0;
+        } else if let Some(left) = left {
+            mix.fade = mix.fade.min(left);
+        }
+        mix.stage = Stage::Running { began: now };
+        self.decks[other].play();
+    }
+
+    /// Hold the incoming track until its beats will land on the outgoing ones.
+    fn hold_for_the_beat(&mut self, now: f64, reheld: u8) {
+        let position_out = self.decks[self.live].position();
+        let position_in = self.decks[self.other()].position();
+        let Some(mix) = self.mix.as_mut() else {
+            return;
+        };
+        let Some(sync) = mix.sync.as_mut() else {
+            return;
+        };
+        let (Some(matched), Some(outgoing), Some(incoming)) =
+            (sync.matched, sync.outgoing, sync.incoming)
+        else {
+            return;
+        };
+        let wait = matched.start_delay(
+            &outgoing,
+            position_out,
+            &incoming,
+            position_in,
+            position_in,
+            SHORTEST_HOLD,
+        );
+        sync.matched_from = position_in;
+        mix.stage = Stage::Held {
+            due: now + wait.max(0.0),
+            reheld,
+        };
+    }
+
+    /// Give up matching: the incoming track plays at its own tempo, now.
+    fn go_plain(&mut self, now: f64) {
+        let other = self.other();
+        if let Some(mix) = self.mix.as_mut() {
+            mix.sync = None;
+            if mix.rate != 1.0 {
+                mix.rate = 1.0;
+                self.decks[other].set_rate(1.0);
+            }
+        }
+        self.beat.matched = false;
+        self.beat.stretch_percent = None;
+        self.beat.error_ms = None;
+        self.run_incoming(now);
+    }
+
+    fn show_beats(&mut self) {
+        if let Some(mix) = self.mix.take() {
+            self.show_beats_of(&mix);
+            self.mix = Some(mix);
+        }
+    }
+
+    fn step_mix(&mut self, outgoing: Seen, incoming: Seen, now: f64) {
+        if let Some(why) = incoming.failed {
+            return self.incoming_failed(why, now);
+        }
+        if let Some(mix) = self.mix.as_mut()
+            && (outgoing.ended || outgoing.failed.is_some())
+        {
+            mix.out_gone = true;
+        }
+        if incoming.ended {
+            return self.finish_mix(now);
+        }
+        if self.paused {
+            return;
+        }
+        let rate_out = self.heard.as_ref().map_or(1.0, |heard| heard.rate);
+        let generation = self.generation;
+        let (match_on, other) = (self.match_beats, self.other());
+        let Some(mix) = self.mix.as_mut() else {
+            return;
+        };
+        match mix.stage {
+            Stage::Waiting { since } => {
+                let from = mix.start;
+                let gone = mix.out_gone;
+                let Some(sync) = mix.sync.as_mut() else {
+                    return self.go_plain(now);
+                };
+                if gone || !match_on {
+                    return self.go_plain(now);
+                }
+                match sync.decide(generation, from, rate_out, now - since) {
+                    Decision::Wait => {}
+                    Decision::Plain => {
+                        self.show_beats();
+                        self.go_plain(now);
+                    }
+                    Decision::Match(matched) => {
+                        sync.matched = Some(matched);
+                        mix.rate = matched.rate;
+                        self.decks[other].set_rate(matched.rate);
+                        self.hold_for_the_beat(now, 0);
+                    }
+                }
+            }
+            Stage::Held { due, reheld } => {
+                if mix.out_gone || !match_on {
+                    return self.go_plain(now);
+                }
+                if now < due - LET_GO_EARLY {
+                    return;
+                }
+                // A late tick would start the track off the beat by as much.
+                // The next beat is better.
+                if now - due > LET_GO_LATE && reheld < MOST_REHELD {
+                    return self.hold_for_the_beat(now, reheld + 1);
+                }
+                if let Some(sync) = mix.sync.as_mut() {
+                    sync.let_go = Some(now);
+                    sync.last_read = now - READ_EVERY;
+                }
+                self.run_incoming(now);
+            }
+            Stage::Running { began } => {
+                if progress(now, began, mix.fade) >= 1.0 {
+                    return self.finish_mix(now);
+                }
+                self.follow(now);
+            }
+        }
+        self.show_beats();
+    }
+
+    /// Both tracks play: read how far their beats are apart, and nudge the
+    /// incoming one when it is too far. A tempo set now is heard later, so a
+    /// nudge is one measured dose, and the beats are compared again only
+    /// once it has been heard.
+    fn follow(&mut self, now: f64) {
+        let (live, other) = (self.live, self.other());
+        let Some(sync) = self.mix.as_mut().and_then(|mix| mix.sync.as_mut()) else {
+            return;
+        };
+        let (Some(matched), Some(outgoing), Some(incoming), Some(let_go)) =
+            (sync.matched, sync.outgoing, sync.incoming, sync.let_go)
+        else {
+            return;
+        };
+        if let Some(nudge) = sync.nudge.as_mut() {
+            if nudge.until.is_some_and(|until| now >= until) {
+                nudge.until = None;
+                self.decks[other].set_rate(matched.rate);
+            }
+            if now < nudge.heard {
+                return;
+            }
+            sync.nudge = None;
+            sync.readings.clear();
+        }
+        let position_in = self.decks[other].position();
+        if self.decks[live].state() != DeckState::Playing
+            || self.decks[other].state() != DeckState::Playing
+            || position_in < sync.matched_from + 0.1
+            || now - sync.last_read < READ_EVERY
+        {
+            return;
+        }
+        sync.last_read = now;
+        let error = matched.error(
+            &outgoing,
+            self.decks[live].position(),
+            &incoming,
+            position_in,
+        );
+        sync.error = Some(error);
+        // A deck's clock wanders in its first seconds: what it says then is
+        // shown, but nothing is done about it.
+        if now - let_go < CLOCK_SETTLES {
+            return;
+        }
+        sync.readings.push(error);
+        if sync.readings.len() < 3 {
+            return;
+        }
+        sync.readings.sort_by(f64::total_cmp);
+        let middle = sync.readings[1];
+        sync.readings.clear();
+        if middle.abs() >= NUDGE_FROM {
+            // Early beats: slower for a moment. `by` of the tempo for `lasts`
+            // seconds takes `by * lasts` seconds off the lead.
+            let by = (middle / NUDGE_OVER).clamp(-NUDGE_MOST, NUDGE_MOST);
+            let lasts = middle / by;
+            self.decks[other].set_rate(matched.rate * (1.0 - by));
+            sync.nudge = Some(Nudge {
+                until: Some(now + lasts),
+                heard: now + lasts + NUDGE_HEARD + 0.1,
+            });
+        }
+    }
+
+    /// The fade is over: the old deck is let go, and the other one is live.
+    fn finish_mix(&mut self, now: f64) {
+        let Some(mix) = self.mix.take() else {
+            return;
+        };
+        self.show_beats_of(&mix);
+        self.clear(self.live);
+        self.live = self.other();
+        self.install_mixed(mix, now);
+        self.recover = None;
+        self.set_gain(self.live, self.master);
+    }
+
+    fn show_beats_of(&mut self, mix: &Mix) {
+        if let Some(sync) = &mix.sync {
+            let rate_out = self.heard.as_ref().map_or(1.0, |heard| heard.rate);
+            self.beat = BeatView {
+                bpm_out: sync.outgoing.map(|grid| grid.bpm * rate_out),
+                bpm_in: sync.incoming.map(|grid| grid.bpm),
+                stretch_percent: sync.matched.map(|m| (m.rate - 1.0) * 100.0),
+                matched: sync.matched.is_some(),
+                error_ms: sync.error.map(|error| error * 1000.0),
+            };
+        }
+    }
+
+    /// The incoming track of `mix` is the one that is heard now.
+    fn install_mixed(&mut self, mix: Mix, now: f64) {
+        let rate = match &mix.sync {
+            // (A nudge under way ends here.)
+            Some(sync) => sync.matched.map_or(mix.rate, |matched| matched.rate),
+            None => mix.rate,
+        };
+        if rate != mix.rate || mix.sync.as_ref().is_some_and(|sync| sync.nudge.is_some()) {
+            self.decks[self.live].set_rate(rate);
+        }
+        let known = mix
+            .known
+            .or(mix.sync.as_ref().and_then(|sync| sync.known_in));
+        self.heard = Some(Heard {
+            track: mix.track,
+            uri: mix.uri,
+            start: mix.start,
+            // (It has been on for a whole fade: the next one is warmed now.)
+            since: now - WARM_AFTER,
+            proven: false,
+            known,
+            rate,
+            grid: None,
+        });
+        self.ease_home(now);
+    }
+
+    /// One crossfade at a time: a running one ends quickly, on the incoming
+    /// track.
+    fn cut_mix_short(&mut self, now: f64) {
+        let Some(mut mix) = self.mix.take() else {
+            return;
+        };
+        self.show_beats_of(&mix);
+        let (old, new) = (self.live, self.other());
+        let at = self.paused_at.unwrap_or(now);
+        let (from_out, from_in) = match mix.stage {
+            Stage::Running { began } => {
+                let gains = equal_power(progress(at, began, mix.fade));
+                (gains.outgoing, gains.incoming)
+            }
+            // Cut short before the beat came: it just plays.
+            _ => {
+                self.decks[new].set_rate(1.0);
+                mix.rate = 1.0;
+                mix.sync = None;
+                self.beat.matched = false;
+                self.beat.stretch_percent = None;
+                self.beat.error_ms = None;
+                if !self.paused {
+                    self.decks[new].play();
+                }
+                (1.0, 0.0)
+            }
+        };
+        if self.paused || mix.out_gone {
+            self.clear(old);
+        } else {
+            self.tail = Some(Tail {
+                deck: old,
+                from: from_out,
+                at: now,
+            });
+        }
+        self.live = new;
+        self.install_mixed(mix, now);
+        self.recover = Some((from_in, now));
+    }
+
+    /// Put the session back on the track that is heard, after a transition
+    /// that was called off. `dropped` does not come back in the queue.
+    fn unwind(&mut self, dropped: Option<&str>) {
+        let (Some(heard), Some(session)) = (&self.heard, self.session.as_mut()) else {
+            return;
+        };
+        if session.peek_next().is_some_and(|t| t.id == heard.track.id) {
+            // It came by Previous: what is heard waits first in the queue.
+            session.advance();
+        } else {
+            while session.current().is_some_and(|t| t.id != heard.track.id) {
+                if session.back().is_none() {
+                    break;
+                }
+            }
+        }
+        if let Some(id) = dropped {
+            session.remove(id);
+        }
+    }
+
+    /// A seek on the track that fades out calls the fade off: it comes back to
+    /// full volume, and the other one is warm again.
+    fn cancel_mix(&mut self, now: f64) {
+        let Some(mix) = self.mix.take() else {
+            return;
+        };
+        let other = self.other();
+        let at = self.paused_at.unwrap_or(now);
+        let from = match mix.stage {
+            Stage::Running { began } => equal_power(progress(at, began, mix.fade)).outgoing,
+            _ => 1.0,
+        };
+        self.decks[other].pause();
+        self.decks[other].set_rate(1.0);
+        self.set_gain(other, 0.0);
+        self.decks[other].seek(mix.start);
+        self.unwind(None);
+        self.cue = Some(Cue {
+            track: mix.track,
+            now: false,
+            first: false,
+            asked: now,
+            prepare: None,
+            uri: Some(mix.uri),
+            load_sent: true,
+            loaded_at: Some(now),
+            start: mix.start,
+            seeking: Some(now),
+            waiting_entry: false,
+            beats_ask: None,
+            beats_asked: mix.known.is_some(),
+            beats_for_entry: mix.known.is_some_and(|known| known.entry.is_some()),
+            known: mix.known,
+        });
+        self.recover = Some((from, now));
+        self.ease_home(now);
+        self.beat.matched = false;
+        self.beat.error_ms = None;
+    }
+
+    /// The incoming track broke during its fade: the outgoing one carries on,
+    /// if it still can.
+    fn incoming_failed(&mut self, why: String, now: f64) {
+        let Some(mix) = self.mix.take() else {
+            return;
+        };
+        let at = self.paused_at.unwrap_or(now);
+        let from = match mix.stage {
+            Stage::Running { began } => equal_power(progress(at, began, mix.fade)).outgoing,
+            _ => 1.0,
+        };
+        self.clear(self.other());
+        self.failures += 1;
+        let give_up = self.failures >= MAX_FAILURES;
+        let message = format!("Could not play {} tracks in a row: {why}", self.failures);
+        self.beat.matched = false;
+        self.beat.error_ms = None;
+        if mix.out_gone {
+            // Nothing left to hear; the loop moves on to the next track.
+            self.clear(self.live);
+            self.heard = None;
+            if let Some(session) = self.session.as_mut()
+                && session.back().is_some()
+            {
+                session.remove(&mix.track.id);
+            }
+            if give_up {
+                self.fail(message);
+            }
+            return;
+        }
+        self.unwind(Some(&mix.track.id));
+        self.recover = Some((from, now));
+        self.ease_home(now);
+        if give_up {
+            self.gave_up = Some(message);
+        }
+    }
+
+    /// The track that was heard ended or broke, with no fade running.
+    fn heard_gone(&mut self, failed: Option<String>) {
+        let Some(heard) = self.heard.take() else {
+            return;
+        };
+        // (A track that ends as soon as it starts did not play either.)
+        if failed.is_some() || !heard.proven {
+            self.failures += 1;
+        }
+        let reason = failed.unwrap_or_else(|| "it ended at once".to_owned());
+        self.clear(self.live);
+        self.ease = None;
+        self.recover = None;
+        if let Some(message) = self.gave_up.take() {
+            return self.fail(message);
+        }
+        if self.failures >= MAX_FAILURES {
+            return self.fail(format!(
+                "Could not play {} tracks in a row: {reason}",
+                self.failures
+            ));
+        }
+        if self.cue.as_ref().is_some_and(|cue| !cue.now) && !self.commit_cue() {
+            self.drop_cue();
+        }
+    }
+
+    /// One tick with no fade running.
+    fn step_steady(&mut self, live: Seen, other: Seen, now: f64) {
+        if let Some(heard) = self.heard.as_mut()
+            && !heard.proven
+            && self.decks[self.live].state() == DeckState::Playing
+            && self.decks[self.live].position() - heard.start >= PROVEN_AFTER
+        {
+            heard.proven = true;
+            self.failures = 0;
+        }
+        if live.failed.is_some() || live.ended {
+            self.heard_gone(live.failed);
+            if self.error.is_some() {
+                return;
+            }
+        }
+        self.ensure_warm(now);
+        if let Err(why) = self.advance_cue(other, now) {
+            self.cue_failed(why, now);
+            if self.error.is_some() {
+                return;
+            }
+        }
+
+        if self.heard.is_none() {
+            if self.cue.is_none() {
+                let Some(session) = self.session.as_mut() else {
+                    return;
+                };
+                match session.advance().cloned() {
+                    Some(track) => self.cue_now(track, false, now),
+                    None if self.refill.is_none() && session.refill_request().is_none() => {
+                        self.fail("The DJ has run out of music".to_owned());
+                    }
+                    None => {}
+                }
+            } else if self.cue.as_ref().is_some_and(|cue| cue.ready(now)) {
+                self.take_cue(now);
+            }
+            return;
+        }
+
+        if self.cue.as_ref().is_some_and(|c| c.now && c.ready(now)) {
+            if self.paused {
+                self.take_cue(now);
+            } else {
+                self.begin_mix(self.crossfade, now);
+            }
+            return;
+        }
+        if self.paused || self.decks[self.live].state() != DeckState::Playing {
+            return;
+        }
+
+        let Some(heard) = &self.heard else {
+            return;
+        };
+        let Some(cue) = self.cue.as_ref().filter(|cue| !cue.now) else {
+            return;
+        };
+        let deck = &self.decks[self.live];
+        let position = deck.position();
+        let length = deck.duration().or_else(|| length_of(&heard.track));
+        let next_length = cue
+            .loaded_at
+            .and_then(|_| self.decks[1 - self.live].duration())
+            .or_else(|| length_of(&cue.track));
+        let usable = cue.usable();
+        let plan = plan_transition(
+            length.map(seconds),
+            seconds(position),
+            next_length.map(seconds),
+            seconds(self.crossfade),
+        );
+        let Some(start) = plan.start_at.filter(|_| !plan.is_cut()) else {
+            return;
+        };
+        self.read_tail_ahead(start.as_secs_f64(), position);
+        if usable && plan.should_start(seconds(position)) && self.commit_cue() {
+            self.begin_mix(plan.fade.as_secs_f64(), now);
+        }
+    }
+
+    // ---- Commands ----
+
+    fn set_paused(&mut self, paused: bool, now: f64) {
+        if self.error.is_some() {
+            if !paused {
+                self.retry();
+            }
+            return;
+        }
+        if (self.session.is_none() && self.starting.is_none()) || paused == self.paused {
+            return;
+        }
+        self.paused = paused;
+        let (live, other) = (self.live, self.other());
+        let heard = self.heard.is_some();
+        if paused {
+            self.paused_at = Some(now);
+            if heard {
+                self.decks[live].pause();
+            }
+            if let Some(mix) = self.mix.as_mut() {
+                match mix.stage {
+                    Stage::Running { .. } => self.decks[other].pause(),
+                    // The beat it waited for is gone: worked out again.
+                    _ => mix.stage = Stage::Waiting { since: now },
+                }
+            }
+            return;
+        }
+        let away = now - self.paused_at.take().unwrap_or(now);
+        let out_gone = self.mix.as_ref().is_some_and(|mix| mix.out_gone);
+        if heard && !out_gone {
+            self.decks[live].play();
+        }
+        if let Some(mix) = self.mix.as_mut() {
+            match &mut mix.stage {
+                Stage::Running { began } => {
+                    *began += away;
+                    self.decks[other].play();
+                }
+                Stage::Waiting { since } => *since = now,
+                Stage::Held { .. } => mix.stage = Stage::Waiting { since: now },
+            }
+            if let Some(sync) = mix.sync.as_mut() {
+                if let Some(let_go) = sync.let_go.as_mut() {
+                    *let_go += away;
+                }
+                sync.last_read += away;
+                if let Some(nudge) = sync.nudge.as_mut() {
+                    nudge.heard += away;
+                    if let Some(until) = nudge.until.as_mut() {
+                        *until += away;
+                    }
+                }
+            }
+        }
+        if let Some((_, began)) = self.ease.as_mut() {
+            *began += away;
+        }
+    }
+
+    /// `target` is what the session moved to.
+    fn go_to(&mut self, target: Option<Track>, now: f64) {
+        let Some(track) = target else {
+            return;
+        };
+        if self.heard.as_ref().is_some_and(|h| h.track.id == track.id) {
+            // Back where it was (Next, then Previous, before anything moved).
+            if let Some(cue) = self.cue.as_mut() {
+                cue.now = false;
+            }
+            return;
+        }
+        self.cue_now(track, false, now);
+    }
+
+    fn next(&mut self, now: f64) {
+        if self.error.is_some() {
+            return self.retry();
+        }
+        if self.session.is_none() {
+            return;
+        }
+        if self.gave_up.take().is_some() {
+            self.failures = MAX_FAILURES - 1;
+        }
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|session| session.peek_next().is_none())
+        {
+            return;
+        }
+        self.cut_mix_short(now);
+        let target = self
+            .session
+            .as_mut()
+            .and_then(|session| session.skip().cloned());
+        self.go_to(target, now);
+    }
+
+    fn previous(&mut self, now: f64) {
+        if self.error.is_some() {
+            return self.retry();
+        }
+        if self.session.is_none() {
+            return;
+        }
+        self.cut_mix_short(now);
+        let pending = self.cue.as_ref().is_some_and(|cue| cue.now);
+        let can_go_back = self.session.as_ref().is_some_and(DjSession::can_go_back);
+        if !pending && let Some(heard) = &self.heard {
+            let played = self.decks[self.live].position() - heard.start;
+            if played > RESTART_AFTER || !can_go_back {
+                self.decks[self.live].seek(0.0);
+                return;
+            }
+        }
+        let target = self
+            .session
+            .as_mut()
+            .and_then(|session| session.back().cloned());
+        self.go_to(target, now);
+    }
+
+    fn seek(&mut self, to: f64, now: f64) {
+        if self.heard.is_none() || !to.is_finite() {
+            return;
+        }
+        if self.mix.as_ref().is_some_and(|mix| mix.out_gone) {
+            return;
+        }
+        self.cancel_mix(now);
+        let deck = &mut self.decks[self.live];
+        let end = deck
+            .duration()
+            .or_else(|| self.heard.as_ref().and_then(|h| length_of(&h.track)));
+        let to = end.map_or(to.max(0.0), |end| to.clamp(0.0, end.max(0.0)));
+        deck.seek(to);
+    }
+
+    fn phase(&self) -> Phase {
+        if self.error.is_some() {
+            Phase::Error
+        } else if self.session.is_none() {
+            if self.starting.is_some() {
+                Phase::Starting
+            } else {
+                Phase::Idle
+            }
+        } else if self.heard.is_none() {
+            Phase::Starting
+        } else if self.paused {
+            Phase::Paused
+        } else if self
+            .mix
+            .as_ref()
+            .is_some_and(|mix| matches!(mix.stage, Stage::Running { .. }))
+        {
+            Phase::Mixing
+        } else {
+            Phase::Playing
+        }
+    }
+}
+
+impl<D: Deck> DjDriver for DjEngine<D> {
+    fn command(&mut self, command: Command) {
+        let now = (self.clock)();
+        match command {
+            Command::Start(seed) => self.start(seed, now),
+            Command::Play => self.set_paused(false, now),
+            Command::Pause => self.set_paused(true, now),
+            Command::TogglePlay => {
+                let paused = !self.paused;
+                self.set_paused(paused, now);
+            }
+            Command::Next => self.next(now),
+            Command::Previous => self.previous(now),
+            Command::Seek(to) => self.seek(to, now),
+            Command::SetMaster(master) => {
+                if master.is_finite() {
+                    self.master = master.clamp(0.0, 1.0);
+                    self.push_gains(now);
+                }
+            }
+            Command::SetCrossfade(crossfade) => {
+                if crossfade.is_finite() {
+                    self.crossfade = crossfade.clamp(0.0, MAX_CROSSFADE.as_secs_f64());
+                }
+            }
+            Command::SetMatchBeats(on) => self.match_beats = on,
+            Command::SetStartOnBeat(on) => self.start_on_beat = on,
+            Command::PlayNext(id) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.move_to(&id, 0);
+                }
+            }
+            Command::Remove(id) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.remove(&id);
+                }
+            }
+            Command::MoveTo(id, index) => {
+                if let Some(session) = self.session.as_mut() {
+                    session.move_to(&id, index);
+                }
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = (self.clock)();
+        let mut seen = [read(&mut self.decks[0]), read(&mut self.decks[1])];
+        self.step_tail(now);
+        self.poll_start(now);
+        if self.session.is_none() || self.error.is_some() {
+            return;
+        }
+        self.poll_refill(now);
+        let live = std::mem::take(&mut seen[self.live]);
+        let other = std::mem::take(&mut seen[1 - self.live]);
+        if self.mix.is_some() {
+            self.step_mix(live, other, now);
+        } else {
+            self.step_steady(live, other, now);
+        }
+        if self.error.is_some() {
+            return;
+        }
+        self.step_ease(now);
+        self.push_gains(now);
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let now = (self.clock)();
+        let target = self
+            .cue
+            .as_ref()
+            .filter(|cue| cue.now)
+            .map(|cue| &cue.track);
+        let session = self.session.as_ref();
+        let (current, incoming) = match (&self.heard, &self.mix) {
+            (Some(heard), Some(mix)) => (Some(&heard.track), Some(&mix.track)),
+            (Some(heard), None) => (Some(&heard.track), target),
+            (None, _) => (target.or(session.and_then(DjSession::current)), None),
+        };
+        let deck = &self.decks[self.live];
+        let (position, duration) = match &self.heard {
+            Some(heard) => (
+                deck.position(),
+                deck.duration().or_else(|| length_of(&heard.track)),
+            ),
+            None => (0.0, current.and_then(length_of)),
+        };
+        let mix = self.mix.as_ref().map_or(0.0, |mix| match mix.stage {
+            Stage::Running { began } => progress(self.paused_at.unwrap_or(now), began, mix.fade),
+            _ => 0.0,
+        });
+        Snapshot {
+            phase: self.phase(),
+            current: current.map(TrackView::from),
+            incoming: incoming.map(TrackView::from),
+            queue: session.map_or_else(Vec::new, |session| {
+                session.upcoming().iter().map(TrackView::from).collect()
+            }),
+            position,
+            duration,
+            mix,
+            master: self.master,
+            crossfade: self.crossfade,
+            match_beats: self.match_beats,
+            start_on_beat: self.start_on_beat,
+            beat: self.beat,
+            can_go_back: session.is_some_and(DjSession::can_go_back),
+            error: self.error.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Sender, channel};
+
+    use kinora_core::beats::{Entry, EntryFound};
+    use kinora_core::dj::{Artist, DjOptions, RadioSource, TrackKind};
+
+    use super::*;
+
+    // ---- A deck on virtual time ----
+
+    #[derive(Default)]
+    struct World {
+        lengths: HashMap<String, f64>,
+        bad: HashSet<String>,
+        load_time: f64,
+    }
+
+    struct DeckInner {
+        state: DeckState,
+        uri: Option<String>,
+        start: f64,
+        position: f64,
+        duration: Option<f64>,
+        gain: f64,
+        rate: f64,
+        events: Vec<DeckEvent>,
+        loading: Option<f64>,
+        rates: Vec<f64>,
+        loads: Vec<String>,
+        stops: u32,
+    }
+
+    #[derive(Clone)]
+    struct FakeDeck {
+        inner: Arc<Mutex<DeckInner>>,
+        world: Arc<Mutex<World>>,
+    }
+
+    impl FakeDeck {
+        fn new(world: Arc<Mutex<World>>) -> Self {
+            Self {
+                inner: Arc::new(Mutex::new(DeckInner {
+                    state: DeckState::Idle,
+                    uri: None,
+                    start: 0.0,
+                    position: 0.0,
+                    duration: None,
+                    gain: 1.0,
+                    rate: 1.0,
+                    events: Vec::new(),
+                    loading: None,
+                    rates: Vec::new(),
+                    loads: Vec::new(),
+                    stops: 0,
+                })),
+                world,
+            }
+        }
+
+        fn step(&self, dt: f64) {
+            let mut d = self.inner.lock().unwrap();
+            if let Some(left) = d.loading {
+                if left - dt > 0.0 {
+                    d.loading = Some(left - dt);
+                } else {
+                    d.loading = None;
+                    let uri = d.uri.clone().unwrap_or_default();
+                    let world = self.world.lock().unwrap();
+                    if world.bad.contains(&uri) {
+                        d.state = DeckState::Failed;
+                        d.events.push(DeckEvent::Failed("cannot open".into()));
+                    } else {
+                        d.state = DeckState::Paused;
+                        d.position = d.start;
+                        d.duration = Some(world.lengths.get(&uri).copied().unwrap_or(200.0));
+                        d.events.push(DeckEvent::Loaded);
+                    }
+                }
+            } else if d.state == DeckState::Playing {
+                d.position += dt * d.rate;
+                if let Some(length) = d.duration
+                    && d.position >= length
+                {
+                    d.position = length;
+                    d.state = DeckState::Ended;
+                    d.events.push(DeckEvent::Ended);
+                }
+            }
+        }
+    }
+
+    impl Deck for FakeDeck {
+        fn load(&mut self, uri: &str, start: f64) {
+            let load_time = self.world.lock().unwrap().load_time;
+            let mut d = self.inner.lock().unwrap();
+            d.state = DeckState::Loading;
+            d.uri = Some(uri.to_owned());
+            d.start = start;
+            d.position = start;
+            d.duration = None;
+            d.loading = Some(load_time);
+            d.loads.push(uri.to_owned());
+        }
+        fn play(&mut self) {
+            let mut d = self.inner.lock().unwrap();
+            if d.state == DeckState::Paused {
+                d.state = DeckState::Playing;
+            }
+        }
+        fn pause(&mut self) {
+            let mut d = self.inner.lock().unwrap();
+            if d.state == DeckState::Playing {
+                d.state = DeckState::Paused;
+            }
+        }
+        fn stop(&mut self) {
+            let mut d = self.inner.lock().unwrap();
+            d.state = DeckState::Idle;
+            d.uri = None;
+            d.position = 0.0;
+            d.duration = None;
+            d.loading = None;
+            d.stops += 1;
+        }
+        fn seek(&mut self, seconds: f64) {
+            self.inner.lock().unwrap().position = seconds;
+        }
+        fn set_gain(&mut self, gain: f64) {
+            self.inner.lock().unwrap().gain = gain;
+        }
+        fn set_rate(&mut self, rate: f64) {
+            let mut d = self.inner.lock().unwrap();
+            d.rate = rate;
+            d.rates.push(rate);
+        }
+        fn state(&self) -> DeckState {
+            self.inner.lock().unwrap().state
+        }
+        fn position(&self) -> f64 {
+            self.inner.lock().unwrap().position
+        }
+        fn duration(&self) -> Option<f64> {
+            self.inner.lock().unwrap().duration
+        }
+        fn poll_events(&mut self) -> Vec<DeckEvent> {
+            std::mem::take(&mut self.inner.lock().unwrap().events)
+        }
+    }
+
+    // ---- Services that answer as a test says ----
+
+    #[derive(Default)]
+    struct Script {
+        fail_prepare: HashSet<String>,
+        hold_prepare: HashSet<String>,
+        drop_prepare: HashSet<String>,
+        held_prepares: Vec<(String, Sender<Result<String, String>>)>,
+        prepared: Vec<String>,
+        starts: Vec<Sender<Result<DjSession, String>>>,
+        refills: Vec<(RadioRequest, Sender<Result<RadioPage, String>>)>,
+        beats: HashMap<String, TrackBeats>,
+        hold_beats: bool,
+        held_beats: Vec<(String, Sender<Option<TrackBeats>>)>,
+        beat_asks: Vec<(String, bool)>,
+        grid: Option<BeatGrid>,
+        hold_grid: bool,
+        held_grids: Vec<Sender<Option<BeatGrid>>>,
+        grid_asks: Vec<(String, f64, f64, Option<f64>)>,
+    }
+
+    #[derive(Default)]
+    struct FakeServices(Mutex<Script>);
+
+    impl Services for FakeServices {
+        fn start(&self, _seed: DjSeed) -> Receiver<Result<DjSession, String>> {
+            let (send, answer) = channel();
+            self.0.lock().unwrap().starts.push(send);
+            answer
+        }
+        fn refill(&self, request: RadioRequest) -> Receiver<Result<RadioPage, String>> {
+            let (send, answer) = channel();
+            self.0.lock().unwrap().refills.push((request, send));
+            answer
+        }
+        fn prepare(&self, video_id: &str) -> Receiver<Result<String, String>> {
+            let (send, answer) = channel();
+            let mut s = self.0.lock().unwrap();
+            s.prepared.push(video_id.to_owned());
+            if s.drop_prepare.contains(video_id) {
+                drop(send);
+            } else if s.fail_prepare.contains(video_id) {
+                let _ = send.send(Err("no stream".to_owned()));
+            } else if s.hold_prepare.contains(video_id) {
+                s.held_prepares.push((video_id.to_owned(), send));
+            } else {
+                let _ = send.send(Ok(uri(video_id)));
+            }
+            answer
+        }
+        fn track_beats(
+            &self,
+            video_id: &str,
+            _uri: &str,
+            entry: bool,
+            _length: Option<f64>,
+        ) -> Receiver<Option<TrackBeats>> {
+            let (send, answer) = channel();
+            let mut s = self.0.lock().unwrap();
+            s.beat_asks.push((video_id.to_owned(), entry));
+            if s.hold_beats {
+                s.held_beats.push((video_id.to_owned(), send));
+            } else {
+                let _ = send.send(s.beats.get(video_id).copied());
+            }
+            answer
+        }
+        fn grid_of(
+            &self,
+            uri: &str,
+            start: f64,
+            seconds: f64,
+            near: Option<f64>,
+        ) -> Receiver<Option<BeatGrid>> {
+            let (send, answer) = channel();
+            let mut s = self.0.lock().unwrap();
+            s.grid_asks.push((uri.to_owned(), start, seconds, near));
+            if s.hold_grid {
+                s.held_grids.push(send);
+            } else {
+                let _ = send.send(s.grid);
+            }
+            answer
+        }
+    }
+
+    // ---- The rig ----
+
+    const TICK: f64 = 0.02;
+
+    fn uri(id: &str) -> String {
+        format!("uri:{id}")
+    }
+
+    fn track(id: &str, length: u64) -> Track {
+        Track {
+            id: id.to_owned(),
+            title: format!("Song {id}"),
+            artists: vec![Artist {
+                name: format!("Artist {id}"),
+                channel_id: None,
+            }],
+            album: None,
+            duration: Some(Duration::from_secs(length)),
+            thumbnail: None,
+            year: None,
+            kind: TrackKind::Song,
+        }
+    }
+
+    fn tracks(ids: &[&str]) -> Vec<Track> {
+        ids.iter().map(|id| track(id, 200)).collect()
+    }
+
+    fn seed() -> DjSeed {
+        DjSeed::Playlist {
+            id: "PLtest".to_owned(),
+            title: None,
+            shuffle: false,
+        }
+    }
+
+    fn page(tracks: Vec<Track>) -> RadioPage {
+        RadioPage {
+            tracks,
+            continuation: None,
+            source: RadioSource::Music,
+            personal: false,
+        }
+    }
+
+    fn session(tracks: Vec<Track>, refill_below: usize) -> DjSession {
+        let options = DjOptions {
+            avoid_repeats: true,
+            refill_below,
+        };
+        DjSession::start(seed(), options, page(tracks))
+    }
+
+    fn grid(bpm: f64, anchor: f64) -> BeatGrid {
+        BeatGrid {
+            bpm,
+            anchor,
+            confidence: 0.8,
+        }
+    }
+
+    struct Rig {
+        engine: DjEngine<FakeDeck>,
+        decks: [FakeDeck; 2],
+        services: Arc<FakeServices>,
+        world: Arc<Mutex<World>>,
+        clock: Arc<Mutex<f64>>,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let world = Arc::new(Mutex::new(World {
+                load_time: 0.1,
+                ..World::default()
+            }));
+            let decks = [FakeDeck::new(world.clone()), FakeDeck::new(world.clone())];
+            let services = Arc::new(FakeServices::default());
+            let clock = Arc::new(Mutex::new(1000.0));
+            let time = clock.clone();
+            let engine = DjEngine::with_clock(
+                decks[0].clone(),
+                decks[1].clone(),
+                services.clone(),
+                move || *time.lock().unwrap(),
+            );
+            Self {
+                engine,
+                decks,
+                services,
+                world,
+                clock,
+            }
+        }
+
+        /// A session of these tracks, its first one playing.
+        fn begin(tracks: Vec<Track>) -> Self {
+            let mut rig = Self::new();
+            rig.play_session(tracks, 0);
+            rig
+        }
+
+        fn play_session(&mut self, tracks: Vec<Track>, refill_below: usize) {
+            for track in &tracks {
+                if let Some(length) = track.duration {
+                    self.world
+                        .lock()
+                        .unwrap()
+                        .lengths
+                        .insert(uri(&track.id), length.as_secs_f64());
+                }
+            }
+            self.cmd(Command::Start(seed()));
+            self.answer_start(Ok(session(tracks, refill_below)));
+            self.run(0.3);
+        }
+
+        fn answer_start(&self, answer: Result<DjSession, String>) {
+            let send = self.services.0.lock().unwrap().starts.pop().unwrap();
+            send.send(answer).unwrap();
+        }
+
+        fn cmd(&mut self, command: Command) {
+            self.engine.command(command);
+        }
+
+        fn step(&mut self, dt: f64) {
+            *self.clock.lock().unwrap() += dt;
+            for deck in &self.decks {
+                deck.step(dt);
+            }
+            self.engine.tick();
+        }
+
+        fn run(&mut self, seconds: f64) {
+            for _ in 0..(seconds / TICK).round() as usize {
+                self.step(TICK);
+            }
+        }
+
+        /// Run until `done`, for at most `seconds`.
+        fn run_until(&mut self, seconds: f64, done: impl Fn(&Snapshot) -> bool) -> bool {
+            for _ in 0..(seconds / TICK).round() as usize {
+                if done(&self.snap()) {
+                    return true;
+                }
+                self.step(TICK);
+            }
+            done(&self.snap())
+        }
+
+        fn snap(&self) -> Snapshot {
+            self.engine.snapshot()
+        }
+
+        fn current(&self) -> Option<String> {
+            self.snap().current.map(|t| t.id)
+        }
+
+        fn incoming(&self) -> Option<String> {
+            self.snap().incoming.map(|t| t.id)
+        }
+
+        fn queue(&self) -> Vec<String> {
+            self.snap().queue.into_iter().map(|t| t.id).collect()
+        }
+
+        fn deck_of(&self, id: &str) -> Option<&FakeDeck> {
+            let uri = uri(id);
+            self.decks
+                .iter()
+                .find(|deck| deck.inner.lock().unwrap().uri.as_deref() == Some(&uri))
+        }
+
+        fn state_of(&self, id: &str) -> Option<DeckState> {
+            self.deck_of(id).map(|deck| deck.state())
+        }
+
+        fn gain_of(&self, id: &str) -> f64 {
+            self.deck_of(id).unwrap().inner.lock().unwrap().gain
+        }
+
+        fn rate_of(&self, id: &str) -> f64 {
+            self.deck_of(id).unwrap().inner.lock().unwrap().rate
+        }
+
+        fn position_of(&self, id: &str) -> f64 {
+            self.deck_of(id).unwrap().position()
+        }
+
+        fn script(&self) -> std::sync::MutexGuard<'_, Script> {
+            self.services.0.lock().unwrap()
+        }
+
+        fn history_len(&self) -> usize {
+            self.engine.session.as_ref().unwrap().history().len()
+        }
+
+        /// Warm, then jump to `at` seconds of the current track.
+        fn warm_and_seek(&mut self, at: f64) {
+            self.run(3.5);
+            self.cmd(Command::Seek(at));
+            self.step(TICK);
+        }
+
+        /// Into the planned crossfade of a 200 s track (6 s from 194 s).
+        fn run_into_fade(&mut self) {
+            self.warm_and_seek(193.5);
+            assert!(self.run_until(1.0, |s| s.phase == Phase::Mixing), "no fade");
+        }
+    }
+
+    fn close(a: f64, b: f64, within: f64) -> bool {
+        (a - b).abs() <= within
+    }
+
+    // ---- Playing ----
+
+    #[test]
+    fn starts_from_a_seed_and_plays_the_first_track() {
+        let mut rig = Rig::new();
+        assert_eq!(rig.snap().phase, Phase::Idle);
+        rig.cmd(Command::Start(seed()));
+        assert_eq!(rig.snap().phase, Phase::Starting);
+        rig.step(TICK);
+        assert_eq!(rig.snap().phase, Phase::Starting);
+        rig.answer_start(Ok(session(tracks(&["a", "b", "c"]), 0)));
+        rig.step(TICK);
+        assert_eq!(rig.current().as_deref(), Some("a"));
+        assert_eq!(rig.snap().phase, Phase::Starting);
+        rig.run(0.3);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Playing);
+        assert_eq!(snap.current.unwrap().title, "Song a");
+        assert_eq!(snap.duration, Some(200.0));
+        assert!(snap.position > 0.0);
+        assert_eq!(rig.state_of("a"), Some(DeckState::Playing));
+        assert_eq!(rig.gain_of("a"), 1.0);
+        assert_eq!(rig.queue(), ["b", "c"]);
+        assert!(!snap.can_go_back);
+    }
+
+    #[test]
+    fn a_video_seed_plays_the_video_itself() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::Start(DjSeed::Video("a".to_owned())));
+        let answer = DjSession::start(
+            DjSeed::Video("a".to_owned()),
+            DjOptions {
+                avoid_repeats: true,
+                refill_below: 0,
+            },
+            page(tracks(&["a", "b"])),
+        );
+        rig.answer_start(Ok(answer));
+        rig.run(0.3);
+        assert_eq!(rig.current().as_deref(), Some("a"));
+        assert_eq!(rig.queue(), ["b"]);
+    }
+
+    #[test]
+    fn the_next_track_is_warmed_paused_on_the_other_deck() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        assert!(rig.deck_of("b").is_none(), "warms only once under way");
+        rig.run(3.5);
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused));
+        assert_eq!(rig.gain_of("b"), 0.0);
+        assert_eq!(rig.state_of("a"), Some(DeckState::Playing));
+        assert_eq!(rig.script().prepared, ["a", "b"]);
+    }
+
+    #[test]
+    fn the_crossfade_follows_the_equal_power_curve_times_the_master() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.cmd(Command::SetMaster(0.5));
+        rig.run(3.5);
+        rig.cmd(Command::Seek(193.5));
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Mixing));
+        let snap = rig.snap();
+        assert_eq!(snap.current.unwrap().id, "a");
+        assert_eq!(snap.incoming.unwrap().id, "b");
+        assert_eq!(rig.queue(), ["c"], "the incoming track left the queue");
+        rig.run(3.0);
+        let snap = rig.snap();
+        assert!(close(snap.mix, 0.5, 0.01), "mix {}", snap.mix);
+        let curve = equal_power(snap.mix);
+        assert!(close(rig.gain_of("a"), curve.outgoing * 0.5, 1e-3));
+        assert!(close(rig.gain_of("b"), curve.incoming * 0.5, 1e-3));
+        for _ in 0..50 {
+            rig.step(TICK);
+            let power = (rig.gain_of("a") / 0.5).powi(2) + (rig.gain_of("b") / 0.5).powi(2);
+            assert!(close(power, 1.0, 1e-3), "power {power}");
+        }
+    }
+
+    #[test]
+    fn a_late_tick_causes_no_jump() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run_into_fade();
+        let before = rig.snap().mix;
+        // The thread was held up for 1.5 s: the curve is where the clock says.
+        rig.step(1.5);
+        let snap = rig.snap();
+        assert!(close(snap.mix, before + 0.25, 0.01), "mix {}", snap.mix);
+        assert!(close(
+            rig.gain_of("b"),
+            equal_power(snap.mix).incoming,
+            1e-3
+        ));
+    }
+
+    #[test]
+    fn after_the_fade_the_decks_swap_and_the_next_is_warmed() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c", "d"]));
+        rig.run_into_fade();
+        assert!(rig.run_until(7.0, |s| s.phase == Phase::Playing));
+        rig.run(0.3);
+        let snap = rig.snap();
+        assert_eq!(snap.current.as_ref().unwrap().id, "b");
+        assert_eq!(snap.incoming, None);
+        assert_eq!(snap.mix, 0.0);
+        assert!(snap.can_go_back);
+        assert!(snap.position > 5.0, "the position is the new track's");
+        assert!(rig.deck_of("a").is_none(), "the old deck is stopped");
+        assert_eq!(rig.gain_of("b"), 1.0);
+        assert_eq!(rig.state_of("c"), Some(DeckState::Paused));
+        assert_eq!(rig.queue(), ["c", "d"]);
+        assert_eq!(rig.history_len(), 1);
+        let history = rig.engine.session.as_ref().unwrap().history();
+        assert!(!history[0].skipped);
+    }
+
+    #[test]
+    fn plays_on_through_several_transitions() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c", "d"]));
+        for (now, next) in [("a", "b"), ("b", "c"), ("c", "d")] {
+            assert_eq!(rig.current().as_deref(), Some(now));
+            rig.warm_and_seek(193.5);
+            assert!(
+                rig.run_until(8.0, |s| s.current.as_ref().is_some_and(|t| t.id == next)
+                    && s.phase == Phase::Playing),
+                "{now} into {next}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_seek_replans_the_transition() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.warm_and_seek(100.0);
+        rig.run(1.0);
+        assert_eq!(rig.snap().phase, Phase::Playing, "nowhere near the fade");
+        // Into the last seconds: the fade starts now, over what is left.
+        rig.cmd(Command::Seek(197.0));
+        assert!(rig.run_until(0.2, |s| s.phase == Phase::Mixing));
+        rig.run(1.5);
+        let mix = rig.snap().mix;
+        assert!(close(mix, 0.5, 0.03), "a 3 s fade: {mix}");
+    }
+
+    #[test]
+    fn a_seek_during_the_fade_calls_it_off_and_replans() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run_into_fade();
+        rig.run(2.0);
+        rig.cmd(Command::Seek(50.0));
+        rig.run(0.3);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Playing);
+        assert_eq!(snap.current.unwrap().id, "a");
+        assert_eq!(snap.incoming, None);
+        assert_eq!(snap.mix, 0.0);
+        assert!(close(snap.position, 50.3, 0.05));
+        assert_eq!(rig.gain_of("a"), 1.0);
+        assert_eq!(rig.queue(), ["b", "c"], "the session is back on a");
+        assert_eq!(rig.history_len(), 0);
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused), "still warm");
+        assert_eq!(rig.gain_of("b"), 0.0);
+        assert!(close(rig.position_of("b"), 0.0, 1e-6), "back at its start");
+        // And it fades again when the time comes.
+        rig.cmd(Command::Seek(193.5));
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Mixing));
+    }
+
+    #[test]
+    fn a_short_track_cuts_on_its_end() {
+        let mut rig = Rig::begin(vec![track("a", 20), track("b", 200), track("c", 200)]);
+        rig.run(3.5);
+        rig.cmd(Command::Seek(19.0));
+        rig.run(0.5);
+        assert_eq!(rig.snap().phase, Phase::Playing, "no fade on a short track");
+        assert_eq!(rig.gain_of("a"), 1.0);
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused));
+        assert!(rig.run_until(1.0, |s| s.current.as_ref().unwrap().id == "b"));
+        rig.run(0.1);
+        assert_eq!(rig.state_of("b"), Some(DeckState::Playing));
+        assert_eq!(rig.gain_of("b"), 1.0);
+        assert!(rig.deck_of("a").is_none());
+        assert_eq!(rig.queue(), ["c"]);
+    }
+
+    #[test]
+    fn a_live_track_of_no_known_length_cuts() {
+        let mut live = track("a", 200);
+        live.duration = None;
+        let mut rig = Rig::begin(vec![live, track("b", 200)]);
+        // (The deck only knows when it ends.)
+        let deck = rig.deck_of("a").unwrap().clone();
+        deck.inner.lock().unwrap().duration = None;
+        rig.run(3.5);
+        deck.inner.lock().unwrap().position = 500.0;
+        rig.run(0.5);
+        assert_eq!(rig.snap().phase, Phase::Playing);
+        {
+            let mut deck = deck.inner.lock().unwrap();
+            deck.state = DeckState::Ended;
+            deck.events.push(DeckEvent::Ended);
+        }
+        rig.run(0.1);
+        assert_eq!(rig.current().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_crossfade_of_zero_cuts() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.cmd(Command::SetCrossfade(0.0));
+        rig.run(3.5);
+        rig.cmd(Command::Seek(199.5));
+        rig.run(0.3);
+        assert_eq!(rig.snap().phase, Phase::Playing);
+        assert_eq!(rig.gain_of("a"), 1.0);
+        assert!(rig.run_until(0.6, |s| s.current.as_ref().unwrap().id == "b"));
+    }
+
+    #[test]
+    fn a_cut_with_nothing_ready_waits_for_the_next_track() {
+        let mut rig = Rig::begin(vec![track("a", 20), track("b", 200)]);
+        rig.script().hold_prepare.insert("b".to_owned());
+        rig.run(3.5);
+        rig.cmd(Command::Seek(19.5));
+        rig.run(1.0);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Starting, "between tracks");
+        assert_eq!(snap.current.unwrap().id, "b");
+        let (_, send) = rig.script().held_prepares.pop().unwrap();
+        send.send(Ok(uri("b"))).unwrap();
+        assert!(rig.run_until(0.5, |s| s.phase == Phase::Playing));
+        assert_eq!(rig.state_of("b"), Some(DeckState::Playing));
+    }
+
+    // ---- Next and Previous ----
+
+    #[test]
+    fn next_crossfades_at_once_over_the_setting() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.cmd(Command::SetCrossfade(4.0));
+        rig.run(5.0);
+        rig.cmd(Command::Next);
+        rig.step(TICK);
+        assert_eq!(rig.snap().phase, Phase::Mixing);
+        assert_eq!(rig.incoming().as_deref(), Some("b"));
+        rig.run(2.0);
+        assert!(close(rig.snap().mix, 0.5, 0.02));
+        assert!(rig.run_until(2.2, |s| s.phase == Phase::Playing));
+        assert_eq!(rig.current().as_deref(), Some("b"));
+        let history = rig.engine.session.as_ref().unwrap().history();
+        assert!(history[0].skipped, "the history says it was skipped");
+    }
+
+    #[test]
+    fn next_before_the_next_track_is_ready_mixes_when_it_is() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.script().hold_prepare.insert("b".to_owned());
+        rig.cmd(Command::Next);
+        rig.run(1.0);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Playing, "a plays on meanwhile");
+        assert_eq!(snap.current.unwrap().id, "a");
+        assert_eq!(snap.incoming.unwrap().id, "b");
+        assert_eq!(rig.gain_of("a"), 1.0);
+        let (_, send) = rig.script().held_prepares.pop().unwrap();
+        send.send(Ok(uri("b"))).unwrap();
+        assert!(rig.run_until(0.5, |s| s.phase == Phase::Mixing));
+    }
+
+    #[test]
+    fn next_with_an_empty_queue_keeps_playing() {
+        let mut rig = Rig::begin(tracks(&["a"]));
+        rig.run(1.0);
+        rig.cmd(Command::Next);
+        rig.run(0.5);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Playing);
+        assert_eq!(snap.current.unwrap().id, "a");
+        assert_eq!(rig.history_len(), 0);
+    }
+
+    #[test]
+    fn next_during_a_fade_ends_it_quickly_and_moves_on() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c", "d"]));
+        rig.run_into_fade();
+        rig.run(1.0);
+        rig.cmd(Command::Next);
+        assert_eq!(rig.current().as_deref(), Some("b"));
+        assert_eq!(rig.incoming().as_deref(), Some("c"));
+        // The old deck fades out quickly, then c loads on it and mixes in.
+        rig.step(TICK);
+        assert!(rig.gain_of("a") > 0.0, "not cut dead");
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Mixing));
+        assert!(rig.deck_of("a").is_none());
+        assert_eq!(rig.current().as_deref(), Some("b"));
+        assert_eq!(rig.incoming().as_deref(), Some("c"));
+        assert!(rig.run_until(7.0, |s| s.phase == Phase::Playing));
+        assert_eq!(rig.current().as_deref(), Some("c"));
+        assert_eq!(rig.queue(), ["d"]);
+    }
+
+    #[test]
+    fn rapid_next_presses_land_on_the_last_track() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c", "d", "e"]));
+        for id in ["b", "c", "d"] {
+            rig.script().hold_prepare.insert(id.to_owned());
+        }
+        rig.cmd(Command::Next);
+        rig.step(TICK);
+        rig.cmd(Command::Next);
+        rig.step(TICK);
+        rig.cmd(Command::Next);
+        rig.step(TICK);
+        assert_eq!(rig.incoming().as_deref(), Some("d"));
+        // Late answers for b and c go nowhere.
+        let held = std::mem::take(&mut rig.script().held_prepares);
+        for (id, send) in held {
+            let _ = send.send(Ok(uri(&id)));
+        }
+        assert!(rig.run_until(0.5, |s| s.phase == Phase::Mixing));
+        assert_eq!(rig.incoming().as_deref(), Some("d"));
+        assert!(rig.deck_of("b").is_none() && rig.deck_of("c").is_none());
+    }
+
+    #[test]
+    fn next_then_previous_before_it_mixes_stays_on_the_track() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.script().hold_prepare.insert("b".to_owned());
+        rig.run(0.5);
+        rig.cmd(Command::Next);
+        rig.step(TICK);
+        assert_eq!(rig.incoming().as_deref(), Some("b"));
+        rig.cmd(Command::Previous);
+        rig.step(TICK);
+        let snap = rig.snap();
+        assert_eq!(snap.current.unwrap().id, "a");
+        assert_eq!(snap.incoming, None);
+        assert_eq!(rig.queue(), ["b", "c"]);
+        assert_eq!(rig.history_len(), 0);
+    }
+
+    #[test]
+    fn previous_early_goes_back_and_late_restarts() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run(5.0);
+        rig.cmd(Command::Next);
+        assert!(rig.run_until(8.0, |s| s.phase == Phase::Playing
+            && s.current.as_ref().is_some_and(|t| t.id == "b")));
+
+        // Far into b: it starts over.
+        rig.cmd(Command::Seek(50.0));
+        rig.step(TICK);
+        rig.cmd(Command::Previous);
+        rig.step(TICK);
+        assert_eq!(rig.current().as_deref(), Some("b"));
+        assert!(rig.snap().position < 1.0, "restarted");
+
+        // Within its first seconds: a crossfade back to a.
+        rig.cmd(Command::Previous);
+        assert_eq!(rig.incoming().as_deref(), Some("a"));
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Mixing));
+        assert!(rig.run_until(7.0, |s| s.phase == Phase::Playing));
+        assert_eq!(rig.current().as_deref(), Some("a"));
+        assert_eq!(rig.queue(), ["b", "c"], "b waits first in the queue");
+    }
+
+    #[test]
+    fn previous_on_the_first_track_restarts_it() {
+        let mut rig = Rig::begin(tracks(&["a", "b"]));
+        rig.run(1.0);
+        rig.cmd(Command::Previous);
+        rig.step(TICK);
+        assert_eq!(rig.current().as_deref(), Some("a"));
+        assert!(rig.snap().position < 0.1);
+    }
+
+    // ---- Failures ----
+
+    #[test]
+    fn a_next_track_that_cannot_be_prepared_is_skipped() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.script().fail_prepare.insert("b".to_owned());
+        rig.run(3.6);
+        assert_eq!(rig.snap().phase, Phase::Playing);
+        assert_eq!(rig.queue(), ["c"]);
+        assert_eq!(rig.state_of("a"), Some(DeckState::Playing));
+        assert_eq!(rig.state_of("c"), Some(DeckState::Paused));
+        assert_eq!(rig.snap().error, None);
+    }
+
+    #[test]
+    fn a_next_track_that_cannot_be_loaded_is_skipped() {
+        let mut rig = Rig::new();
+        rig.world.lock().unwrap().bad.insert(uri("b"));
+        rig.play_session(tracks(&["a", "b", "c"]), 0);
+        rig.run(3.6);
+        assert_eq!(rig.state_of("a"), Some(DeckState::Playing));
+        assert_eq!(rig.queue(), ["c"]);
+        assert_eq!(rig.state_of("c"), Some(DeckState::Paused));
+    }
+
+    #[test]
+    fn a_failed_first_track_moves_on_to_the_second() {
+        let mut rig = Rig::new();
+        rig.script().fail_prepare.insert("a".to_owned());
+        rig.play_session(tracks(&["a", "b", "c"]), 0);
+        rig.run(0.5);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Playing);
+        assert_eq!(snap.current.unwrap().id, "b");
+        assert_eq!(rig.queue(), ["c"]);
+    }
+
+    #[test]
+    fn a_track_asked_for_by_hand_that_fails_goes_on_to_the_one_after() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c", "d"]));
+        rig.script().fail_prepare.insert("b".to_owned());
+        rig.cmd(Command::Next);
+        rig.run(0.2);
+        assert_eq!(rig.incoming().as_deref(), Some("c"));
+        assert!(rig.run_until(0.5, |s| s.phase == Phase::Mixing));
+        assert_eq!(rig.state_of("a"), Some(DeckState::Playing));
+        assert!(rig.run_until(7.0, |s| s.phase == Phase::Playing));
+        assert_eq!(rig.current().as_deref(), Some("c"));
+        assert_eq!(rig.queue(), ["d"]);
+    }
+
+    #[test]
+    fn next_when_the_only_other_track_fails_keeps_the_music() {
+        let mut rig = Rig::begin(tracks(&["a", "b"]));
+        rig.script().fail_prepare.insert("b".to_owned());
+        rig.cmd(Command::Next);
+        rig.run(0.5);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Playing);
+        assert_eq!(snap.current.unwrap().id, "a");
+        assert_eq!(snap.incoming, None);
+        assert_eq!(rig.state_of("a"), Some(DeckState::Playing));
+        assert!(rig.queue().is_empty());
+    }
+
+    #[test]
+    fn a_stream_that_never_comes_is_given_up_on() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.script().hold_prepare.insert("b".to_owned());
+        rig.run(3.5);
+        assert_eq!(rig.queue(), ["b", "c"]);
+        rig.run(REQUEST_TIMEOUT + 0.5);
+        assert_eq!(rig.queue(), ["c"]);
+        assert_eq!(rig.state_of("c"), Some(DeckState::Paused));
+    }
+
+    #[test]
+    fn a_service_that_drops_its_answer_counts_as_a_failure() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.script().drop_prepare.insert("b".to_owned());
+        rig.run(3.6);
+        assert_eq!(rig.queue(), ["c"]);
+        assert_eq!(rig.state_of("a"), Some(DeckState::Playing));
+    }
+
+    #[test]
+    fn a_load_that_never_finishes_is_given_up_on() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.world.lock().unwrap().load_time = 1e9;
+        rig.run(3.5);
+        assert_eq!(rig.state_of("b"), Some(DeckState::Loading));
+        rig.world.lock().unwrap().load_time = 0.1;
+        rig.run(REQUEST_TIMEOUT + 0.5);
+        assert_eq!(rig.queue(), ["c"]);
+        assert_eq!(rig.state_of("c"), Some(DeckState::Paused));
+    }
+
+    #[test]
+    fn several_failures_with_nothing_playing_end_in_an_error() {
+        let mut rig = Rig::new();
+        for id in ["a", "b", "c", "d"] {
+            rig.script().fail_prepare.insert(id.to_owned());
+        }
+        rig.play_session(tracks(&["a", "b", "c", "d", "e", "f"]), 0);
+        rig.run(0.5);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Error);
+        let error = snap.error.unwrap();
+        assert!(error.contains("4 tracks in a row"), "{error}");
+        assert!(error.contains("no stream"), "{error}");
+        assert!(rig.deck_of("e").is_none());
+    }
+
+    #[test]
+    fn several_failures_let_the_playing_track_finish_first() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c", "d", "e", "f"]));
+        for id in ["b", "c", "d", "e"] {
+            rig.script().fail_prepare.insert(id.to_owned());
+        }
+        rig.run(4.5);
+        // Too many failed: no more attempts, but the music goes on.
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Playing);
+        assert_eq!(snap.error, None);
+        assert_eq!(rig.queue(), ["f"]);
+        assert_eq!(rig.state_of("a"), Some(DeckState::Playing));
+        assert!(rig.deck_of("f").is_none());
+        rig.cmd(Command::Seek(199.0));
+        assert!(rig.run_until(2.0, |s| s.phase == Phase::Error));
+        assert!(rig.snap().error.unwrap().contains("4 tracks in a row"));
+    }
+
+    #[test]
+    fn a_track_that_works_clears_the_failures() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c", "d", "e", "f", "g", "h"]));
+        for id in ["b", "c", "d"] {
+            rig.script().fail_prepare.insert(id.to_owned());
+        }
+        rig.run(3.7);
+        assert_eq!(rig.queue()[0], "e");
+        rig.cmd(Command::Next);
+        assert!(rig.run_until(8.0, |s| s.phase == Phase::Playing
+            && s.current.as_ref().is_some_and(|t| t.id == "e")));
+        rig.run(3.5);
+        assert_eq!(rig.engine.failures, 0);
+    }
+
+    #[test]
+    fn next_after_giving_up_tries_once_more() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c", "d", "e", "f"]));
+        for id in ["b", "c", "d", "e"] {
+            rig.script().fail_prepare.insert(id.to_owned());
+        }
+        rig.run(4.5);
+        assert_eq!(rig.queue(), ["f"]);
+        rig.cmd(Command::Next);
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Mixing));
+        assert_eq!(rig.incoming().as_deref(), Some("f"));
+    }
+
+    #[test]
+    fn an_incoming_track_that_breaks_mid_fade_gives_the_music_back() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run_into_fade();
+        rig.run(2.0);
+        // (Slow, so that c does not start fading in over the check below.)
+        rig.world.lock().unwrap().load_time = 5.0;
+        {
+            let deck = rig.deck_of("b").unwrap();
+            let mut d = deck.inner.lock().unwrap();
+            d.state = DeckState::Failed;
+            d.events.push(DeckEvent::Failed("stream lost".into()));
+        }
+        rig.step(TICK);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Playing);
+        assert_eq!(snap.current.unwrap().id, "a");
+        assert_eq!(snap.incoming, None);
+        assert_eq!(rig.history_len(), 0, "the session is back on a");
+        assert!(!rig.queue().contains(&"b".to_owned()));
+        rig.run(0.3);
+        assert_eq!(rig.gain_of("a"), 1.0, "back to full volume");
+    }
+
+    #[test]
+    fn the_outgoing_track_ending_during_the_fade_does_not_stop_it() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run_into_fade();
+        rig.run(1.0);
+        {
+            let deck = rig.deck_of("a").unwrap();
+            let mut d = deck.inner.lock().unwrap();
+            d.state = DeckState::Ended;
+            d.events.push(DeckEvent::Ended);
+        }
+        rig.run(0.2);
+        assert_eq!(rig.snap().phase, Phase::Mixing);
+        assert_eq!(rig.state_of("b"), Some(DeckState::Playing));
+        assert!(rig.run_until(6.0, |s| s.phase == Phase::Playing));
+        assert_eq!(rig.current().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn the_playing_track_breaking_moves_on_to_the_next() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run(4.0);
+        {
+            let deck = rig.deck_of("a").unwrap();
+            let mut d = deck.inner.lock().unwrap();
+            d.state = DeckState::Failed;
+            d.events.push(DeckEvent::Failed("gone".into()));
+        }
+        rig.run(0.1);
+        assert_eq!(rig.current().as_deref(), Some("b"));
+        assert_eq!(rig.state_of("b"), Some(DeckState::Playing));
+    }
+
+    #[test]
+    fn a_session_that_cannot_start_says_why() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::Start(seed()));
+        rig.answer_start(Err("offline".to_owned()));
+        rig.step(TICK);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Error);
+        assert!(snap.error.unwrap().contains("offline"));
+    }
+
+    #[test]
+    fn an_empty_session_says_so() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::Start(seed()));
+        rig.answer_start(Ok(session(Vec::new(), 0)));
+        rig.step(TICK);
+        assert_eq!(rig.snap().phase, Phase::Error);
+        assert!(rig.snap().error.unwrap().contains("find music"));
+    }
+
+    #[test]
+    fn running_out_of_music_ends_in_an_error_and_a_new_start_recovers() {
+        let mut rig = Rig::begin(tracks(&["a"]));
+        rig.run(3.5);
+        rig.cmd(Command::Seek(199.5));
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Error));
+        assert!(rig.snap().error.unwrap().contains("run out"));
+        rig.play_session(tracks(&["x", "y"]), 0);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Playing);
+        assert_eq!(snap.error, None);
+        assert_eq!(snap.current.unwrap().id, "x");
+    }
+
+    // ---- The queue ----
+
+    #[test]
+    fn the_queue_is_topped_up_in_the_background() {
+        let mut rig = Rig::new();
+        rig.play_session(tracks(&["a", "b", "c"]), 5);
+        rig.run(0.1);
+        let (request, send) = rig.script().refills.pop().expect("a refill was asked for");
+        assert!(matches!(request, RadioRequest::Start(_)));
+        assert_eq!(rig.snap().phase, Phase::Playing, "the music does not wait");
+        send.send(Ok(page(tracks(&["d", "e", "f", "g", "h"]))))
+            .unwrap();
+        rig.step(TICK);
+        assert_eq!(rig.queue(), ["b", "c", "d", "e", "f", "g", "h"]);
+    }
+
+    #[test]
+    fn a_failed_refill_is_reported_and_retried_later() {
+        let mut rig = Rig::new();
+        rig.play_session(tracks(&["a", "b", "c"]), 5);
+        rig.run(0.1);
+        let (_, send) = rig.script().refills.pop().unwrap();
+        send.send(Err("offline".to_owned())).unwrap();
+        rig.run(1.0);
+        assert!(
+            rig.script().refills.is_empty(),
+            "it waits before asking again"
+        );
+        assert_eq!(rig.snap().phase, Phase::Playing);
+        rig.run(REFILL_PAUSE);
+        assert_eq!(rig.script().refills.len(), 1, "asked again");
+    }
+
+    #[test]
+    fn music_that_ran_dry_resumes_when_a_refill_arrives() {
+        let mut rig = Rig::new();
+        rig.play_session(vec![track("a", 200)], 5);
+        rig.run(0.1);
+        let (request, send) = rig.script().refills.pop().unwrap();
+        rig.run(3.5);
+        rig.cmd(Command::Seek(199.5));
+        rig.run(1.0);
+        assert_eq!(rig.snap().phase, Phase::Starting, "waiting for more tracks");
+        assert!(matches!(request, RadioRequest::Start(_)));
+        send.send(Ok(page(tracks(&["b", "c"])))).unwrap();
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Playing));
+        assert_eq!(rig.current().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn play_next_rewarms_the_next_track() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c", "d"]));
+        rig.run(3.5);
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused));
+        rig.cmd(Command::PlayNext("d".to_owned()));
+        assert_eq!(rig.queue(), ["d", "b", "c"]);
+        rig.run(0.3);
+        assert!(rig.deck_of("b").is_none());
+        assert_eq!(rig.state_of("d"), Some(DeckState::Paused));
+    }
+
+    #[test]
+    fn removing_the_warm_track_rewarms() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run(3.5);
+        rig.cmd(Command::Remove("b".to_owned()));
+        rig.run(0.3);
+        assert_eq!(rig.queue(), ["c"]);
+        assert!(rig.deck_of("b").is_none());
+        assert_eq!(rig.state_of("c"), Some(DeckState::Paused));
+    }
+
+    #[test]
+    fn moving_a_track_away_from_next_rewarms_and_others_do_not() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c", "d"]));
+        rig.run(3.5);
+        let prepared = rig.script().prepared.len();
+        rig.cmd(Command::MoveTo("d".to_owned(), 1));
+        assert_eq!(rig.queue(), ["b", "d", "c"]);
+        rig.run(0.3);
+        assert_eq!(rig.script().prepared.len(), prepared, "b is still next");
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused));
+        rig.cmd(Command::MoveTo("b".to_owned(), 2));
+        rig.run(0.3);
+        assert!(rig.deck_of("b").is_none());
+        assert_eq!(rig.state_of("d"), Some(DeckState::Paused));
+    }
+
+    #[test]
+    fn queue_edits_during_a_fade_leave_it_alone() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c", "d"]));
+        rig.run_into_fade();
+        rig.cmd(Command::Remove("b".to_owned()));
+        rig.cmd(Command::PlayNext("d".to_owned()));
+        assert_eq!(rig.queue(), ["d", "c"]);
+        rig.run(1.0);
+        assert_eq!(rig.snap().phase, Phase::Mixing);
+        assert_eq!(rig.incoming().as_deref(), Some("b"));
+        assert!(rig.run_until(6.0, |s| s.phase == Phase::Playing));
+        assert_eq!(rig.current().as_deref(), Some("b"));
+        rig.run(0.3);
+        assert_eq!(rig.state_of("d"), Some(DeckState::Paused));
+    }
+
+    // ---- Pause, volume ----
+
+    #[test]
+    fn pause_and_play_work_while_playing() {
+        let mut rig = Rig::begin(tracks(&["a", "b"]));
+        rig.cmd(Command::Pause);
+        assert_eq!(rig.snap().phase, Phase::Paused);
+        let position = rig.snap().position;
+        rig.run(1.0);
+        assert_eq!(rig.state_of("a"), Some(DeckState::Paused));
+        assert_eq!(rig.snap().position, position);
+        rig.cmd(Command::Play);
+        assert_eq!(rig.snap().phase, Phase::Playing);
+        rig.run(0.5);
+        assert!(rig.snap().position > position);
+        rig.cmd(Command::TogglePlay);
+        assert_eq!(rig.snap().phase, Phase::Paused);
+        rig.cmd(Command::TogglePlay);
+        assert_eq!(rig.snap().phase, Phase::Playing);
+    }
+
+    #[test]
+    fn pausing_while_starting_starts_paused() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::Start(seed()));
+        rig.cmd(Command::Pause);
+        rig.answer_start(Ok(session(tracks(&["a", "b"]), 0)));
+        rig.run(0.5);
+        assert_eq!(rig.snap().phase, Phase::Paused);
+        assert_eq!(rig.state_of("a"), Some(DeckState::Paused));
+        rig.cmd(Command::Play);
+        rig.run(0.1);
+        assert_eq!(rig.state_of("a"), Some(DeckState::Playing));
+    }
+
+    #[test]
+    fn pause_during_a_mix_freezes_it_and_play_continues_it() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run_into_fade();
+        rig.run(2.0);
+        rig.cmd(Command::Pause);
+        let frozen = rig.snap();
+        assert_eq!(frozen.phase, Phase::Paused);
+        let (gain_a, gain_b) = (rig.gain_of("a"), rig.gain_of("b"));
+        let (at_a, at_b) = (rig.position_of("a"), rig.position_of("b"));
+        rig.run(30.0);
+        let held = rig.snap();
+        assert_eq!(held.phase, Phase::Paused);
+        assert_eq!(held.mix, frozen.mix, "the fade is frozen");
+        assert_eq!(rig.state_of("a"), Some(DeckState::Paused));
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused));
+        assert_eq!(rig.gain_of("a"), gain_a);
+        assert_eq!(rig.gain_of("b"), gain_b);
+        assert_eq!(rig.position_of("a"), at_a);
+        assert_eq!(rig.position_of("b"), at_b);
+
+        rig.cmd(Command::Play);
+        assert_eq!(rig.snap().phase, Phase::Mixing);
+        assert!(close(rig.snap().mix, frozen.mix, 1e-6), "no jump on resume");
+        assert_eq!(rig.state_of("a"), Some(DeckState::Playing));
+        assert_eq!(rig.state_of("b"), Some(DeckState::Playing));
+        rig.run(1.2);
+        assert!(close(rig.snap().mix, frozen.mix + 0.2, 0.01));
+        assert!(rig.run_until(4.0, |s| s.phase == Phase::Playing));
+        assert_eq!(rig.current().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn the_master_changes_during_a_paused_mix() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run_into_fade();
+        rig.run(3.0);
+        rig.cmd(Command::Pause);
+        let mix = rig.snap().mix;
+        rig.cmd(Command::SetMaster(0.25));
+        let curve = equal_power(mix);
+        assert!(close(rig.gain_of("a"), curve.outgoing * 0.25, 1e-3));
+        assert!(close(rig.gain_of("b"), curve.incoming * 0.25, 1e-3));
+        assert_eq!(rig.snap().master, 0.25);
+    }
+
+    #[test]
+    fn next_while_paused_changes_track_and_stays_paused() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run(4.0);
+        rig.cmd(Command::Pause);
+        rig.cmd(Command::Next);
+        rig.run(0.5);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Paused);
+        assert_eq!(snap.current.unwrap().id, "b");
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused));
+        assert!(rig.deck_of("a").is_none());
+        rig.cmd(Command::Play);
+        rig.run(0.1);
+        assert_eq!(rig.state_of("b"), Some(DeckState::Playing));
+    }
+
+    #[test]
+    fn next_during_a_paused_mix_stays_paused() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c", "d"]));
+        rig.run_into_fade();
+        rig.run(1.0);
+        rig.cmd(Command::Pause);
+        rig.cmd(Command::Next);
+        rig.run(0.5);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Paused);
+        assert_eq!(snap.current.unwrap().id, "c");
+        assert_eq!(rig.state_of("c"), Some(DeckState::Paused));
+        assert!(rig.deck_of("a").is_none() && rig.deck_of("b").is_none());
+    }
+
+    #[test]
+    fn settings_are_clamped_and_shown() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::SetMaster(3.0));
+        rig.cmd(Command::SetCrossfade(100.0));
+        rig.cmd(Command::SetMatchBeats(true));
+        rig.cmd(Command::SetStartOnBeat(true));
+        let snap = rig.snap();
+        assert_eq!(snap.master, 1.0);
+        assert_eq!(snap.crossfade, 12.0);
+        assert!(snap.match_beats && snap.start_on_beat);
+        rig.cmd(Command::SetMaster(f64::NAN));
+        rig.cmd(Command::SetMaster(-1.0));
+        assert_eq!(rig.snap().master, 0.0);
+    }
+
+    #[test]
+    fn commands_with_nothing_playing_do_nothing() {
+        let mut rig = Rig::new();
+        for command in [
+            Command::Play,
+            Command::Pause,
+            Command::TogglePlay,
+            Command::Next,
+            Command::Previous,
+            Command::Seek(10.0),
+            Command::PlayNext("x".to_owned()),
+            Command::Remove("x".to_owned()),
+            Command::MoveTo("x".to_owned(), 3),
+        ] {
+            rig.cmd(command);
+            rig.step(TICK);
+        }
+        assert_eq!(rig.snap().phase, Phase::Idle);
+    }
+
+    // ---- Races ----
+
+    #[test]
+    fn a_new_session_ignores_late_answers_from_the_old_one() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.script().hold_prepare.insert("b".to_owned());
+        rig.run(3.5);
+        let (_, late_prepare) = rig.script().held_prepares.pop().unwrap();
+        // A start that is overtaken by another one.
+        rig.cmd(Command::Start(seed()));
+        let late_start = rig.script().starts.pop().unwrap();
+        rig.script().hold_prepare.clear();
+        rig.play_session(tracks(&["x", "y"]), 0);
+
+        let _ = late_start.send(Ok(session(tracks(&["old"]), 0)));
+        let _ = late_prepare.send(Ok(uri("b")));
+        rig.run(4.0);
+        let snap = rig.snap();
+        assert_eq!(snap.current.unwrap().id, "x");
+        assert_eq!(rig.queue(), ["y"]);
+        assert!(rig.deck_of("a").is_none() && rig.deck_of("b").is_none());
+        assert_eq!(rig.state_of("y"), Some(DeckState::Paused));
+    }
+
+    #[test]
+    fn a_late_refill_of_an_old_session_is_ignored() {
+        let mut rig = Rig::new();
+        rig.play_session(tracks(&["a", "b"]), 5);
+        rig.run(0.1);
+        let (_, late) = rig.script().refills.pop().unwrap();
+        rig.play_session(tracks(&["x", "y", "z"]), 0);
+        let _ = late.send(Ok(page(tracks(&["old1", "old2"]))));
+        rig.run(0.5);
+        assert_eq!(rig.queue(), ["y", "z"]);
+    }
+
+    #[test]
+    fn a_stale_answer_of_another_generation_is_not_read() {
+        let (send, answer) = channel();
+        send.send(1).unwrap();
+        let ask = Ask {
+            generation: 1,
+            answer,
+        };
+        assert!(matches!(ask.poll(2), Answer::Lost));
+        assert!(matches!(ask.poll(1), Answer::Ready(1)));
+    }
+
+    #[test]
+    fn starting_during_a_mix_is_clean() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run_into_fade();
+        rig.run(1.0);
+        rig.play_session(tracks(&["x", "y"]), 0);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Playing);
+        assert_eq!(snap.current.unwrap().id, "x");
+        assert_eq!(snap.incoming, None);
+        assert_eq!(snap.mix, 0.0);
+        assert_eq!(rig.gain_of("x"), 1.0);
+        assert_eq!(rig.rate_of("x"), 1.0);
+        assert!(rig.deck_of("a").is_none() && rig.deck_of("b").is_none());
+    }
+
+    #[test]
+    fn a_stale_event_from_what_a_deck_held_before_is_ignored() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.world.lock().unwrap().load_time = 5.0;
+        rig.run(3.3);
+        let deck = rig.deck_of("b").unwrap().clone();
+        assert_eq!(deck.state(), DeckState::Loading);
+        {
+            let mut d = deck.inner.lock().unwrap();
+            d.events
+                .push(DeckEvent::Failed("from the old track".into()));
+            d.events.push(DeckEvent::Ended);
+            d.events.push(DeckEvent::Loaded);
+        }
+        rig.run(0.2);
+        assert_eq!(rig.queue(), ["b", "c"], "b was not skipped");
+        assert_eq!(deck.state(), DeckState::Loading);
+        assert!(rig.engine.cue.as_ref().unwrap().loaded_at.is_none());
+    }
+
+    #[test]
+    fn a_previous_track_that_fails_leaves_the_music_where_it_was() {
+        let mut rig = Rig::begin(tracks(&["z", "a", "b", "c"]));
+        for next in ["a", "b"] {
+            rig.run(4.0);
+            rig.cmd(Command::Next);
+            assert!(rig.run_until(8.0, |s| s.phase == Phase::Playing
+                && s.current.as_ref().is_some_and(|t| t.id == next)));
+        }
+        rig.cmd(Command::Seek(1.0));
+        rig.step(TICK);
+        rig.script().fail_prepare.insert("a".to_owned());
+        rig.cmd(Command::Previous);
+        rig.run(0.5);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Playing);
+        assert_eq!(snap.current.unwrap().id, "b");
+        assert_eq!(snap.incoming, None);
+        assert_eq!(rig.state_of("b"), Some(DeckState::Playing));
+        assert_eq!(rig.queue(), ["c"]);
+        let session = rig.engine.session.as_ref().unwrap();
+        assert_eq!(session.current().unwrap().id, "b");
+    }
+
+    #[test]
+    fn a_seek_after_quick_nexts_puts_the_queue_back() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c", "d"]));
+        rig.script().hold_prepare.insert("b".to_owned());
+        rig.run(1.0);
+        rig.cmd(Command::Next);
+        rig.step(TICK);
+        rig.cmd(Command::Next);
+        assert!(rig.run_until(0.5, |s| s.phase == Phase::Mixing));
+        assert_eq!(rig.incoming().as_deref(), Some("c"));
+        rig.cmd(Command::Seek(30.0));
+        rig.step(TICK);
+        let session = rig.engine.session.as_ref().unwrap();
+        assert_eq!(session.current().unwrap().id, "a");
+        assert_eq!(rig.queue(), ["b", "c", "d"]);
+        assert_eq!(rig.snap().incoming, None);
+    }
+
+    #[test]
+    fn both_tracks_breaking_in_a_fade_moves_on_to_the_next() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run_into_fade();
+        rig.run(1.0);
+        for (id, state, event) in [
+            ("a", DeckState::Ended, DeckEvent::Ended),
+            ("b", DeckState::Failed, DeckEvent::Failed("lost".into())),
+        ] {
+            let deck = rig.deck_of(id).unwrap();
+            let mut d = deck.inner.lock().unwrap();
+            d.state = state;
+            d.events.push(event);
+        }
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Playing
+            && s.current.as_ref().is_some_and(|t| t.id == "c")));
+        assert_eq!(rig.state_of("c"), Some(DeckState::Playing));
+        assert_eq!(rig.gain_of("c"), 1.0);
+    }
+
+    #[test]
+    fn a_stale_end_or_failure_of_a_playing_deck_is_ignored() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run(1.0);
+        {
+            let deck = rig.deck_of("a").unwrap();
+            let mut d = deck.inner.lock().unwrap();
+            d.events.push(DeckEvent::Ended);
+            d.events
+                .push(DeckEvent::Failed("about the last file".into()));
+        }
+        rig.run(0.2);
+        assert_eq!(rig.current().as_deref(), Some("a"));
+        assert_eq!(rig.state_of("a"), Some(DeckState::Playing));
+        assert_eq!(rig.engine.failures, 0);
+    }
+
+    // ---- Match Beats ----
+
+    /// Two tracks whose tempos can be matched: a at 120 BPM, b at 124.
+    fn matched_rig(names: &[&str]) -> Rig {
+        let mut rig = Rig::new();
+        rig.cmd(Command::SetMatchBeats(true));
+        {
+            let mut script = rig.script();
+            script.grid = Some(grid(120.0, 0.0));
+            script.beats.insert(
+                "b".to_owned(),
+                TrackBeats::new(Some(grid(124.0, 0.1)), 45.0),
+            );
+        }
+        rig.play_session(tracks(names), 0);
+        rig
+    }
+
+    #[test]
+    fn a_matched_fade_starts_on_the_beat_at_the_outgoing_tempo() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.warm_and_seek(170.0);
+        assert!(rig.run_until(26.0, |s| s.phase == Phase::Mixing), "no fade");
+        let (outgoing, incoming) = (grid(120.0, 0.0), grid(124.0, 0.1));
+        let matched = beats::match_tempo(120.0, 1.0, 124.0, beats::MAX_STRETCH).unwrap();
+        assert!(close(rig.rate_of("b"), 120.0 / 124.0, 1e-6));
+        // The beats land together, to within a tick.
+        let error = matched.error(
+            &outgoing,
+            rig.position_of("a"),
+            &incoming,
+            rig.position_of("b"),
+        );
+        assert!(error.abs() < 0.03, "{:.1} ms apart", error * 1000.0);
+        let beat = rig.snap().beat;
+        assert!(beat.matched);
+        assert_eq!(beat.bpm_out, Some(120.0));
+        assert_eq!(beat.bpm_in, Some(124.0));
+        assert!(close(beat.stretch_percent.unwrap(), -3.2258, 0.01));
+        rig.run(1.0);
+        assert!(rig.snap().beat.error_ms.unwrap().abs() < 30.0);
+        // It asked ahead of the fade, for the stretch before it.
+        let asks = rig.script().grid_asks.clone();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].0, uri("a"));
+        assert!(close(asks[0].1, 182.0, 0.01), "from {}", asks[0].1);
+        assert_eq!(asks[0].2, GRID_WINDOW);
+    }
+
+    #[test]
+    fn the_incoming_track_is_held_less_than_a_beat() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.warm_and_seek(170.0);
+        assert!(
+            rig.run_until(26.0, |s| s.incoming.is_some()),
+            "no transition"
+        );
+        let asked = *rig.clock.lock().unwrap();
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused), "held");
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Mixing));
+        let held = *rig.clock.lock().unwrap() - asked;
+        assert!(held <= 0.5 + 2.0 * TICK, "held {held} s");
+    }
+
+    #[test]
+    fn the_rate_eases_back_to_one_after_the_fade() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.warm_and_seek(170.0);
+        assert!(rig.run_until(26.0, |s| s.phase == Phase::Mixing));
+        assert!(rig.run_until(7.0, |s| s.phase == Phase::Playing));
+        let start = rig.rate_of("b");
+        assert!(start < 0.98);
+        rig.run(4.0);
+        let middle = rig.rate_of("b");
+        assert!(middle > start && middle < 1.0, "{start} then {middle}");
+        rig.run(4.2);
+        assert_eq!(rig.rate_of("b"), 1.0);
+        assert!(rig.snap().beat.matched, "still shows how it was matched");
+    }
+
+    #[test]
+    fn the_fade_stays_matched_through_a_pause() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.warm_and_seek(170.0);
+        assert!(rig.run_until(26.0, |s| s.incoming.is_some()));
+        rig.cmd(Command::Pause);
+        rig.run(2.0);
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused));
+        assert_eq!(rig.snap().mix, 0.0);
+        rig.cmd(Command::Play);
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Mixing));
+        assert!(rig.snap().beat.matched);
+        let matched = beats::match_tempo(120.0, 1.0, 124.0, beats::MAX_STRETCH).unwrap();
+        let error = matched.error(
+            &grid(120.0, 0.0),
+            rig.position_of("a"),
+            &grid(124.0, 0.1),
+            rig.position_of("b"),
+        );
+        assert!(error.abs() < 0.03, "{:.1} ms apart", error * 1000.0);
+    }
+
+    #[test]
+    fn a_late_tick_while_held_waits_for_the_next_beat() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.warm_and_seek(170.0);
+        assert!(rig.run_until(26.0, |s| s.incoming.is_some()));
+        rig.step(TICK);
+        let Some(Stage::Held { due, .. }) = rig.engine.mix.as_ref().map(|mix| mix.stage) else {
+            panic!("not held");
+        };
+        // The thread wakes up 100 ms after the beat.
+        let late = due + 0.1 - *rig.clock.lock().unwrap();
+        rig.step(late);
+        assert!(
+            matches!(
+                rig.engine.mix.as_ref().unwrap().stage,
+                Stage::Held { reheld: 1, .. }
+            ),
+            "held for the next beat"
+        );
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused));
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Mixing));
+        let matched = beats::match_tempo(120.0, 1.0, 124.0, beats::MAX_STRETCH).unwrap();
+        let error = matched.error(
+            &grid(120.0, 0.0),
+            rig.position_of("a"),
+            &grid(124.0, 0.1),
+            rig.position_of("b"),
+        );
+        assert!(error.abs() < 0.03, "{:.1} ms apart", error * 1000.0);
+    }
+
+    #[test]
+    fn the_snapshot_is_complete_during_a_matched_mix() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.cmd(Command::SetMaster(0.8));
+        rig.warm_and_seek(170.0);
+        assert!(rig.run_until(26.0, |s| s.phase == Phase::Mixing));
+        rig.run(3.0);
+        let snap = rig.snap();
+        assert_eq!(snap.phase, Phase::Mixing);
+        assert_eq!(snap.current.as_ref().unwrap().id, "a");
+        assert_eq!(snap.current.as_ref().unwrap().artist, "Artist a");
+        assert_eq!(snap.current.as_ref().unwrap().duration, Some(200.0));
+        assert_eq!(snap.incoming.as_ref().unwrap().id, "b");
+        assert_eq!(rig.queue(), ["c"]);
+        assert!(snap.position > 194.0);
+        assert_eq!(snap.duration, Some(200.0));
+        assert!(snap.mix > 0.4 && snap.mix < 0.6);
+        assert_eq!(snap.master, 0.8);
+        assert_eq!(snap.crossfade, 6.0);
+        assert!(snap.match_beats);
+        assert!(!snap.start_on_beat);
+        assert!(snap.beat.matched);
+        assert!(snap.beat.bpm_out.is_some() && snap.beat.bpm_in.is_some());
+        assert!(snap.beat.stretch_percent.is_some() && snap.beat.error_ms.is_some());
+        assert!(snap.can_go_back, "the session moved on when the fade began");
+        assert_eq!(snap.error, None);
+    }
+
+    #[test]
+    fn beats_that_drift_are_nudged_with_a_measured_dose() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.cmd(Command::SetCrossfade(12.0));
+        rig.warm_and_seek(165.0);
+        assert!(rig.run_until(26.0, |s| s.phase == Phase::Mixing));
+        let matched_rate = rig.rate_of("b");
+        // Not acted on while the deck's clock settles.
+        rig.deck_of("b").unwrap().inner.lock().unwrap().position += 0.03;
+        rig.run(CLOCK_SETTLES - 1.0);
+        assert_eq!(rig.rate_of("b"), matched_rate);
+        assert!(rig.snap().beat.error_ms.unwrap().abs() > 20.0, "but shown");
+        rig.run(1.3);
+        // 30 ms early: 4 % slower (the most) for 0.75 s.
+        assert!(
+            close(rig.rate_of("b"), matched_rate * 0.96, 1e-6),
+            "rate {}",
+            rig.rate_of("b")
+        );
+        rig.run(0.8);
+        assert!(close(rig.rate_of("b"), matched_rate, 1e-6), "back");
+        let error = rig.snap().beat.error_ms.unwrap();
+        assert!(error.abs() > 0.0);
+        rig.run(1.5);
+        let error = rig.snap().beat.error_ms.unwrap();
+        assert!(error.abs() < NUDGE_FROM * 1000.0 + 2.0, "{error} ms apart");
+    }
+
+    #[test]
+    fn no_incoming_beats_is_a_plain_crossfade() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.script().beats.clear();
+        rig.run_into_fade();
+        assert_eq!(rig.rate_of("b"), 1.0);
+        assert!(!rig.snap().beat.matched);
+    }
+
+    #[test]
+    fn a_vague_incoming_grid_is_a_plain_crossfade() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        let vague = BeatGrid {
+            confidence: 0.05,
+            ..grid(124.0, 0.1)
+        };
+        rig.script()
+            .beats
+            .insert("b".to_owned(), TrackBeats::new(Some(vague), 45.0));
+        rig.run_into_fade();
+        assert_eq!(rig.rate_of("b"), 1.0);
+        assert!(!rig.snap().beat.matched);
+    }
+
+    #[test]
+    fn no_outgoing_grid_is_a_plain_crossfade() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.script().grid = None;
+        rig.run_into_fade();
+        assert_eq!(rig.rate_of("b"), 1.0);
+        assert!(!rig.snap().beat.matched);
+    }
+
+    #[test]
+    fn tempos_too_far_apart_are_a_plain_crossfade() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.script().beats.insert(
+            "b".to_owned(),
+            TrackBeats::new(Some(grid(150.0, 0.1)), 45.0),
+        );
+        rig.run_into_fade();
+        assert_eq!(rig.rate_of("b"), 1.0);
+        let beat = rig.snap().beat;
+        assert!(!beat.matched);
+        assert_eq!(beat.stretch_percent, None);
+    }
+
+    #[test]
+    fn half_time_tracks_are_matched_at_the_double() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.script()
+            .beats
+            .insert("b".to_owned(), TrackBeats::new(Some(grid(62.0, 0.1)), 45.0));
+        rig.warm_and_seek(170.0);
+        assert!(rig.run_until(26.0, |s| s.phase == Phase::Mixing));
+        assert!(rig.snap().beat.matched);
+        assert!(close(rig.rate_of("b"), 120.0 / 124.0, 1e-6));
+    }
+
+    #[test]
+    fn beats_that_do_not_arrive_never_delay_the_music_for_long() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.script().hold_grid = true;
+        rig.warm_and_seek(193.0);
+        assert!(
+            rig.run_until(2.0, |s| s.incoming.is_some()),
+            "no transition"
+        );
+        let asked = *rig.clock.lock().unwrap();
+        assert!(rig.run_until(2.0, |s| s.phase == Phase::Mixing));
+        let waited = *rig.clock.lock().unwrap() - asked;
+        assert!(waited <= BEATS_WAIT + 2.0 * TICK, "waited {waited} s");
+        assert_eq!(rig.rate_of("b"), 1.0);
+        assert!(!rig.snap().beat.matched);
+    }
+
+    #[test]
+    fn an_analysis_that_is_not_done_never_delays_the_music_for_long() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.script().hold_beats = true;
+        rig.warm_and_seek(193.0);
+        assert!(rig.run_until(2.0, |s| s.incoming.is_some()));
+        let asked = *rig.clock.lock().unwrap();
+        assert!(rig.run_until(2.0, |s| s.phase == Phase::Mixing));
+        assert!(*rig.clock.lock().unwrap() - asked <= BEATS_WAIT + 2.0 * TICK);
+        assert!(!rig.snap().beat.matched);
+    }
+
+    #[test]
+    fn next_by_hand_is_matched_when_the_beats_arrive_in_time() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.run(10.0);
+        rig.cmd(Command::Next);
+        assert!(rig.run_until(1.5, |s| s.phase == Phase::Mixing));
+        assert!(rig.snap().beat.matched);
+        let asks = rig.script().grid_asks.clone();
+        assert_eq!(asks.len(), 1);
+        assert!(close(asks[0].1, 0.0, 0.5), "from what it just played");
+    }
+
+    #[test]
+    fn switching_match_beats_off_while_held_plays_at_once() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.warm_and_seek(170.0);
+        assert!(rig.run_until(26.0, |s| s.incoming.is_some()));
+        rig.cmd(Command::SetMatchBeats(false));
+        rig.step(TICK);
+        assert_eq!(rig.snap().phase, Phase::Mixing);
+        assert_eq!(rig.rate_of("b"), 1.0);
+        assert!(!rig.snap().beat.matched);
+    }
+
+    #[test]
+    fn next_during_a_held_mix_plays_the_held_track_at_its_tempo() {
+        let mut rig = matched_rig(&["a", "b", "c", "d"]);
+        rig.warm_and_seek(170.0);
+        assert!(rig.run_until(26.0, |s| s.incoming.is_some()));
+        rig.cmd(Command::Next);
+        assert_eq!(rig.current().as_deref(), Some("b"));
+        assert_eq!(rig.state_of("b"), Some(DeckState::Playing));
+        assert_eq!(rig.rate_of("b"), 1.0);
+    }
+
+    #[test]
+    fn a_seek_during_a_matched_fade_takes_the_rate_off_the_warm_track() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.warm_and_seek(170.0);
+        assert!(rig.run_until(26.0, |s| s.phase == Phase::Mixing));
+        rig.run(1.0);
+        rig.cmd(Command::Seek(20.0));
+        rig.run(0.3);
+        assert_eq!(rig.snap().phase, Phase::Playing);
+        assert_eq!(rig.rate_of("b"), 1.0);
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused));
+    }
+
+    #[test]
+    fn beats_off_asks_for_nothing() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run_into_fade();
+        assert!(rig.script().beat_asks.is_empty());
+        assert!(rig.script().grid_asks.is_empty());
+        assert_eq!(rig.snap().beat, BeatView::default());
+    }
+
+    // ---- Start on the Beat ----
+
+    fn with_entry(at: f64) -> TrackBeats {
+        TrackBeats::new(Some(grid(124.0, 0.1)), 45.0).with_entry(Entry {
+            start: at,
+            grid: Some(grid(124.0, at)),
+            found: EntryFound::Later { beats_in: Some(32) },
+        })
+    }
+
+    #[test]
+    fn a_warm_track_waits_at_its_entry_and_starts_there() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::SetStartOnBeat(true));
+        rig.script().beats.insert("b".to_owned(), with_entry(24.5));
+        rig.play_session(tracks(&["a", "b", "c"]), 0);
+        assert!(rig.position_of("a") < 0.3, "the first starts at 0");
+        rig.run(3.7);
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused));
+        assert_eq!(rig.position_of("b"), 24.5);
+        assert_eq!(rig.script().beat_asks, [("b".to_owned(), true)]);
+        rig.cmd(Command::Seek(193.5));
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Mixing));
+        assert!(close(rig.position_of("b"), 24.5, 0.1));
+        assert!(rig.run_until(7.0, |s| s.phase == Phase::Playing));
+        assert_eq!(rig.current().as_deref(), Some("b"));
+        assert!(rig.snap().position > 29.0);
+    }
+
+    #[test]
+    fn a_cut_starts_at_the_entry_too() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::SetStartOnBeat(true));
+        rig.cmd(Command::SetCrossfade(0.0));
+        rig.script().beats.insert("b".to_owned(), with_entry(10.0));
+        rig.play_session(tracks(&["a", "b"]), 0);
+        rig.run(3.7);
+        rig.cmd(Command::Seek(199.8));
+        assert!(rig.run_until(0.5, |s| s.current.as_ref().unwrap().id == "b"));
+        rig.run(0.1);
+        assert!(close(rig.position_of("b"), 10.0, 0.2));
+    }
+
+    #[test]
+    fn a_track_without_a_known_entry_starts_at_its_start() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::SetStartOnBeat(true));
+        rig.script().hold_beats = true;
+        rig.play_session(tracks(&["a", "b", "c"]), 0);
+        rig.run(3.7);
+        // The fade does not wait for the analysis.
+        rig.cmd(Command::Seek(193.5));
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Mixing));
+        assert!(rig.position_of("b") < 1.0);
+    }
+
+    #[test]
+    fn next_by_hand_waits_only_briefly_for_the_entry() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::SetStartOnBeat(true));
+        rig.script().hold_beats = true;
+        rig.play_session(tracks(&["a", "b", "c"]), 0);
+        rig.cmd(Command::Next);
+        rig.run(0.2);
+        assert_ne!(rig.snap().phase, Phase::Mixing);
+        assert!(rig.run_until(0.6, |s| s.phase == Phase::Mixing));
+        assert!(rig.position_of("b") < 1.0);
+    }
+
+    #[test]
+    fn switching_start_on_the_beat_moves_the_warm_track() {
+        let mut rig = Rig::new();
+        rig.script().beats.insert("b".to_owned(), with_entry(24.5));
+        rig.play_session(tracks(&["a", "b", "c"]), 0);
+        rig.run(3.7);
+        assert_eq!(rig.position_of("b"), 0.0);
+        rig.cmd(Command::SetStartOnBeat(true));
+        rig.run(0.1);
+        assert_eq!(rig.position_of("b"), 24.5);
+        rig.cmd(Command::SetStartOnBeat(false));
+        rig.run(0.1);
+        assert_eq!(rig.position_of("b"), 0.0);
+    }
+
+    #[test]
+    fn a_matched_fade_goes_by_the_beats_of_the_entry() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::SetMatchBeats(true));
+        rig.cmd(Command::SetStartOnBeat(true));
+        {
+            let mut script = rig.script();
+            script.grid = Some(grid(120.0, 0.0));
+            script.beats.insert("b".to_owned(), with_entry(24.5));
+        }
+        rig.play_session(tracks(&["a", "b", "c"]), 0);
+        rig.warm_and_seek(170.0);
+        assert!(rig.run_until(26.0, |s| s.phase == Phase::Mixing));
+        let matched = beats::match_tempo(120.0, 1.0, 124.0, beats::MAX_STRETCH).unwrap();
+        let error = matched.error(
+            &grid(120.0, 0.0),
+            rig.position_of("a"),
+            &grid(124.0, 24.5),
+            rig.position_of("b"),
+        );
+        assert!(error.abs() < 0.03, "{:.1} ms apart", error * 1000.0);
+    }
+
+    #[test]
+    fn previous_counts_its_seconds_from_the_entry() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::SetStartOnBeat(true));
+        rig.script().beats.insert("b".to_owned(), with_entry(30.0));
+        rig.play_session(tracks(&["a", "b", "c"]), 0);
+        rig.run(3.7);
+        rig.cmd(Command::SetCrossfade(1.0));
+        rig.cmd(Command::Next);
+        assert!(rig.run_until(2.0, |s| s.phase == Phase::Playing
+            && s.current.as_ref().is_some_and(|t| t.id == "b")));
+        assert!(rig.snap().position > 30.0);
+        rig.cmd(Command::Previous);
+        assert_eq!(rig.incoming().as_deref(), Some("a"), "not a restart");
+    }
+
+    #[test]
+    fn the_engine_can_move_to_another_thread() {
+        fn is_send<T: Send>(_: &T) {}
+        let rig = Rig::new();
+        is_send(&rig.engine);
+    }
+}
