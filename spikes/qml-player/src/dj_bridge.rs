@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
-use kinora_core::dj::DjSeed;
+use kinora_core::dj::{Artist, DjSeed, Track, TrackKind};
 
 use crate::engine::api::{BeatView, Command, DjDriver, Phase, Snapshot, TrackView};
 
@@ -226,6 +226,20 @@ pub mod qobject {
         fn move_to(self: &Self, id: &QString, index: i32);
         #[qinvokable]
         fn env(self: &Self, name: &QString) -> QString;
+        /// Starts from a playlist, album or mix by id, under its title.
+        /// `false` when `id` holds no playlist id.
+        #[qinvokable]
+        fn start_list(self: Pin<&mut Self>, id: &QString, title: &QString, shuffle: bool) -> bool;
+        /// A track from outside the queue (a search result, a card): mixes
+        /// into it now, or starts a session from it when nothing plays.
+        #[qinvokable]
+        fn play_track_now(self: Pin<&mut Self>, id: &QString, title: &QString, artist: &QString, cover: &QString, seconds: f64);
+        /// The same track, right after the one that plays.
+        #[qinvokable]
+        fn play_track_next(self: Pin<&mut Self>, id: &QString, title: &QString, artist: &QString, cover: &QString, seconds: f64);
+        /// The same track, at the end of the queue.
+        #[qinvokable]
+        fn enqueue_track(self: Pin<&mut Self>, id: &QString, title: &QString, artist: &QString, cover: &QString, seconds: f64);
     }
 
     impl cxx_qt::Threading for DjController {}
@@ -536,6 +550,60 @@ impl qobject::DjController {
     pub fn env(&self, name: &QString) -> QString {
         qs(&std::env::var(name.to_string()).unwrap_or_default())
     }
+
+    pub fn start_list(self: Pin<&mut Self>, id: &QString, title: &QString, shuffle: bool) -> bool {
+        let title = Some(title.to_string()).filter(|t| !t.trim().is_empty());
+        match DjSeed::playlist(&id.to_string(), title) {
+            Some(seed) => {
+                self.begin(seed.shuffled(shuffle));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sends what a session does with an outside track, or starts one from it.
+    fn outside(mut self: Pin<&mut Self>, track: Track, commands: impl FnOnce(Track) -> Vec<Command>) {
+        if self.has_track && !track.id.is_empty() {
+            for command in commands(track) {
+                self.send(command);
+            }
+        } else if !track.id.is_empty() {
+            let label = if track.title.is_empty() { "Radio of a song".to_owned() } else { format!("Radio of {}", track.title) };
+            self.as_mut().begin(DjSeed::Video(track.id));
+            self.as_mut().set_seed_label(qs(&label));
+        }
+    }
+
+    pub fn play_track_now(self: Pin<&mut Self>, id: &QString, title: &QString, artist: &QString, cover: &QString, seconds: f64) {
+        let current = self.sides[self.front].id.clone();
+        self.outside(outside_track(id, title, artist, cover, seconds), |track| {
+            if track.id == current { Vec::new() } else { vec![Command::PlayNextTrack(track), Command::Next] }
+        });
+    }
+
+    pub fn play_track_next(self: Pin<&mut Self>, id: &QString, title: &QString, artist: &QString, cover: &QString, seconds: f64) {
+        self.outside(outside_track(id, title, artist, cover, seconds), |track| vec![Command::PlayNextTrack(track)]);
+    }
+
+    pub fn enqueue_track(self: Pin<&mut Self>, id: &QString, title: &QString, artist: &QString, cover: &QString, seconds: f64) {
+        self.outside(outside_track(id, title, artist, cover, seconds), |track| vec![Command::Enqueue(track)]);
+    }
+}
+
+/// A track as a list outside the session shows it.
+fn outside_track(id: &QString, title: &QString, artist: &QString, cover: &QString, seconds: f64) -> Track {
+    let artist = artist.to_string();
+    Track {
+        id: id.to_string(),
+        title: title.to_string(),
+        artists: (!artist.is_empty()).then(|| Artist { name: artist, channel_id: None }).into_iter().collect(),
+        album: None,
+        duration: (seconds.is_finite() && seconds > 0.0).then(|| Duration::from_secs_f64(seconds)),
+        thumbnail: cover.to_string().parse().ok(),
+        year: None,
+        kind: TrackKind::Video,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -623,6 +691,35 @@ enum Scene {
     Empty,
 }
 
+/// Where the demo's covers are, drawn on first use.
+fn demo_art_dir() -> std::path::PathBuf {
+    let art_dir = std::env::temp_dir().join("kinora-qml-demo-art");
+    let _ = std::fs::create_dir_all(&art_dir);
+    for (index, track) in CATALOGUE.iter().enumerate() {
+        let path = art_dir.join(format!("{index:02}.bmp"));
+        if !path.exists() {
+            let _ = std::fs::write(&path, bmp(&paint(track.art, index as u32), ART_SIDE));
+        }
+    }
+    art_dir
+}
+
+/// The demo's songs, for whoever else shows made-up music (the library).
+pub fn demo_catalogue() -> Vec<TrackView> {
+    let art_dir = demo_art_dir();
+    CATALOGUE
+        .iter()
+        .enumerate()
+        .map(|(index, track)| TrackView {
+            id: format!("demo{index:07}"),
+            title: track.title.to_owned(),
+            artist: track.artist.to_owned(),
+            cover: Some(format!("file://{}", art_dir.join(format!("{index:02}.bmp")).display())),
+            duration: Some(track.seconds),
+        })
+        .collect()
+}
+
 /// A made-up DJ: no sound, no network.
 pub struct DemoDriver {
     scene: Scene,
@@ -660,14 +757,7 @@ impl DemoDriver {
             "empty" => Scene::Empty,
             _ => Scene::Idle,
         };
-        let art_dir = std::env::temp_dir().join("kinora-qml-demo-art");
-        let _ = std::fs::create_dir_all(&art_dir);
-        for (index, track) in CATALOGUE.iter().enumerate() {
-            let path = art_dir.join(format!("{index:02}.bmp"));
-            if !path.exists() {
-                let _ = std::fs::write(&path, bmp(&paint(track.art, index as u32), ART_SIDE));
-            }
-        }
+        let art_dir = demo_art_dir();
         let mut demo = Self {
             scene,
             art_dir,
@@ -713,7 +803,9 @@ impl DemoDriver {
     fn start(&mut self, seed: DjSeed) {
         let first = match &seed {
             DjSeed::MyMix => 0,
-            DjSeed::Video(id) => id.bytes().map(usize::from).sum::<usize>() % CATALOGUE.len(),
+            DjSeed::Video(id) => {
+                Self::index_of(id).unwrap_or_else(|| id.bytes().map(usize::from).sum::<usize>() % CATALOGUE.len())
+            }
             DjSeed::Playlist { id, .. } => (id.len() * 7) % CATALOGUE.len(),
         };
         self.fail = self.scene == Scene::Error || matches!(&seed, DjSeed::Video(id) if id.starts_with("fail"));
@@ -867,6 +959,24 @@ impl DjDriver for DemoDriver {
                         let track = self.queue.remove(at);
                         self.queue.insert(to.min(self.queue.len()), track);
                     }
+                }
+            }
+            Command::Enqueue(track) => {
+                if let Some(index) = Self::index_of(&track.id)
+                    && self.current.is_some()
+                    && Some(index) != self.current
+                    && !self.queue.contains(&index)
+                {
+                    self.queue.push(index);
+                }
+            }
+            Command::PlayNextTrack(track) => {
+                if let Some(index) = Self::index_of(&track.id)
+                    && self.current.is_some()
+                    && Some(index) != self.current
+                {
+                    self.queue.retain(|i| *i != index);
+                    self.queue.insert(0, index);
                 }
             }
         }
@@ -1172,6 +1282,33 @@ mod tests {
         assert!(demo.snapshot().queue.iter().all(|t| t.id != second));
         demo.command(Command::Pause);
         assert_eq!(demo.snapshot().phase, Phase::Paused);
+    }
+
+    #[test]
+    fn demo_takes_tracks_from_outside() {
+        let mut demo = DemoDriver::from_env("play");
+        run(&mut demo, 0.1);
+        let outside = |index: usize| Track {
+            id: format!("demo{index:07}"),
+            title: String::new(),
+            artists: Vec::new(),
+            album: None,
+            duration: None,
+            thumbnail: None,
+            year: None,
+            kind: TrackKind::Video,
+        };
+        let playing = demo.snapshot().current.unwrap().id;
+        demo.command(Command::PlayNextTrack(outside(16)));
+        assert_eq!(demo.snapshot().queue[0].id, "demo0000016");
+        demo.command(Command::Enqueue(outside(17)));
+        assert_eq!(demo.snapshot().queue.last().unwrap().id, "demo0000017");
+        let length = demo.snapshot().queue.len();
+        demo.command(Command::Enqueue(outside(17)));
+        demo.command(Command::Enqueue(outside(0)));
+        assert_eq!(demo.snapshot().queue.len(), length);
+        assert_eq!(demo.snapshot().current.unwrap().id, playing);
+        assert_eq!(demo_catalogue().len(), CATALOGUE.len());
     }
 
     #[test]

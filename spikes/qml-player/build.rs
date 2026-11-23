@@ -8,8 +8,11 @@ use cxx_qt_build::{CxxQtBuilder, QmlFile, QmlModule};
 /// (`KQ_QML_DIR`).
 const QML: &[&str] = &[
     "Main", "TwoDeck", "Ambient", "Art", "BeatSync", "Controls", "Glyph", "IconButton", "NowPlaying", "PlayButton",
-    "QueuePanel", "QueueRow", "Record", "SeekBar", "Shadow", "Spinner", "StartView", "StatusCard", "TextButton", "TinySlider",
+    "QueuePanel", "QueueRow", "Record", "SeekBar", "Shadow", "Spinner", "StatusCard", "TextButton", "TinySlider",
     "ToggleChip", "ToneProbe",
+    // The library: Home, search, and the bar that says what plays.
+    "LibraryView", "LibraryHome", "LibrarySearch", "LibraryCard", "LibraryShelf", "LibraryRow", "LibraryTile",
+    "LibraryIcon", "LibraryButton", "LibraryField", "LibraryChip", "LibraryNotice", "MiniPlayer",
 ];
 const SHADERS: &[&str] = &["ambient", "art", "shadow", "vinyl", "wave"];
 
@@ -68,10 +71,13 @@ fn main() {
         .qt_module("Qml")
         .qt_module("Quick")
         .qt_module("OpenGL")
+        .qt_module("Network")
         .file("src/bridge.rs")
         .file("src/dj_bridge.rs")
+        .file("src/library_bridge.rs")
         .cpp_file("cpp/mpv_item.h")
         .cpp_file("cpp/mpv_item.cpp")
+        .cpp_file("cpp/net_cache.cpp")
         .qrc(&extras);
 
     // SAFETY: only adds this crate's own header folder to the C++ include path.
@@ -83,6 +89,7 @@ fn main() {
     builder.build();
 
     println!("cargo:rustc-link-lib=mpv");
+    println!("cargo:rerun-if-changed=cpp/net_cache.h");
     for name in QML.iter().chain(&["Theme"]) {
         println!("cargo:rerun-if-changed={}", Path::new("qml").join(format!("{name}.qml")).display());
     }

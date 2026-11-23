@@ -1828,6 +1828,21 @@ impl<D: Deck> DjDriver for DjEngine<D> {
                     session.move_to(&id, index);
                 }
             }
+            Command::Enqueue(track) => {
+                if let Some(session) = self.session.as_mut()
+                    && session.current().is_none_or(|current| current.id != track.id)
+                    && session.upcoming().iter().all(|queued| queued.id != track.id)
+                {
+                    session.enqueue(track);
+                }
+            }
+            Command::PlayNextTrack(track) => {
+                if let Some(session) = self.session.as_mut()
+                    && session.current().is_none_or(|current| current.id != track.id)
+                {
+                    session.play_next(track);
+                }
+            }
         }
     }
 
@@ -2261,6 +2276,11 @@ mod tests {
 
         fn cmd(&mut self, command: Command) {
             self.engine.command(command);
+        }
+
+        /// Makes a track that is not in the session playable, 200 s long.
+        fn know(&mut self, id: &str) {
+            self.world.lock().unwrap().lengths.insert(uri(id), 200.0);
         }
 
         fn step(&mut self, dt: f64) {
@@ -3040,6 +3060,65 @@ mod tests {
         rig.run(0.3);
         assert!(rig.deck_of("b").is_none());
         assert_eq!(rig.state_of("d"), Some(DeckState::Paused));
+    }
+
+    #[test]
+    fn a_track_from_outside_plays_next_and_is_warmed() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run(3.5);
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused));
+        rig.know("x");
+        rig.cmd(Command::PlayNextTrack(track("x", 200)));
+        assert_eq!(rig.queue(), ["x", "b", "c"]);
+        rig.run(0.3);
+        assert!(rig.deck_of("b").is_none());
+        assert_eq!(rig.state_of("x"), Some(DeckState::Paused));
+        // One that is queued already moves up instead of being listed twice.
+        rig.cmd(Command::PlayNextTrack(track("c", 200)));
+        assert_eq!(rig.queue(), ["c", "x", "b"]);
+    }
+
+    #[test]
+    fn a_track_from_outside_followed_by_next_is_mixed_into_now() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run(3.5);
+        rig.know("x");
+        rig.cmd(Command::SetCrossfade(4.0));
+        rig.cmd(Command::PlayNextTrack(track("x", 200)));
+        rig.cmd(Command::Next);
+        assert!(rig.run_until(8.0, |s| s.current.as_ref().is_some_and(|t| t.id == "x")
+            && s.phase == Phase::Playing));
+        assert_eq!(rig.queue(), ["b", "c"]);
+        assert_eq!(rig.state_of("x"), Some(DeckState::Playing));
+    }
+
+    #[test]
+    fn a_track_from_outside_joins_the_end_of_the_queue() {
+        let mut rig = Rig::begin(tracks(&["a", "b", "c"]));
+        rig.run(3.5);
+        let prepared = rig.script().prepared.len();
+        rig.know("x");
+        rig.cmd(Command::Enqueue(track("x", 200)));
+        assert_eq!(rig.queue(), ["b", "c", "x"]);
+        rig.run(0.3);
+        assert_eq!(rig.script().prepared.len(), prepared, "b is still next");
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused));
+        // One that waits already keeps its place, and the track that plays
+        // is not queued behind itself.
+        rig.cmd(Command::Enqueue(track("b", 200)));
+        rig.cmd(Command::Enqueue(track("a", 200)));
+        rig.cmd(Command::PlayNextTrack(track("a", 200)));
+        assert_eq!(rig.queue(), ["b", "c", "x"]);
+    }
+
+    #[test]
+    fn tracks_from_outside_need_a_session() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::Enqueue(track("x", 200)));
+        rig.cmd(Command::PlayNextTrack(track("y", 200)));
+        rig.step(TICK);
+        assert_eq!(rig.snap().phase, Phase::Idle);
+        assert!(rig.queue().is_empty());
     }
 
     #[test]

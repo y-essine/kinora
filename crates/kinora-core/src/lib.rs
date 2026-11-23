@@ -19,6 +19,7 @@ pub mod helper;
 pub mod home;
 pub mod player;
 pub mod playlist;
+pub mod search;
 pub mod streams;
 pub mod youtube;
 
@@ -219,6 +220,26 @@ impl Core {
             .await?
             .ok_or("No YouTube account is set up.")?;
         account::playlists(self.paths.rustypipe_dir(), cookies).await
+    }
+
+    // ---- Search ----
+
+    /// Search for music, anonymously: YouTube Music's songs and music
+    /// videos, or regular YouTube's videos when it finds none. See [`search`].
+    pub async fn search(&self, query: &str) -> Result<search::SearchPage, Error> {
+        search::search(self.paths.rustypipe_dir(), query).await
+    }
+
+    /// The albums and playlists for a search: ask once [`Self::search`]'s
+    /// tracks are on screen (it costs two more requests).
+    pub async fn search_lists(&self, query: &str) -> Result<search::SearchPage, Error> {
+        search::lists(self.paths.rustypipe_dir(), query).await
+    }
+
+    /// The playlist id an album from [`Self::search`] plays as (for
+    /// [`DjSeed::playlist`]).
+    pub async fn album_playlist(&self, album_id: &str) -> Result<String, Error> {
+        search::album_playlist(self.paths.rustypipe_dir(), album_id).await
     }
 
     // ---- Extension contributions ----
