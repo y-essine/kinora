@@ -47,6 +47,13 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .expect("tokio runtime")
 });
 
+/// Music by default: no video is fetched or decoded. `KQ_VIDEO` shows video,
+/// and scripted runs (`KQ_TEST`) use video unless `KQ_AUDIO` is set.
+fn audio_mode() -> bool {
+    let set = |name| std::env::var_os(name).is_some();
+    set("KQ_AUDIO") || (!set("KQ_TEST") && !set("KQ_VIDEO"))
+}
+
 async fn resolve(video: String) -> Result<String, String> {
     if video.starts_with('/') {
         return Ok(format!("file://{video}"));
@@ -54,7 +61,22 @@ async fn resolve(video: String) -> Result<String, String> {
     let cache = std::env::var_os("KQ_CACHE")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("kinora-qml-spike"));
-    let cookies = std::env::var_os("KINORA_COOKIES").map(PathBuf::from);
+    // The account is only used by kinora-prepare after a YouTube bot check.
+    let cookies = match std::env::var_os("KINORA_COOKIES") {
+        Some(path) => Some(PathBuf::from(path)),
+        None => match std::env::var("KQ_ACCOUNT_CMD") {
+            Ok(command) if !command.is_empty() => {
+                kinora_core::account::cookies_file(&command).await.ok().flatten()
+            }
+            _ => None,
+        },
+    };
+    if audio_mode() {
+        streams::prepare_audio_with_ytdlp(cache, video.clone(), cookies)
+            .await
+            .map_err(|e| e.to_string())?;
+        return streams::prepared_audio(&video).ok_or_else(|| "nothing was prepared".to_owned());
+    }
     streams::prepare_with_ytdlp(cache, video.clone(), cookies)
         .await
         .map_err(|e| e.to_string())?;
@@ -162,7 +184,11 @@ impl qobject::KCore {
     }
 
     pub fn env(&self, name: &QString) -> QString {
-        let value = std::env::var(name.to_string()).unwrap_or_default();
+        let name = name.to_string();
+        if name == "KQ_AUDIO_MODE" {
+            return QString::from(if audio_mode() { "1" } else { "" });
+        }
+        let value = std::env::var(name).unwrap_or_default();
         QString::from(value.as_str())
     }
 }

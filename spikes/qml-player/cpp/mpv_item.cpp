@@ -129,6 +129,8 @@ MpvItem::MpvItem(QQuickItem *parent)
     mpv_set_option_string(mpv, "keep-open", "yes");
     mpv_set_option_string(mpv, "cache", "yes");
     mpv_set_option_string(mpv, "demuxer-max-bytes", "48MiB");
+    // Read 45 s ahead at most, so a paused deck doesn't keep downloading.
+    mpv_set_option_string(mpv, "cache-secs", "45");
     mpv_set_option_string(mpv, "hls-bitrate", "max");
     // Prepared manifests are local files that point at https streams.
     mpv_set_option_string(mpv, "demuxer-lavf-o",
@@ -136,6 +138,9 @@ MpvItem::MpvItem(QQuickItem *parent)
                           "allowed_extensions=[ALL],extension_picky=0");
     if (qEnvironmentVariableIsSet("KQ_NO_AUDIO"))
         mpv_set_option_string(mpv, "ao", "null");
+    if (qEnvironmentVariableIsSet("KQ_AUDIO")
+        || (!qEnvironmentVariableIsSet("KQ_TEST") && !qEnvironmentVariableIsSet("KQ_VIDEO")))
+        mpv_set_option_string(mpv, "vid", "no");
     if (const QByteArray log = qgetenv("KQ_MPV_LOG"); !log.isEmpty()) {
         static int deck = 0;
         mpv_set_option_string(mpv, "log-file", (log + "." + QByteArray::number(deck++)).constData());
