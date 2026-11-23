@@ -12,6 +12,7 @@ mod decks_bridge;
 mod dj_bridge;
 #[allow(dead_code)]
 mod engine;
+mod local_services;
 #[allow(dead_code)]
 mod fixture_dj;
 #[allow(dead_code)]
@@ -24,6 +25,8 @@ mod media_session;
 mod services;
 #[allow(dead_code)]
 mod waveform;
+#[allow(dead_code)]
+mod settings;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -66,8 +69,26 @@ fn real_engine() -> Result<Box<dyn DjDriver>, String> {
     }
     let account = AccountConfig::new(std::env::var("KQ_ACCOUNT_CMD").unwrap_or_default());
     let services = CoreServices::new(cache_dir(), account, Arc::new(MpvDecoder))?;
-    let mut engine = DjEngine::new(MpvDeck::new()?, MpvDeck::new()?, Arc::new(services));
-    engine.command(Command::SetMaster(START_VOLUME));
+    let services: Arc<dyn engine::api::Services> = match std::env::var_os("KQ_LOCAL_TRACKS") {
+        Some(folder) => Arc::new(local_services::LocalServices { folder: folder.into(), real: services }),
+        None => Arc::new(services),
+    };
+    let mut engine = DjEngine::new(MpvDeck::new()?, MpvDeck::new()?, services);
+    // What the user set last time; the first launch starts at a calm volume.
+    let path = settings::default_path();
+    let saved = settings::Settings::load(&path);
+    engine.command(Command::SetMaster(saved.volume.unwrap_or(START_VOLUME)));
+    if let Some(seconds) = saved.crossfade {
+        engine.command(Command::SetCrossfade(seconds));
+    }
+    if let Some(on) = saved.match_beats {
+        engine.command(Command::SetMatchBeats(on));
+    }
+    if let Some(on) = saved.start_on_beat {
+        engine.command(Command::SetStartOnBeat(on));
+    }
+    // From here on, only what differs from this is written.
+    dj_bridge::keep_settings_with(settings::Saver::spawn(path, settings::Settings::of(&engine.snapshot())));
     Ok(Box::new(engine))
 }
 
@@ -128,4 +149,5 @@ fn main() {
         app.exec();
     }
     drop(media_session);
+    dj_bridge::flush_settings();
 }
