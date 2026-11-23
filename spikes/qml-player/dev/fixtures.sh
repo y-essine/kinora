@@ -13,4 +13,10 @@ make_track() { # bpm note file seconds-before-the-drums
 make_track 120 220 a-120bpm.opus 0
 make_track 124 277 b-124bpm-8s-intro.opus 8
 make_track 96 330 c-96bpm.opus 0
+# A song with an intro, two drops, a break and an outro, at 128 BPM.
+if [ ! -s "$out/song-128bpm.opus" ]; then
+    on='(between(t,15,44.99)+between(t,60,89.99))'
+    ffmpeg -v error -y -f lavfi -i "aevalsrc='$on*0.85*exp(-mod(t,60/128)*24)*sin(2*PI*58*mod(t,60/128))+$on*0.16*(random(0)-0.5)*exp(-mod(t+30/128,60/128)*50)+0.12*sin(2*PI*220*t)+0.07*sin(2*PI*330*t)':s=44100:d=100" \
+        -ac 2 -c:a libopus -b:a 128k "$out/song-128bpm.opus" || exit 1
+fi
 echo "$out"

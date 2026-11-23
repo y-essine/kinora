@@ -15,6 +15,8 @@ Item {
     property real playhead: Math.round(width / 2)
     // How much of this deck is heard, 0..1.
     property real level: 0
+    // Pixels per second heard, shared by both lanes.
+    property real perSecond: 60
     signal zoomed(real by)
 
     readonly property bool loaded: (info.id || "") !== ""
@@ -24,6 +26,15 @@ Item {
     readonly property vector4d marks: second ? decks.marksB : decks.marksA
     readonly property real duration: span.w
     readonly property real stripHeight: height < 120 ? 14 : 18
+
+    readonly property real rate: {
+        const value = second ? decks.rateB : decks.rateA;
+        return value > 0.05 ? value : 1;
+    }
+
+    function sectionColor(kind) {
+        return ({ intro: "#5cccff", build: "#ffd166", drop: "#ff5a36", break: "#b388ff", outro: "#8b98a8" })[kind] || "transparent";
+    }
 
     readonly property color kick: "#ff5a36"
     readonly property color body: "#ffb454"
@@ -99,6 +110,47 @@ Item {
             label: strip.info.role === "next" || strip.info.role === "incoming" ? "MIX IN" : "MIX OUT"
             color: strip.tint
             visible: strip.marks.y > -width && strip.marks.y < parent.width && strip.marks.y !== strip.marks.x
+        }
+
+        // The track's sections: a band and a name, where each one starts.
+        Item {
+            anchors.fill: parent
+            clip: true
+
+            Repeater {
+                model: strip.info.sections || []
+
+                Item {
+                    required property var modelData
+                    readonly property real from: strip.playhead + (modelData.start - strip.position) / strip.rate * strip.perSecond
+                    readonly property real to: strip.playhead + (modelData.end - strip.position) / strip.rate * strip.perSecond
+                    readonly property color ink: strip.sectionColor(modelData.kind)
+
+                    x: from
+                    width: Math.max(1, to - from)
+                    height: parent.height
+                    visible: modelData.kind !== "groove" && to > 0 && from < strip.width
+
+                    Rectangle {
+                        y: strip.second ? parent.height - height : 0
+                        width: parent.width
+                        height: 3
+                        color: parent.ink
+                        opacity: 0.8
+                    }
+                    Rectangle { width: 1; height: parent.height; color: parent.ink; opacity: 0.5 }
+                    Text {
+                        x: Math.max(5, 5 - parent.from)
+                        y: strip.second ? parent.height - height - 22 : 19
+                        visible: x + implicitWidth < parent.width
+                        text: parent.modelData.kind.toUpperCase()
+                        color: parent.ink
+                        font.pixelSize: 10
+                        font.weight: Font.Bold
+                        font.letterSpacing: 0.8
+                    }
+                }
+            }
         }
 
         // The letter of the deck, and what there is to say about the picture.
@@ -206,6 +258,21 @@ Item {
         height: strip.stripHeight
         fragmentShader: Theme.shader("waveform")
         visible: strip.loaded
+
+        // The track's sections along the whole of it.
+        Repeater {
+            model: strip.info.sections || []
+
+            Rectangle {
+                required property var modelData
+                x: whole.at(modelData.start)
+                y: strip.second ? parent.height - height : 0
+                width: Math.max(1, whole.at(modelData.end) - x - 1)
+                height: 2
+                color: strip.sectionColor(modelData.kind)
+                visible: modelData.kind !== "groove"
+            }
+        }
 
         // The fade, the entry, what the lane shows, and where it is.
         Rectangle {

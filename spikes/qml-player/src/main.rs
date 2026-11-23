@@ -27,6 +27,8 @@ mod services;
 mod waveform;
 #[allow(dead_code)]
 mod settings;
+#[allow(dead_code)]
+mod structure;
 
 use std::path::PathBuf;
 use std::sync::Arc;

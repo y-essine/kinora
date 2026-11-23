@@ -8,6 +8,7 @@
 //! that change rarely go to QML as JSON a few times a second.
 
 use std::pin::Pin;
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use serde::Serialize;
 use crate::dj_bridge;
 use crate::engine::api::{self, BeatView, DeckRole, DeckState, DeckView, GridFrom, Phase, SyncView};
 use crate::engine::decode::MpvDecoder;
+use crate::structure::{self, Section, Structure};
 use crate::waveform::{self, Glide, Lane, Look, Progress, Resolver, Scale, Want, Waveforms};
 
 /// How often the words are brought up to date while the view is open.
@@ -123,6 +125,10 @@ struct Info {
     wave_seconds: f64,
     wave_kept: bool,
     wave_bins: usize,
+    /// Named parts of the track, and how its bars group.
+    sections: Vec<Section>,
+    bars_sure: bool,
+    phrase_bars: u32,
 }
 
 /// What stands between the lanes.
@@ -181,6 +187,10 @@ pub struct DecksControllerRust {
     ids: [String; 2],
     /// The beats this view read for a deck the engine has none for.
     read_here: [Option<BeatGrid>; 2],
+    /// Bars and sections of each deck's track, once its waveform is whole.
+    structures: [Option<Structure>; 2],
+    structure_asked: [bool; 2],
+    structure_coming: [Option<Receiver<Option<Structure>>>; 2],
     last_frame: Option<Instant>,
     last_words: Option<Instant>,
     infos: [Info; 2],
@@ -221,7 +231,26 @@ fn fader_of(gain_a: f64, gain_b: f64) -> Option<f64> {
     (gain_a + gain_b > 1e-6).then(|| gain_b.atan2(gain_a) / std::f64::consts::FRAC_PI_2)
 }
 
-fn info_of(view: &DeckView, grid: Option<(BeatGrid, &'static str)>, look: &Look) -> Info {
+/// Reads a track's structure in the background, or takes the kept one.
+fn read_structure(waveforms: &Waveforms, id: &str, grid: BeatGrid) -> Option<Receiver<Option<Structure>>> {
+    let (send, receive) = channel();
+    let (waveforms, id) = (waveforms.clone(), id.to_owned());
+    std::thread::Builder::new()
+        .name("kq-structure".into())
+        .spawn(move || {
+            let dir = waveform::cache_dir().join("structure");
+            let found = structure::load(&dir, &id).or_else(|| {
+                let found = structure::analyse(&waveforms.whole_bins(&id)?, &grid)?;
+                let _ = structure::store(&dir, &id, &found);
+                Some(found)
+            });
+            let _ = send.send(found);
+        })
+        .ok()?;
+    Some(receive)
+}
+
+fn info_of(view: &DeckView, grid: Option<(BeatGrid, &'static str)>, look: &Look, structure: Option<&Structure>) -> Info {
     let track = view.track.as_ref();
     Info {
         id: track.map(|track| track.id.clone()).unwrap_or_default(),
@@ -244,6 +273,9 @@ fn info_of(view: &DeckView, grid: Option<(BeatGrid, &'static str)>, look: &Look)
         wave_seconds: look.known_seconds,
         wave_kept: look.kept,
         wave_bins: look.total,
+        sections: structure.map(|found| found.sections.clone()).unwrap_or_default(),
+        bars_sure: structure.is_some_and(|found| found.bars_sure),
+        phrase_bars: structure.map_or(0, |found| found.phrase_bars),
     }
 }
 
@@ -321,6 +353,9 @@ impl qobject::DecksController {
                     rust.ids[index] = id.to_owned();
                     rust.glides[index] = Glide::default();
                     rust.read_here[index] = None;
+                    rust.structures[index] = None;
+                    rust.structure_asked[index] = false;
+                    rust.structure_coming[index] = None;
                 }
                 let playing = view.state == DeckState::Playing;
                 shown[index] = rust.glides[index].step(view.position, playing, view.rate, elapsed);
@@ -336,7 +371,8 @@ impl qobject::DecksController {
         for (index, view) in decks.iter().enumerate() {
             let lane = Lane { position: shown[index], rate: view.rate };
             let grid = grids[index];
-            let uniforms = lane.uniforms(&scale, grid.as_ref().map(|(grid, _)| grid));
+            let downbeat = self.structures[index].as_ref().filter(|found| found.bars_sure).map(|found| found.downbeat);
+            let uniforms = lane.uniforms_on_bars(&scale, grid.as_ref().map(|(grid, _)| grid), downbeat);
             // The engine's own, clear grid counts in full; one it would not
             // match by, or one only this view read, is drawn fainter.
             let weight = match grid {
@@ -429,7 +465,22 @@ impl qobject::DecksController {
             } else if self.picture_b.to_string() != picture {
                 self.as_mut().set_picture_b(qs(&picture));
             }
-            infos.push(info_of(view, grids[index], &look));
+            {
+                let mut rust = self.as_mut().rust_mut();
+                if !rust.structure_asked[index]
+                    && look.progress == Progress::Whole
+                    && let Some((grid, _)) = grids[index].filter(|(grid, _)| grid.is_usable())
+                {
+                    rust.structure_asked[index] = true;
+                    rust.structure_coming[index] = read_structure(&waveforms, id, grid);
+                }
+                let answer = rust.structure_coming[index].as_ref().and_then(|coming| coming.try_recv().ok());
+                if let Some(answer) = answer {
+                    rust.structures[index] = answer;
+                    rust.structure_coming[index] = None;
+                }
+            }
+            infos.push(info_of(view, grids[index], &look, self.structures[index].as_ref()));
         }
         let status = status_of(decks, phase, beat);
         let until = status
@@ -527,13 +578,13 @@ mod tests {
         let mut view = deck("a", DeckRole::Next, Some(124.0));
         view.entry = Some(Entry { start: 8.0, grid: view.grid, found: EntryFound::Later { beats_in: Some(16) } });
         let look = Look { progress: Progress::Whole, known_seconds: 200.0, total: 10_000, ..Look::default() };
-        let info = info_of(&view, view.grid.map(|grid| (grid, "entry")), &look);
+        let info = info_of(&view, view.grid.map(|grid| (grid, "entry")), &look, None);
         assert_eq!((info.bpm, info.usable, info.grid_from), (Some(124.0), true, "entry"));
         assert_eq!(info.entry, Some(8.0));
         assert_eq!(info.entry_found.as_deref(), Some("the beat comes in 16 beats in"));
         assert_eq!((info.wave, info.wave_bins), (Progress::Whole, 10_000));
         // No grid anywhere: none is shown.
-        let info = info_of(&deck("b", DeckRole::Live, None), None, &Look::default());
+        let info = info_of(&deck("b", DeckRole::Live, None), None, &Look::default(), None);
         assert_eq!((info.bpm, info.usable, info.grid_from), (None, false, "none"));
         let json = json(&info);
         assert!(json.contains("\"role\":\"live\"") && json.contains("\"wave\":\"waiting\""), "{json}");

@@ -155,6 +155,7 @@ Rectangle {
         }
         DecksLane {
             id: laneA
+            perSecond: board.perSecond
             y: headerA.y + headerA.height + stage.gap
             width: parent.width
             height: stage.laneHeight
@@ -181,6 +182,7 @@ Rectangle {
         }
         DecksLane {
             id: laneB
+            perSecond: board.perSecond
             y: between.y + between.height + stage.gap
             width: parent.width
             height: stage.laneHeight

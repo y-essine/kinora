@@ -292,12 +292,18 @@ impl Lane {
     }
 
     pub fn uniforms(&self, scale: &Scale, grid: Option<&BeatGrid>) -> LaneUniforms {
+        self.uniforms_on_bars(scale, grid, None)
+    }
+
+    /// The same with the strong lines on the bars that start at `downbeat`
+    /// (moved to the nearest of the grid's own beats).
+    pub fn uniforms_on_bars(&self, scale: &Scale, grid: Option<&BeatGrid>, downbeat: Option<f64>) -> LaneUniforms {
         let left = self.at(scale, 0.0);
         let seconds_per_pixel = self.rate() / scale.per_second;
         let bin = left * PER_SECOND;
         let (beat, beats_per_pixel) = match grid.filter(|grid| grid.bpm > 1.0) {
             Some(grid) => (
-                ((left - grid.anchor) / grid.period()).rem_euclid(4.0),
+                ((left - bar_origin(grid, downbeat)) / grid.period()).rem_euclid(4.0),
                 seconds_per_pixel / grid.period(),
             ),
             None => (0.0, 0.0),
@@ -309,6 +315,14 @@ impl Lane {
             beat,
             beats_per_pixel,
         }
+    }
+}
+
+/// The beat of `grid` that the bars are counted from.
+fn bar_origin(grid: &BeatGrid, downbeat: Option<f64>) -> f64 {
+    match downbeat {
+        Some(at) => grid.anchor + ((at - grid.anchor) / grid.period()).round() * grid.period(),
+        None => grid.anchor,
     }
 }
 
@@ -650,6 +664,12 @@ impl Waveforms {
         peaks.pieces.get(piece)?.grid.filter(BeatGrid::is_usable)
     }
 
+    /// All the bins of a track whose waveform is whole.
+    pub fn whole_bins(&self, id: &str) -> Option<Vec<Bin>> {
+        let state = self.state();
+        state.tracks.get(id).filter(|peaks| peaks.whole).map(|peaks| peaks.bins.clone())
+    }
+
     #[cfg(test)]
     fn decoded(&self) -> usize {
         self.state().decoded
@@ -866,6 +886,20 @@ impl Waveforms {
             peaks.whole = kept.is_some();
         }
     }
+}
+
+/// The bins of a finished waveform on disk.
+#[cfg(test)]
+pub fn kept_bins(dir: &Path, id: &str) -> Option<Vec<Bin>> {
+    let kept: Kept = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{id}.json"))).ok()?).ok()?;
+    bins_of_picture(&std::fs::read(dir.join(format!("{id}.bmp"))).ok()?, kept.bins, kept.total)
+}
+
+/// The clearest grid read while a kept waveform was decoded.
+#[cfg(test)]
+pub fn kept_grid(dir: &Path, id: &str) -> Option<BeatGrid> {
+    let kept: Kept = serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{id}.json"))).ok()?).ok()?;
+    kept.grids.into_iter().flatten().filter(BeatGrid::is_usable).max_by(|a, b| a.confidence.total_cmp(&b.confidence))
 }
 
 fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

@@ -1,0 +1,601 @@
+//! Bars, phrases and sections of a track, read from its waveform's bins.
+//!
+//! No audio is decoded here and nothing is transformed: a track is already a
+//! few thousand bins with the level of three bands, so each step is one pass:
+//!
+//! 1. the tempo is refined over the whole track (the grid comes from its start);
+//! 2. the levels are averaged per beat, and the bar start is the one of the
+//!    four beats where the music changes most often;
+//! 3. the same per bar gives the phrase length and where phrases start;
+//! 4. the strongest changes cut the track into sections, named by their energy
+//!    against the rest of the track. What is unclear gets no name.
+
+use std::path::{Path, PathBuf};
+
+use kinora_core::beats::BeatGrid;
+use serde::{Deserialize, Serialize};
+
+use crate::waveform::{Bin, PER_SECOND};
+
+const VERSION: u32 = 1;
+const BEATS_PER_BAR: usize = 4;
+/// Less than this share of the track known: it is not analysed.
+const KNOWN_SHARE: f64 = 0.9;
+/// How far the whole track may correct the grid's tempo, in steps of `TEMPO_STEP`.
+const TEMPO_STEPS: i32 = 20;
+const TEMPO_STEP: f64 = 0.0002;
+/// A corrected tempo has to line the onsets up this much better.
+const TEMPO_GAIN: f64 = 1.03;
+const PHASE_BUCKETS: usize = 24;
+/// The best bar start has to beat the second by this share to count as known.
+const BAR_MARGIN: f64 = 0.15;
+/// Bars compared on each side of a possible section change.
+const CHANGE_REACH: usize = 4;
+/// The smallest change of level that can start a section.
+const LEAST_CHANGE: f64 = 0.05;
+const SHORTEST_SECTION: usize = 4;
+const MOST_CUTS: usize = 24;
+/// Sixteen-bar phrases have to explain the changes this much better than eight.
+const LONG_PHRASE_GAIN: f64 = 1.25;
+/// Where a part stands between the track's quiet (0) and loud (1) bars.
+const DROP_ENERGY: f64 = 0.6;
+const DROP_BASS: f64 = 0.7;
+const BREAK_ENERGY: f64 = 0.35;
+const BREAK_BASS: f64 = 0.45;
+/// Below this spread between quiet and loud bars, nothing is called a drop or a break.
+const LEAST_CONTRAST: f64 = 0.1;
+/// An intro or an outro is at most this many bars and this share of the track.
+const LONGEST_EDGE_BARS: usize = 32;
+const LONGEST_EDGE_SHARE: f64 = 0.3;
+/// A part longer than this share of the track is the song itself, not a drop.
+const LONGEST_DROP_SHARE: f64 = 0.6;
+const BUILD_RISE: f64 = 1.08;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Kind {
+    Intro,
+    Build,
+    Drop,
+    Break,
+    Outro,
+    /// A part with no clear role: it is not labelled.
+    Groove,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Section {
+    pub start: f64,
+    pub end: f64,
+    pub kind: Kind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Structure {
+    version: u32,
+    /// The tempo over the whole track.
+    pub bpm: f64,
+    /// The time of one bar's first beat.
+    pub downbeat: f64,
+    /// The bar start stood out from the other three beats.
+    pub bars_sure: bool,
+    pub phrase_bars: u32,
+    pub sections: Vec<Section>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Level {
+    low: f64,
+    mid: f64,
+    high: f64,
+    /// How much the bass hits rather than holds: drums in, drums out.
+    punch: f64,
+}
+
+impl Level {
+    fn energy(self) -> f64 {
+        0.35 * self.low + 0.2 * self.mid + 0.15 * self.high + 0.3 * self.punch
+    }
+
+    fn change(self, other: Level) -> f64 {
+        1.5 * (self.low - other.low).abs()
+            + (self.mid - other.mid).abs()
+            + (self.high - other.high).abs()
+            + 1.5 * (self.punch - other.punch).abs()
+    }
+
+    fn plus(self, other: Level) -> Level {
+        Level { low: self.low + other.low, mid: self.mid + other.mid, high: self.high + other.high, punch: self.punch + other.punch }
+    }
+
+    fn minus(self, other: Level) -> Level {
+        Level { low: self.low - other.low, mid: self.mid - other.mid, high: self.high - other.high, punch: self.punch - other.punch }
+    }
+
+    fn over(self, count: f64) -> Level {
+        Level { low: self.low / count, mid: self.mid / count, high: self.high / count, punch: self.punch / count }
+    }
+}
+
+struct Beat {
+    at: f64,
+    level: Level,
+    hit: f64,
+}
+
+struct Bar {
+    at: f64,
+    level: Level,
+}
+
+/// The track's structure on `grid`; `None` when too little of it is known.
+pub fn analyse(bins: &[Bin], grid: &BeatGrid) -> Option<Structure> {
+    let known = bins.iter().filter(|bin| bin.known).count();
+    if bins.is_empty() || (known as f64) < bins.len() as f64 * KNOWN_SHARE || !grid.bpm.is_finite() || grid.bpm <= 1.0 {
+        return None;
+    }
+    let duration = bins.len() as f64 / PER_SECOND;
+    let (period, anchor) = refine(bins, grid);
+    let mut beats = read_beats(bins, period, anchor);
+    if beats.len() < BEATS_PER_BAR * 8 {
+        return None;
+    }
+    normalise(&mut beats);
+    let (phase, bars_sure) = bar_phase(&beats);
+    let bars: Vec<Bar> = beats[phase..]
+        .chunks_exact(BEATS_PER_BAR)
+        .map(|beats| Bar {
+            at: beats[0].at,
+            level: beats.iter().fold(Level::default(), |sum, beat| sum.plus(beat.level)).over(BEATS_PER_BAR as f64),
+        })
+        .collect();
+    let levels: Vec<Level> = bars.iter().map(|bar| bar.level).collect();
+    let change = changes(&levels, CHANGE_REACH, 2);
+    let (phrase_bars, phrase_start) = phrase(&change);
+    let cuts = cuts(&change, phrase_bars, phrase_start);
+    Some(Structure {
+        version: VERSION,
+        bpm: 60.0 / period,
+        downbeat: beats[phase].at,
+        bars_sure,
+        phrase_bars: phrase_bars as u32,
+        sections: sections(&bars, &cuts, duration),
+    })
+}
+
+/// The onsets line up best on the true tempo, across the whole track.
+fn refine(bins: &[Bin], grid: &BeatGrid) -> (f64, f64) {
+    let rises: Vec<f64> = bins.windows(2).map(|pair| rise(pair[0], pair[1])).collect();
+    let mean = rises.iter().sum::<f64>() / rises.len().max(1) as f64;
+    let onsets: Vec<(f64, f64)> = rises
+        .iter()
+        .enumerate()
+        .filter(|(_, rise)| **rise > mean)
+        .map(|(index, rise)| ((index + 1) as f64 / PER_SECOND, *rise))
+        .collect();
+    let period = 60.0 / grid.bpm;
+    if onsets.is_empty() {
+        return (period, grid.anchor);
+    }
+    let (start, _) = line_up(&onsets, period);
+    let (mut best, mut best_period) = (start, period);
+    for step in -TEMPO_STEPS..=TEMPO_STEPS {
+        let candidate = period * (1.0 + f64::from(step) * TEMPO_STEP);
+        let (score, _) = line_up(&onsets, candidate);
+        if score > best {
+            (best, best_period) = (score, candidate);
+        }
+    }
+    if best < start * TEMPO_GAIN {
+        return (period, grid.anchor);
+    }
+    (best_period, line_up(&onsets, best_period).1)
+}
+
+fn rise(before: Bin, now: Bin) -> f64 {
+    let up = |a: u8, b: u8| f64::from(b.saturating_sub(a)) / 255.0;
+    up(before.low, now.low) + 0.5 * up(before.amp, now.amp)
+}
+
+/// How much of the onsets falls on one phase of `period`, and that phase.
+fn line_up(onsets: &[(f64, f64)], period: f64) -> (f64, f64) {
+    let mut buckets = [0.0; PHASE_BUCKETS];
+    let mut total = 0.0;
+    for (at, weight) in onsets {
+        let bucket = ((at.rem_euclid(period) / period) * PHASE_BUCKETS as f64) as usize;
+        buckets[bucket.min(PHASE_BUCKETS - 1)] += weight;
+        total += weight;
+    }
+    let (mut best, mut best_bucket) = (-1.0, 0);
+    for bucket in 0..PHASE_BUCKETS {
+        let pair = buckets[bucket] + buckets[(bucket + 1) % PHASE_BUCKETS];
+        if pair > best {
+            (best, best_bucket) = (pair, bucket);
+        }
+    }
+    let (a, b) = (buckets[best_bucket], buckets[(best_bucket + 1) % PHASE_BUCKETS]);
+    let centre = (a * (best_bucket as f64 + 0.5) + b * (best_bucket as f64 + 1.5)) / (a + b).max(1e-9);
+    (best / f64::max(total, 1e-9), centre / PHASE_BUCKETS as f64 * period)
+}
+
+fn read_beats(bins: &[Bin], period: f64, anchor: f64) -> Vec<Beat> {
+    let duration = bins.len() as f64 / PER_SECOND;
+    let first = anchor.rem_euclid(period);
+    let mut beats = Vec::with_capacity((duration / period) as usize + 1);
+    let mut index = 0.0;
+    loop {
+        let at = first + index * period;
+        if at + period > duration {
+            return beats;
+        }
+        let (from, to) = ((at * PER_SECOND) as usize, (((at + period) * PER_SECOND) as usize).min(bins.len()));
+        let mut level = Level::default();
+        let mut peak: f64 = 0.0;
+        for bin in &bins[from..to] {
+            let low = f64::from(bin.low) / 255.0;
+            peak = peak.max(low);
+            level = level.plus(Level { low, mid: f64::from(bin.mid) / 255.0, high: f64::from(bin.high) / 255.0, punch: 0.0 });
+        }
+        let hit = (from.saturating_sub(1).max(1)..(from + 3).min(bins.len()))
+            .map(|bin| rise(bins[bin - 1], bins[bin]))
+            .fold(0.0, f64::max);
+        let mut level = level.over((to - from).max(1) as f64);
+        level.punch = (peak - level.low).max(0.0);
+        beats.push(Beat { at, level, hit });
+        index += 1.0;
+    }
+}
+
+/// Each band against its own loud parts: a quiet master or a thin top end
+/// must not read as "nothing changes".
+fn normalise(beats: &mut [Beat]) {
+    let loud = |read: fn(&Level) -> f64| top_share(beats.iter().map(|beat| read(&beat.level)).collect(), 0.95).max(1e-3);
+    let (low, mid, high, punch) =
+        (loud(|level| level.low), loud(|level| level.mid), loud(|level| level.high), loud(|level| level.punch));
+    for beat in beats {
+        beat.level = Level {
+            low: (beat.level.low / low).min(1.25),
+            mid: (beat.level.mid / mid).min(1.25),
+            high: (beat.level.high / high).min(1.25),
+            punch: (beat.level.punch / punch).min(1.25),
+        };
+    }
+}
+
+/// How much the level differs after each step from before it, over `reach`
+/// steps on each side (at least `least` near the ends).
+fn changes(levels: &[Level], reach: usize, least: usize) -> Vec<f64> {
+    let mut sums = Vec::with_capacity(levels.len() + 1);
+    sums.push(Level::default());
+    for level in levels {
+        sums.push(sums[sums.len() - 1].plus(*level));
+    }
+    let mean = |from: usize, to: usize| sums[to].minus(sums[from]).over((to - from) as f64);
+    (0..levels.len())
+        .map(|index| {
+            let (before, after) = (index.min(reach), (levels.len() - index).min(reach));
+            if before < least || after < least {
+                0.0
+            } else {
+                mean(index - before, index).change(mean(index, index + after))
+            }
+        })
+        .collect()
+}
+
+fn median(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    let middle = sorted.len() / 2;
+    *sorted.select_nth_unstable_by(middle, f64::total_cmp).1
+}
+
+fn top_share(mut values: Vec<f64>, share: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let index = ((values.len() - 1) as f64 * share) as usize;
+    *values.select_nth_unstable_by(index, f64::total_cmp).1
+}
+
+/// Which of the first four beats starts a bar: music changes on bar starts.
+/// Kicks that stand out and the track's first sound count a little.
+fn bar_phase(beats: &[Beat]) -> (usize, bool) {
+    let levels: Vec<Level> = beats.iter().map(|beat| beat.level).collect();
+    let change = changes(&levels, BEATS_PER_BAR, BEATS_PER_BAR);
+    let usual = median(&change);
+    let top = change.iter().copied().fold(0.0, f64::max).max(1e-6);
+    let mut score = [0.0; BEATS_PER_BAR];
+    for (index, value) in change.iter().enumerate() {
+        score[index % BEATS_PER_BAR] += ((value - usual).max(0.0) / top).powi(2);
+    }
+    let top_hit = beats.iter().map(|beat| beat.hit).fold(0.0, f64::max).max(1e-6);
+    for index in 1..beats.len() - 1 {
+        let around = (beats[index - 1].hit + beats[index + 1].hit) / 2.0;
+        score[index % BEATS_PER_BAR] += 0.05 * (beats[index].hit - around).max(0.0) / top_hit;
+    }
+    let loudest = levels.iter().map(|level| level.energy()).fold(0.0, f64::max);
+    if let Some(first) = levels.iter().position(|level| level.energy() > 0.2 * loudest) {
+        score[first % BEATS_PER_BAR] += 0.15 * score.iter().sum::<f64>() / BEATS_PER_BAR as f64;
+    }
+    let best = (0..BEATS_PER_BAR).max_by(|a, b| score[*a].total_cmp(&score[*b])).unwrap_or(0);
+    let second = (0..BEATS_PER_BAR).filter(|index| *index != best).map(|index| score[index]).fold(0.0, f64::max);
+    (best, score[best] > 0.0 && (score[best] - second) / score[best] >= BAR_MARGIN)
+}
+
+/// The phrase length in bars, and the bar a phrase starts on.
+fn phrase(change: &[f64]) -> (usize, usize) {
+    let best_of = |length: usize| {
+        (0..length)
+            .map(|offset| {
+                let picked: Vec<f64> = change.iter().skip(offset).step_by(length).map(|value| value * value).collect();
+                (picked.iter().sum::<f64>() / picked.len().max(1) as f64, offset)
+            })
+            .fold((-1.0, 0), |best, next| if next.0 > best.0 { next } else { best })
+    };
+    let (eight, eight_at) = best_of(8);
+    let (sixteen, sixteen_at) = best_of(16);
+    if sixteen >= eight * LONG_PHRASE_GAIN { (16, sixteen_at) } else { (8, eight_at) }
+}
+
+/// The bars where a new section starts, on phrase starts when one is at hand.
+fn cuts(change: &[f64], phrase_bars: usize, phrase_start: usize) -> Vec<usize> {
+    if change.len() < SHORTEST_SECTION * 2 + 1 {
+        return Vec::new();
+    }
+    // Only where a section can start: the jump from silence at the very
+    // start of a track must not set the bar for everything after it.
+    let inside = &change[SHORTEST_SECTION..=change.len() - SHORTEST_SECTION];
+    let top = inside.iter().copied().fold(0.0, f64::max);
+    if top < LEAST_CHANGE {
+        return Vec::new();
+    }
+    let usual = median(inside);
+    let spread = median(&inside.iter().map(|value| (value - usual).abs()).collect::<Vec<_>>());
+    let floor = (0.35 * top).max(usual + 2.5 * spread).max(LEAST_CHANGE);
+    let mut found: Vec<(f64, usize)> = Vec::new();
+    for bar in SHORTEST_SECTION..=change.len() - SHORTEST_SECTION {
+        if change[bar] < floor || change[bar] < change[bar - 1] || change[bar] <= change[bar + 1] {
+            continue;
+        }
+        let on_phrase = (bar - 1..=bar + 1)
+            .find(|near| near % phrase_bars == phrase_start % phrase_bars && change[*near] >= 0.6 * change[bar]);
+        found.push((change[bar], on_phrase.unwrap_or(bar)));
+    }
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut kept: Vec<usize> = Vec::new();
+    for (_, bar) in found {
+        let clear = bar >= SHORTEST_SECTION
+            && bar + SHORTEST_SECTION <= change.len()
+            && kept.iter().all(|other| other.abs_diff(bar) >= SHORTEST_SECTION);
+        if clear && kept.len() < MOST_CUTS {
+            kept.push(bar);
+        }
+    }
+    kept.sort_unstable();
+    kept
+}
+
+fn sections(bars: &[Bar], cuts: &[usize], duration: f64) -> Vec<Section> {
+    if cuts.is_empty() {
+        return Vec::new();
+    }
+    let energies: Vec<f64> = bars.iter().map(|bar| bar.level.energy()).collect();
+    let (quiet, loud) = (top_share(energies.clone(), 0.1), top_share(energies, 0.9));
+    let contrast = loud - quiet;
+    let bass = top_share(bars.iter().map(|bar| bar.level.low).collect(), 0.9).max(1e-6);
+    let edges: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).chain(std::iter::once(bars.len())).collect();
+    let parts: Vec<&[Bar]> = edges.windows(2).map(|edge| &bars[edge[0]..edge[1]]).collect();
+    let mean = |bars: &[Bar], read: fn(&Bar) -> f64| bars.iter().map(read).sum::<f64>() / bars.len().max(1) as f64;
+
+    let standing: Vec<f64> =
+        parts.iter().map(|part| (mean(part, |bar| bar.level.energy()) - quiet) / contrast.max(1e-6)).collect();
+    let mut kinds: Vec<Kind> = parts
+        .iter()
+        .zip(&standing)
+        .map(|(part, &energy)| {
+            let low = mean(part, |bar| bar.level.low) / bass;
+            if contrast < LEAST_CONTRAST {
+                Kind::Groove
+            } else if energy >= DROP_ENERGY && low >= DROP_BASS && (part.len() as f64) <= bars.len() as f64 * LONGEST_DROP_SHARE {
+                Kind::Drop
+            } else if energy < BREAK_ENERGY || low < BREAK_BASS {
+                Kind::Break
+            } else {
+                Kind::Groove
+            }
+        })
+        .collect();
+    for index in 0..kinds.len().saturating_sub(1) {
+        let part = parts[index];
+        let (first, second) = part.split_at(part.len() / 2);
+        let rises = mean(second, |bar| bar.level.energy()) > mean(first, |bar| bar.level.energy()) * BUILD_RISE;
+        if kinds[index] != Kind::Drop && kinds[index + 1] == Kind::Drop && rises {
+            kinds[index] = Kind::Build;
+        }
+    }
+    // Only a short, quieter start or end is an intro or an outro.
+    let edge = |part: &[Bar]| part.len() <= LONGEST_EDGE_BARS && part.len() as f64 <= bars.len() as f64 * LONGEST_EDGE_SHARE;
+    if kinds[0] != Kind::Drop && standing[0] < 0.5 && edge(parts[0]) {
+        kinds[0] = Kind::Intro;
+    } else if kinds[0] == Kind::Break && !edge(parts[0]) {
+        kinds[0] = Kind::Groove;
+    }
+    let last = kinds.len() - 1;
+    if last > 0 && kinds[last] != Kind::Drop && standing[last] < 0.5 && edge(parts[last]) {
+        kinds[last] = Kind::Outro;
+    }
+
+    let mut out: Vec<Section> = Vec::with_capacity(parts.len());
+    for (index, kind) in kinds.into_iter().enumerate() {
+        let start = if index == 0 { 0.0 } else { bars[edges[index]].at };
+        let end = if index == last { duration } else { bars[edges[index + 1]].at };
+        match out.last_mut() {
+            Some(previous) if previous.kind == kind => previous.end = end,
+            _ => out.push(Section { start, end, kind }),
+        }
+    }
+    if out.len() < 2 { Vec::new() } else { out }
+}
+
+fn file(dir: &Path, id: &str) -> Option<PathBuf> {
+    let safe = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    safe.then(|| dir.join(format!("{id}.json")))
+}
+
+/// The kept analysis of a track, if it is of this version.
+pub fn load(dir: &Path, id: &str) -> Option<Structure> {
+    let text = std::fs::read_to_string(file(dir, id)?).ok()?;
+    serde_json::from_str::<Structure>(&text).ok().filter(|kept| kept.version == VERSION)
+}
+
+pub fn store(dir: &Path, id: &str, structure: &Structure) -> std::io::Result<()> {
+    let path = file(dir, id).ok_or_else(|| std::io::Error::other("not a video id"))?;
+    std::fs::create_dir_all(dir)?;
+    let part = path.with_extension("json.part");
+    std::fs::write(&part, serde_json::to_vec(structure).map_err(std::io::Error::other)?)?;
+    std::fs::rename(part, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A four-on-the-floor track: (bars, bass, body, air) per part, from `start`.
+    fn track(bpm: f64, start: f64, parts: &[(usize, f64, f64, f64)]) -> Vec<Bin> {
+        let period = 60.0 / bpm;
+        let beats: usize = parts.iter().map(|part| part.0 * 4).sum();
+        let total = ((start + beats as f64 * period) * PER_SECOND) as usize;
+        (0..total)
+            .map(|index| {
+                let at = index as f64 / PER_SECOND - start;
+                if at < 0.0 {
+                    return Bin { known: true, ..Bin::default() };
+                }
+                let bar = (at / (period * 4.0)) as usize;
+                let mut upto = 0;
+                let part = parts
+                    .iter()
+                    .find(|part| {
+                        upto += part.0;
+                        bar < upto
+                    })
+                    .unwrap_or(&parts[parts.len() - 1]);
+                let kick = (-at.rem_euclid(period) * 16.0).exp();
+                let byte = |value: f64| (value * 255.0).clamp(0.0, 255.0) as u8;
+                let low = part.1 * (0.45 + 0.55 * kick);
+                Bin { amp: byte(low.max(part.2)), low: byte(low), mid: byte(part.2), high: byte(part.3), known: true }
+            })
+            .collect()
+    }
+
+    const SONG: [(usize, f64, f64, f64); 6] = [
+        (16, 0.25, 0.25, 0.2),
+        (8, 0.45, 0.45, 0.45),
+        (32, 0.95, 0.75, 0.6),
+        (16, 0.15, 0.45, 0.3),
+        (32, 0.95, 0.75, 0.6),
+        (16, 0.3, 0.25, 0.15),
+    ];
+
+    fn on_a_bar(found: f64, start: f64, bpm: f64) -> bool {
+        let bar = 240.0 / bpm;
+        let off = ((found - start) / bar + 0.5).rem_euclid(1.0) - 0.5;
+        off.abs() * bar < 0.05
+    }
+
+    #[test]
+    fn the_bar_start_is_found_whichever_beat_the_grid_is_anchored_on() {
+        let (bpm, start) = (128.0, 1.0);
+        let bins = track(bpm, start, &SONG);
+        for beats_off in 0..4 {
+            let grid = BeatGrid { bpm, anchor: start + 60.0 / bpm * beats_off as f64, confidence: 0.8 };
+            let found = analyse(&bins, &grid).expect("a structure");
+            assert!(found.bars_sure, "off by {beats_off}");
+            assert!(on_a_bar(found.downbeat, start, bpm), "off by {beats_off}: {}", found.downbeat);
+            assert_eq!(found.phrase_bars % 8, 0);
+        }
+    }
+
+    #[test]
+    fn sections_are_named_and_start_on_their_bars() {
+        let (bpm, start) = (128.0, 1.0);
+        let bins = track(bpm, start, &SONG);
+        let found = analyse(&bins, &BeatGrid { bpm, anchor: start + 60.0 / bpm, confidence: 0.8 }).unwrap();
+        let kinds: Vec<Kind> = found.sections.iter().map(|section| section.kind).collect();
+        assert_eq!(kinds[0], Kind::Intro, "{kinds:?}");
+        assert_eq!(kinds.iter().filter(|kind| **kind == Kind::Drop).count(), 2, "{kinds:?}");
+        assert!(kinds.contains(&Kind::Break), "{kinds:?}");
+        assert_eq!(kinds[kinds.len() - 1], Kind::Outro, "{kinds:?}");
+        let first_drop = found.sections.iter().find(|section| section.kind == Kind::Drop).unwrap();
+        let expected = start + 24.0 * 240.0 / bpm;
+        assert!((first_drop.start - expected).abs() < 0.08, "drop at {} wanted {expected}", first_drop.start);
+    }
+
+    #[test]
+    fn a_slightly_wrong_tempo_is_corrected_over_the_track() {
+        let (bpm, start) = (126.0, 0.5);
+        let bins = track(bpm, start, &SONG);
+        let found = analyse(&bins, &BeatGrid { bpm: bpm + 0.12, anchor: start, confidence: 0.8 }).unwrap();
+        assert!((found.bpm - bpm).abs() < 0.05, "{}", found.bpm);
+        assert!(on_a_bar(found.downbeat, start, bpm), "{}", found.downbeat);
+    }
+
+    #[test]
+    fn a_track_that_never_changes_gets_no_sections() {
+        let bins = track(120.0, 0.0, &[(64, 0.8, 0.6, 0.4)]);
+        let found = analyse(&bins, &BeatGrid { bpm: 120.0, anchor: 0.0, confidence: 0.8 }).unwrap();
+        assert!(found.sections.is_empty(), "{:?}", found.sections);
+    }
+
+    #[test]
+    fn a_track_mostly_unknown_is_not_analysed() {
+        let mut bins = track(120.0, 0.0, &SONG);
+        for bin in bins.iter_mut().skip(100) {
+            bin.known = false;
+        }
+        assert_eq!(analyse(&bins, &BeatGrid { bpm: 120.0, anchor: 0.0, confidence: 0.8 }), None);
+    }
+
+    /// The tracks on this machine: `cargo test --release structure::tests::real -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_cached_tracks() {
+        let root = crate::waveform::cache_dir();
+        let mut ids: Vec<String> = std::fs::read_dir(root.join("waveforms"))
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.strip_suffix(".bmp").map(str::to_owned))
+            .collect();
+        ids.sort();
+        for id in ids {
+            let Some(bins) = crate::waveform::kept_bins(&root.join("waveforms"), &id) else { continue };
+            let grid = kinora_core::beats::load(&root.join("beats"), &id)
+                .and_then(|beats| beats.intro)
+                .or_else(|| crate::waveform::kept_grid(&root.join("waveforms"), &id));
+            let Some(grid) = grid else {
+                println!("{id}: no grid");
+                continue;
+            };
+            let started = std::time::Instant::now();
+            let found = analyse(&bins, &grid);
+            let took = started.elapsed().as_secs_f64() * 1000.0;
+            let Some(found) = found else {
+                println!("{id}: not analysed");
+                continue;
+            };
+            let parts: Vec<String> = found
+                .sections
+                .iter()
+                .map(|s| format!("{:?} {}:{:02}", s.kind, s.start as u32 / 60, s.start as u32 % 60))
+                .collect();
+            println!(
+                "{id}: {:.0} s, {:.2} BPM (grid {:.2}), bars {}, {}-bar phrases, {:.2} ms: {}",
+                bins.len() as f64 / PER_SECOND, found.bpm, grid.bpm, if found.bars_sure { "sure" } else { "unsure" },
+                found.phrase_bars, took, parts.join(", ")
+            );
+        }
+    }
+}
