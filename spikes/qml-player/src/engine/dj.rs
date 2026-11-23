@@ -105,7 +105,7 @@ const NUDGE_FROM: f64 = 0.012;
 const NUDGE_MOST: f64 = 0.04;
 const NUDGE_OVER: f64 = 0.6;
 /// A tempo set now is heard about this much later.
-const NUDGE_HEARD: f64 = 1.2;
+const NUDGE_HEARD: f64 = 0.6;
 /// A deck's clock is only to be trusted to a few milliseconds once it has
 /// played for this long.
 const CLOCK_SETTLES: f64 = 8.0;

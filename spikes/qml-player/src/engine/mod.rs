@@ -4,3 +4,5 @@ pub mod api;
 pub mod decode;
 pub mod dj;
 pub mod mpv_deck;
+#[cfg(test)]
+mod real_audio_tests;
