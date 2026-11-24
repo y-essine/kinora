@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::waveform::{Bin, PER_SECOND};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const BEATS_PER_BAR: usize = 4;
 /// Less than this share of the track known: it is not analysed.
 const KNOWN_SHARE: f64 = 0.9;
@@ -26,6 +26,11 @@ const TEMPO_STEPS: i32 = 20;
 const TEMPO_STEP: f64 = 0.0002;
 /// A corrected tempo has to line the onsets up this much better.
 const TEMPO_GAIN: f64 = 1.03;
+/// The grid's tempo may be a third off (a 2:3 mistake): those tempos win
+/// when they line the onsets up this much better.
+const THIRDS_GAIN: f64 = 1.2;
+const LOWEST_BPM: f64 = 60.0;
+const HIGHEST_BPM: f64 = 200.0;
 const PHASE_BUCKETS: usize = 24;
 /// The best bar start has to beat the second by this share to count as known.
 const BAR_MARGIN: f64 = 0.15;
@@ -81,6 +86,34 @@ pub struct Structure {
     pub bars_sure: bool,
     pub phrase_bars: u32,
     pub sections: Vec<Section>,
+    /// How much of the track's onsets fall on its beats over the whole
+    /// track (0 to 1; evenly spread onsets give about 0.08): how far its
+    /// grid can be trusted for a beat-matched mix.
+    #[serde(default)]
+    pub steady: f64,
+}
+
+impl Structure {
+    /// Kept for a track that has no structure to find, so that it is not
+    /// read again: no tempo, nothing steady.
+    pub fn none() -> Self {
+        Self { version: VERSION, bpm: 0.0, downbeat: 0.0, bars_sure: false, phrase_bars: 0, sections: Vec::new(), steady: 0.0 }
+    }
+
+    /// Seconds from one beat to the next.
+    pub fn beat(&self) -> f64 {
+        60.0 / self.bpm
+    }
+
+    /// Seconds from one bar to the next.
+    pub fn bar(&self) -> f64 {
+        self.beat() * BEATS_PER_BAR as f64
+    }
+
+    /// Where the outro starts, when one was found.
+    pub fn outro(&self) -> Option<f64> {
+        self.sections.iter().rev().find(|section| section.kind == Kind::Outro).map(|section| section.start)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -135,7 +168,7 @@ pub fn analyse(bins: &[Bin], grid: &BeatGrid) -> Option<Structure> {
         return None;
     }
     let duration = bins.len() as f64 / PER_SECOND;
-    let (period, anchor) = refine(bins, grid);
+    let (period, anchor, steady) = refine(bins, grid);
     let mut beats = read_beats(bins, period, anchor);
     if beats.len() < BEATS_PER_BAR * 8 {
         return None;
@@ -160,11 +193,13 @@ pub fn analyse(bins: &[Bin], grid: &BeatGrid) -> Option<Structure> {
         bars_sure,
         phrase_bars: phrase_bars as u32,
         sections: sections(&bars, &cuts, duration),
+        steady,
     })
 }
 
-/// The onsets line up best on the true tempo, across the whole track.
-fn refine(bins: &[Bin], grid: &BeatGrid) -> (f64, f64) {
+/// The onsets line up best on the true tempo, across the whole track: its
+/// beat, where one falls, and how well the onsets line up on it.
+fn refine(bins: &[Bin], grid: &BeatGrid) -> (f64, f64, f64) {
     let rises: Vec<f64> = bins.windows(2).map(|pair| rise(pair[0], pair[1])).collect();
     let mean = rises.iter().sum::<f64>() / rises.len().max(1) as f64;
     let onsets: Vec<(f64, f64)> = rises
@@ -173,11 +208,20 @@ fn refine(bins: &[Bin], grid: &BeatGrid) -> (f64, f64) {
         .filter(|(_, rise)| **rise > mean)
         .map(|(index, rise)| ((index + 1) as f64 / PER_SECOND, *rise))
         .collect();
-    let period = 60.0 / grid.bpm;
+    let mut period = 60.0 / grid.bpm;
     if onsets.is_empty() {
-        return (period, grid.anchor);
+        return (period, grid.anchor, 0.0);
     }
-    let (start, _) = line_up(&onsets, period);
+    let (mut start, _) = line_up(&onsets, period);
+    // A 2:3 mistake (half and double are the matching's business).
+    for third in [2.0 / 3.0, 1.5] {
+        let candidate = period * third;
+        let bpm = 60.0 / candidate;
+        let (score, _) = line_up(&onsets, candidate);
+        if (LOWEST_BPM..=HIGHEST_BPM).contains(&bpm) && score > start * THIRDS_GAIN {
+            (period, start) = (candidate, score);
+        }
+    }
     let (mut best, mut best_period) = (start, period);
     for step in -TEMPO_STEPS..=TEMPO_STEPS {
         let candidate = period * (1.0 + f64::from(step) * TEMPO_STEP);
@@ -187,9 +231,13 @@ fn refine(bins: &[Bin], grid: &BeatGrid) -> (f64, f64) {
         }
     }
     if best < start * TEMPO_GAIN {
-        return (period, grid.anchor);
+        let (score, anchor) = line_up(&onsets, period);
+        // (The grid's own anchor, when its tempo stands.)
+        let anchor = if (period - 60.0 / grid.bpm).abs() < 1e-9 { grid.anchor } else { anchor };
+        return (period, anchor, score);
     }
-    (best_period, line_up(&onsets, best_period).1)
+    let (score, anchor) = line_up(&onsets, best_period);
+    (best_period, anchor, score)
 }
 
 fn rise(before: Bin, now: Bin) -> f64 {
@@ -320,6 +368,24 @@ fn bar_phase(beats: &[Beat]) -> (usize, bool) {
     if let Some(first) = levels.iter().position(|level| level.energy() > 0.2 * loudest) {
         score[first % BEATS_PER_BAR] += 0.15 * score.iter().sum::<f64>() / BEATS_PER_BAR as f64;
     }
+    let (best, sure) = clearest(&score);
+    if sure {
+        return (best, true);
+    }
+    // Nothing changes on a bar (a loop, a steady groove): the beat that is
+    // hit hardest, when one clearly is.
+    let mut accent = [0.0; BEATS_PER_BAR];
+    for (index, beat) in beats.iter().enumerate() {
+        accent[index % BEATS_PER_BAR] += beat.hit;
+    }
+    match clearest(&accent) {
+        (loudest, true) => (loudest, true),
+        _ => (best, false),
+    }
+}
+
+/// The highest of four scores, and whether it beats the others by [`BAR_MARGIN`].
+fn clearest(score: &[f64; BEATS_PER_BAR]) -> (usize, bool) {
     let best = (0..BEATS_PER_BAR).max_by(|a, b| score[*a].total_cmp(&score[*b])).unwrap_or(0);
     let second = (0..BEATS_PER_BAR).filter(|index| *index != best).map(|index| score[index]).fold(0.0, f64::max);
     (best, score[best] > 0.0 && (score[best] - second) / score[best] >= BAR_MARGIN)
@@ -532,6 +598,21 @@ mod tests {
         let first_drop = found.sections.iter().find(|section| section.kind == Kind::Drop).unwrap();
         let expected = start + 24.0 * 240.0 / bpm;
         assert!((first_drop.start - expected).abs() < 0.08, "drop at {} wanted {expected}", first_drop.start);
+    }
+
+    #[test]
+    fn a_tempo_a_third_off_is_put_right_and_the_track_is_steady() {
+        let (bpm, start) = (126.0, 0.5);
+        let bins = track(bpm, start, &SONG);
+        for wrong in [bpm * 2.0 / 3.0, bpm * 1.5] {
+            let found = analyse(&bins, &BeatGrid { bpm: wrong, anchor: start, confidence: 0.1 }).expect("a structure");
+            assert!((found.bpm - bpm).abs() < 0.3, "from {wrong}: {}", found.bpm);
+            assert!(on_a_bar(found.downbeat, start, bpm), "from {wrong}: {}", found.downbeat);
+        }
+        let found = analyse(&bins, &BeatGrid { bpm, anchor: start, confidence: 0.8 }).unwrap();
+        assert!(found.steady > 0.2, "{}", found.steady);
+        assert!((found.bar() - 4.0 * 60.0 / bpm).abs() < 0.01);
+        assert!(found.outro().is_some());
     }
 
     #[test]

@@ -569,6 +569,7 @@ enum Command {
     },
     Gain(f64),
     Rate(f64),
+    Bass(f64),
 }
 
 /// See the module's documentation.
@@ -577,7 +578,22 @@ pub struct MpvDeck {
     commands: Sender<Command>,
     gain: f64,
     rate: f64,
+    bass: f64,
 }
+
+/// Each deck's filter chain. scaletempo2 with a 10 ms window: with its
+/// default (20 ms, searching 30) a stretched track's beats wander by ±8 ms
+/// from one to the next; this keeps them within about 1 ms (measured on a
+/// click track at 124 to 120 BPM: deviation 0.3 ms, worst 1.2 ms). Then the
+/// bass control: a low shelf whose gain a mix moves (`af-command`), at 0 dB
+/// a filter that changes nothing.
+const BASS_FILTER: &str = "scaletempo2=window-size=10:search-interval=15,@kqbass:lavfi=[lowshelf=f=200:g=0]";
+
+/// With that window, `audio-pts` runs this far ahead of what is heard while
+/// the speed is not 1 (the audio itself is on time: rendered to a file, its
+/// beats are within 1.3 ms). Measured through the null-sink harness
+/// (`dev/phase.sh`): 41 ms at a 3.3 % stretch, 45 ms at 1.6 %.
+const STRETCH_LAG: f64 = 0.043;
 
 impl MpvDeck {
     pub fn new() -> Result<Self, String> {
@@ -602,13 +618,17 @@ impl MpvDeck {
             // Always in the chain: mpv would otherwise add it for a speed
             // other than 1 and take it out again, and that is a click
             // (measured on a pure tone). In place, no rate change is audible.
-            ("af", "scaletempo2"),
+            // (The bass control follows it: see `BASS_FILTER`.)
+            ("af", BASS_FILTER),
             ("audio-client-name", "kinora"),
         ] {
             mpv.option(name, value)?;
         }
         if silent {
             mpv.option("ao", "null")?;
+        } else if let Ok(device) = std::env::var("KQ_AUDIO_DEVICE") {
+            // (Measuring: the decks into a sink of their own, never heard.)
+            mpv.option("audio-device", &device)?;
         }
         mpv.initialize()?;
 
@@ -637,6 +657,7 @@ impl MpvDeck {
             commands,
             gain: f64::NAN,
             rate: 1.0,
+            bass: 0.0,
         })
     }
 
@@ -659,6 +680,10 @@ impl Drop for MpvDeck {
 impl Deck for MpvDeck {
     fn load(&mut self, uri: &str, start: f64) {
         let start = if start.is_finite() { start.max(0.0) } else { 0.0 };
+        if self.bass != 0.0 {
+            self.bass = 0.0;
+            self.send(Command::Bass(0.0));
+        }
         let now = self.inner.now();
         let uri = CString::new(uri);
         let generation = {
@@ -788,6 +813,17 @@ impl Deck for MpvDeck {
         }
     }
 
+    fn set_bass(&mut self, db: f64) {
+        if !db.is_finite() {
+            return;
+        }
+        let db = db.clamp(-40.0, 0.0);
+        if db != self.bass {
+            self.bass = db;
+            self.send(Command::Bass(db));
+        }
+    }
+
     fn state(&self) -> DeckState {
         self.inner.lock().state
     }
@@ -795,7 +831,10 @@ impl Deck for MpvDeck {
     fn position(&self) -> f64 {
         let now = self.inner.now();
         let mut state = self.inner.lock();
-        let position = state.clock.read(now);
+        let mut position = state.clock.read(now);
+        if self.rate != 1.0 {
+            position = (position - STRETCH_LAG).max(0.0);
+        }
         state.duration.map_or(position, |d| position.min(d))
     }
 
@@ -952,6 +991,12 @@ impl Worker {
             }
             Command::Gain(gain) => self.mpv.set_double(c"volume", volume_for(gain)),
             Command::Rate(rate) => self.set_rate(rate),
+            Command::Bass(db) => {
+                if let Ok(gain) = CString::new(format!("{db:.1}")) {
+                    // (Fails harmlessly while no file plays: a new file starts flat.)
+                    self.mpv.command(&[c"af-command", c"kqbass", c"g", &gain, c"lowshelf"]);
+                }
+            }
         }
     }
 
