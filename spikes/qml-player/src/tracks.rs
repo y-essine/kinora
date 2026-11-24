@@ -112,6 +112,10 @@ impl Tracks {
         let analyser = Analyser::new(dirs, decoder);
         crate::analysis::install(analyser.clone());
         let resolver = Resolver::new(handle.clone(), cache_dir.clone(), cache_dir.join("streams"), program);
+        // (Tests never reach YouTube; `KQ_NO_FAST_LOOKUP=1` tries the helper only.)
+        if !cfg!(test) && std::env::var_os("KQ_NO_FAST_LOOKUP").is_none_or(|v| v.is_empty() || v == "0") {
+            resolver.use_fast_lookup(cache_dir.join("kstream"));
+        }
         Arc::new(Self {
             handle,
             resolver,

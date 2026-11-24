@@ -239,6 +239,22 @@ def direct_answer(info):
             "acodec": info.get("acodec") or ""}
 
 
+def link_refused(answer):
+    """Whether the file's server turns this link away (some clients' links are)."""
+    import urllib.error
+    import urllib.request
+    headers = {k: v for k, v in answer["headers"].items()
+               if k.lower() not in ("range", "host", "accept-encoding", "content-length")}
+    headers["Range"] = "bytes=0-0"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(answer["url"], headers=headers), timeout=3):
+            return False
+    except urllib.error.HTTPError as e:
+        return e.code in (403, 404, 410)
+    except Exception:  # noqa: BLE001  (not known: the player finds out and retries)
+        return False
+
+
 class Resolver:
     """Resolves video ids to streams; one per process, used from its workers."""
 
@@ -247,21 +263,13 @@ class Resolver:
         self.kept = {}  # video id -> raw extraction with its HLS formats, oldest first
         self.lock = threading.Lock()
 
-    def anonymous_ytdl(self, light):
-        # One of each per worker: what yt-dlp learns (the player, its
-        # challenges) stays in it for the next video. `light` leaves out the
-        # HLS and DASH manifests: a direct file does not need them, and
-        # fetching them takes a request or two more.
-        name = "light" if light else "full"
-        ytdl = getattr(self.local, name, None)
+    def anonymous_ytdl(self):
+        # One per worker: what yt-dlp learns (the player, its challenges)
+        # stays in it for the next video.
+        ytdl = getattr(self.local, "ytdl", None)
         if ytdl is None:
-            opts = base_options(DIRECT_FORMAT)
-            if light:
-                youtube = dict(opts["extractor_args"]["youtube"])
-                youtube["skip"] = list(youtube.get("skip", [])) + ["hls", "dash"]
-                opts["extractor_args"] = {**opts["extractor_args"], "youtube": youtube}
-            ytdl = new_ytdl(opts, youtube_only=True)
-            setattr(self.local, name, ytdl)
+            ytdl = new_ytdl(base_options(DIRECT_FORMAT), youtube_only=True)
+            self.local.ytdl = ytdl
         return ytdl
 
     def remember(self, video, raw):
@@ -271,7 +279,7 @@ class Resolver:
             while len(self.kept) > KEPT_EXTRACTIONS:
                 self.kept.pop(next(iter(self.kept)))
 
-    def extract(self, video, cookies, marker, light):
+    def extract(self, video, cookies, marker):
         """(ytdl, raw, signed in): anonymous first, the account after a bot check."""
         url = "https://www.youtube.com/watch?v=" + video
         try:
@@ -279,7 +287,7 @@ class Resolver:
         except OSError:
             held = False
         if not (held and cookies):
-            ytdl = self.anonymous_ytdl(light)
+            ytdl = self.anonymous_ytdl()
             try:
                 return ytdl, ytdl.extract_info(url, download=False, process=False), False
             except Exception as e:  # noqa: BLE001  (yt-dlp raises DownloadError)
@@ -314,21 +322,20 @@ class Resolver:
         if request.get("mode") == "hls":
             if kept:
                 # Picking again after a refused file: no new extraction.
-                ytdl, raw, signed = self.anonymous_ytdl(False), copy.deepcopy(kept), False
+                ytdl, raw, signed = self.anonymous_ytdl(), copy.deepcopy(kept), False
             else:
-                ytdl, raw, signed = self.extract(video, cookies, marker, light=False)
+                ytdl, raw, signed = self.extract(video, cookies, marker)
         else:
-            ytdl, raw, signed = self.extract(video, cookies, marker, light=True)
+            ytdl, raw, signed = self.extract(video, cookies, marker)
             if not signed:
                 try:
                     info = ytdl.process_ie_result(copy.deepcopy(raw), download=False)
-                    if answer := direct_answer(info):
+                    # A refused link goes by the manifest of this same extraction.
+                    if (answer := direct_answer(info)) and not link_refused(answer):
                         return answer
                 except Exception as e:  # noqa: BLE001
                     if "format is not available" not in str(e):
                         raise
-                # No direct file: the manifest needs the whole extraction.
-                ytdl, raw, signed = self.extract(video, cookies, marker, light=False)
         if signed:
             # Signed-in web clients' separate (DASH) streams answer 403
             # without a PO token; their HLS streams play.

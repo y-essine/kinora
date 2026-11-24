@@ -1,4 +1,6 @@
-//! Finds the stream of a video id: asks `kinora-prepare --serve`, a helper
+//! Finds the stream of a video id. First by itself ([`kstream`], one request
+//! as YouTube's visionOS app, a few hundred ms, no JavaScript), else it
+//! asks `kinora-prepare --serve`, a helper
 //! that loads Python and yt-dlp once and then answers in a few seconds
 //! instead of starting everything for each track.
 //!
@@ -132,6 +134,8 @@ pub struct Resolver {
     root: PathBuf,
     /// Where manifests and the bot-check marker are.
     streams: PathBuf,
+    /// The direct lookup, once [`Resolver::use_fast_lookup`] turned it on.
+    fast: std::sync::OnceLock<kstream::Youtube>,
 }
 
 fn now() -> u64 {
@@ -152,7 +156,54 @@ impl Resolver {
         let (input, receiver) = mpsc::unbounded_channel();
         let (program, again) = (program.to_owned(), input.clone());
         handle.spawn(actor(program, receiver, again));
-        Self { input, handle, root, streams }
+        Self { input, handle, root, streams, fast: std::sync::OnceLock::new() }
+    }
+
+    /// Looks videos up directly before asking the helper. Only the visionOS
+    /// client: its links are whole files, where the phone apps' stop after
+    /// 1 MiB. Its visitor id is its own (in `dir`), never the account's.
+    pub fn use_fast_lookup(&self, dir: PathBuf) {
+        let options = kstream::PlayerOptions::new()
+            .profiles(vec![kstream::ProfileId::VisionOs])
+            .cache_dir(dir)
+            .timeout(Duration::from_secs(5));
+        if let Ok(youtube) = kstream::Youtube::new(options) {
+            let _ = self.fast.set(youtube);
+        }
+    }
+
+    /// The direct lookup's answer, or `None` to ask the helper.
+    async fn fast(&self, video: &str) -> Option<Resolved> {
+        let youtube = self.fast.get()?;
+        let started = std::time::Instant::now();
+        let playback = match youtube.player(video).await {
+            Ok(playback) => playback,
+            Err(e) => {
+                crate::timing::note(video, "fast", &format!("failed: {}", scrub(&e.to_string())));
+                return None;
+            }
+        };
+        if playback.live {
+            return None;
+        }
+        let stream = playback.best_audio()?;
+        crate::timing::note(
+            video,
+            "fast",
+            &format!("{:.0}ms via {}, itag {}", started.elapsed().as_secs_f64() * 1e3, playback.profile.label(), stream.itag),
+        );
+        let ext = if stream.mime.contains("webm") { "webm" } else { "m4a" };
+        Some(Resolved {
+            kind: Kind::Direct(Direct {
+                url: stream.url.to_string(),
+                ext: ext.to_owned(),
+                size: stream.content_length,
+                duration: playback.duration,
+                headers: vec![("User-Agent".to_owned(), playback.profile.user_agent().to_owned())],
+                format: stream.itag.to_string(),
+            }),
+            expires: now() + playback.expires_in.max(600),
+        })
     }
 
     /// Starts the helper in the background once `delay` has passed, so Python
@@ -209,6 +260,9 @@ impl Resolver {
         if let Some(file) = self.memo_file(video) {
             let _ = std::fs::remove_file(file);
         }
+        if let Some(youtube) = self.fast.get() {
+            youtube.invalidate(video);
+        }
     }
 
     /// Whether a recent bot check says to go straight to the account.
@@ -238,6 +292,13 @@ impl Resolver {
             && let Some(known) = self.cached(&request.video)
         {
             return Ok(known);
+        }
+        if !request.hls
+            && request.cookies.is_none()
+            && let Some(found) = self.fast(&request.video).await
+        {
+            self.remember(&request.video, &found);
+            return Ok(found);
         }
         let mut tried_again = false;
         let reply = loop {

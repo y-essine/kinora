@@ -1366,12 +1366,26 @@ dependencies = [
  "cxx-qt-build",
  "cxx-qt-lib",
  "kinora-core",
+ "kstream",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
  "url",
  "zbus",
+]
+
+[[package]]
+name = "kstream"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "log",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]
