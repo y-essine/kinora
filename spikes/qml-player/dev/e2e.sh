@@ -8,7 +8,8 @@ binary=${2:-$PWD/target/release/kinora-qml-spike}
 
 device=$(ip route show default | awk '{print $5; exit}')
 case "$(nmcli -g GENERAL.METERED device show "$device" 2>/dev/null)" in
-    yes*) echo "refusing to stream on a metered connection" >&2; exit 2 ;;
+    # (KQ_METERED=no: the user allowed it; the app then downloads too.)
+    yes*) [ "$KQ_METERED" = no ] || { echo "refusing to stream on a metered connection (KQ_METERED=no to allow)" >&2; exit 2; } ;;
 esac
 
 PATH="$(cd ../../extras && pwd):$PATH"
