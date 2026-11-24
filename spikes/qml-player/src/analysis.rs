@@ -180,6 +180,11 @@ impl Analyser {
     }
 
     /// Whether what a song needs is kept already.
+    /// The kept structure of a track, once it was analysed.
+    pub fn structure(&self, id: &str) -> Option<structure::Structure> {
+        structure::load(&self.0.dirs.structure, id)
+    }
+
     pub fn is_kept(&self, id: &str) -> bool {
         beats::load(&self.0.dirs.beats, id).is_some_and(|known| known.entry.is_some())
             && self.0.dirs.waves.join(format!("{id}.json")).exists()

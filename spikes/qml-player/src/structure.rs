@@ -368,6 +368,24 @@ fn bar_phase(beats: &[Beat]) -> (usize, bool) {
     if let Some(first) = levels.iter().position(|level| level.energy() > 0.2 * loudest) {
         score[first % BEATS_PER_BAR] += 0.15 * score.iter().sum::<f64>() / BEATS_PER_BAR as f64;
     }
+    let (best, sure) = clearest(&score);
+    if sure {
+        return (best, true);
+    }
+    // Nothing changes on a bar (a loop, a steady groove): the beat that is
+    // hit hardest, when one clearly is.
+    let mut accent = [0.0; BEATS_PER_BAR];
+    for (index, beat) in beats.iter().enumerate() {
+        accent[index % BEATS_PER_BAR] += beat.hit;
+    }
+    match clearest(&accent) {
+        (loudest, true) => (loudest, true),
+        _ => (best, false),
+    }
+}
+
+/// The highest of four scores, and whether it beats the others by [`BAR_MARGIN`].
+fn clearest(score: &[f64; BEATS_PER_BAR]) -> (usize, bool) {
     let best = (0..BEATS_PER_BAR).max_by(|a, b| score[*a].total_cmp(&score[*b])).unwrap_or(0);
     let second = (0..BEATS_PER_BAR).filter(|index| *index != best).map(|index| score[index]).fold(0.0, f64::max);
     (best, score[best] > 0.0 && (score[best] - second) / score[best] >= BAR_MARGIN)

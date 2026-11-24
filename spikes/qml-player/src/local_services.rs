@@ -59,7 +59,10 @@ impl Services for LocalServices {
     fn prepare(&self, video_id: &str) -> Receiver<Result<String, String>> {
         let file = TRACKS.iter().find(|t| t.0 == video_id).map_or(TRACKS[2].2, |t| t.2);
         let (send, receive) = channel();
-        let _ = send.send(Ok(self.folder.join(file).display().to_string()));
+        let path = self.folder.join(file);
+        // (Read in full, as a downloaded track is: bars and phrases.)
+        self.real.analyse_file(video_id, &path);
+        let _ = send.send(Ok(path.display().to_string()));
         receive
     }
 
@@ -69,5 +72,9 @@ impl Services for LocalServices {
 
     fn grid_of(&self, uri: &str, start: f64, seconds: f64, near: Option<f64>) -> Receiver<Option<BeatGrid>> {
         self.real.grid_of(uri, start, seconds, near)
+    }
+
+    fn shape_of(&self, video_id: &str) -> Option<crate::engine::api::Shape> {
+        self.real.shape_of(video_id)
     }
 }

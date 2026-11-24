@@ -60,6 +60,11 @@ impl CoreServices {
 
     /// Loads the resolver helper in the background, shortly from now. Not
     /// done by `new`: tests and fixture runs never ask YouTube for anything.
+    /// Reads a file on disk in full, as a downloaded track is read.
+    pub fn analyse_file(&self, video_id: &str, path: &std::path::Path) {
+        self.tracks.analyser.submit(video_id, path, None, true);
+    }
+
     pub fn warm_up(&self) {
         self.tracks.warm_up();
         // The account's cookies take a couple of seconds to read from the
@@ -197,6 +202,18 @@ impl Services for CoreServices {
             analyse_track(decoder, &dir, &id, &uri, entry, length)
         });
         self.answer(work)
+    }
+
+    fn shape_of(&self, video_id: &str) -> Option<crate::engine::api::Shape> {
+        let found = self.tracks.analyser.structure(video_id)?;
+        (found.bpm > 0.0).then(|| crate::engine::api::Shape {
+            bpm: found.bpm,
+            downbeat: found.downbeat,
+            bars_sure: found.bars_sure,
+            phrase_bars: found.phrase_bars,
+            steady: found.steady,
+            outro: found.outro(),
+        })
     }
 
     fn grid_of(

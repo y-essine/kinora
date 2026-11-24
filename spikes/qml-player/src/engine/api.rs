@@ -50,6 +50,9 @@ pub trait Deck: Send {
     fn set_gain(&mut self, gain: f64);
     /// Playback rate at unchanged pitch and without a gap, about `0.9..=1.1`.
     fn set_rate(&mut self, rate: f64);
+    /// Cuts (negative) or restores (0) the bass, in dB: a mix swaps the
+    /// two tracks' bass lines instead of playing both. Back to 0 on `load`.
+    fn set_bass(&mut self, _db: f64) {}
     fn state(&self) -> DeckState;
     /// The position being heard now, in seconds of the track.
     fn position(&self) -> f64;
@@ -150,6 +153,68 @@ pub trait Services: Send + Sync + 'static {
         seconds: f64,
         near: Option<f64>,
     ) -> Receiver<Option<BeatGrid>>;
+    /// What the analysis of the whole track found, once it is done (read
+    /// from disk: cheap, but not for every tick).
+    fn shape_of(&self, _video_id: &str) -> Option<Shape> {
+        None
+    }
+}
+
+/// Below this, a track's onsets are too loosely on its beats for a matched
+/// mix (see `structure::Structure::steady`; evenly spread onsets give 0.08).
+pub const STEADY: f64 = 0.15;
+
+/// A whole track's tempo, bars and phrases, as a mix goes by them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shape {
+    pub bpm: f64,
+    /// The time of one bar's first beat.
+    pub downbeat: f64,
+    pub bars_sure: bool,
+    pub phrase_bars: u32,
+    pub steady: f64,
+    /// Where its outro starts, when it has one.
+    pub outro: Option<f64>,
+}
+
+impl Shape {
+    /// Good enough to mix by: a steady beat and known bars.
+    pub fn is_steady(&self) -> bool {
+        self.bpm.is_finite() && (60.0..=200.0).contains(&self.bpm) && self.steady >= STEADY && self.bars_sure
+    }
+
+    pub fn beat(&self) -> f64 {
+        60.0 / self.bpm
+    }
+
+    pub fn bar(&self) -> f64 {
+        4.0 * self.beat()
+    }
+
+    /// Its beats over the whole track.
+    pub fn beats(&self) -> BeatGrid {
+        BeatGrid { bpm: self.bpm, anchor: self.downbeat, confidence: 1.0 }
+    }
+
+    /// Its bars, as a grid of one "beat" per bar.
+    pub fn bars(&self) -> BeatGrid {
+        BeatGrid { bpm: self.bpm / 4.0, anchor: self.downbeat, confidence: 1.0 }
+    }
+
+    /// The first bar start at or after `at` (a hair before counts).
+    pub fn bar_from(&self, at: f64) -> f64 {
+        let bar = self.bar();
+        let first = self.downbeat.rem_euclid(bar);
+        first + ((at.max(0.0) - 0.02 - first) / bar).ceil().max(0.0) * bar
+    }
+
+    /// The last start, at or before `latest`, of a stretch of `every` bars
+    /// counted from the downbeat.
+    pub fn bars_before(&self, latest: f64, every: u32) -> f64 {
+        let span = self.bar() * f64::from(every.max(1));
+        let first = self.downbeat.rem_euclid(span);
+        first + ((latest - first) / span).floor() * span
+    }
 }
 
 /// What the UI can ask for.
