@@ -62,6 +62,13 @@ impl CoreServices {
     /// done by `new`: tests and fixture runs never ask YouTube for anything.
     pub fn warm_up(&self) {
         self.tracks.warm_up();
+        // The account's cookies take a couple of seconds to read from the
+        // browser: read them now, not when the first song is clicked.
+        let account = self.account.clone();
+        self.handle().spawn(async move {
+            let _ = account.cookies().await;
+            crate::timing::app("cookies_ready");
+        });
     }
 
     /// Where the Decks view finds the stream of a video: its whole file when
@@ -117,7 +124,9 @@ impl Services for CoreServices {
     fn start(&self, seed: DjSeed) -> Receiver<Result<DjSession, String>> {
         let (core, account) = (self.core.clone(), self.account.clone());
         self.answer(async move {
-            core.dj_start(&account, seed).await.map_err(|e| e.to_string())
+            let session = core.dj_start(&account, seed).await.map_err(|e| e.to_string());
+            crate::timing::app("session_ready");
+            session
         })
     }
 

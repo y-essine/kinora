@@ -2094,6 +2094,12 @@ impl<D: Deck> DjDriver for DjEngine<D> {
             Command::Play => self.set_paused(false, now),
             Command::Pause => self.set_paused(true, now),
             Command::TogglePlay => {
+                // While the first track is still on its way, the button reads
+                // "play": pressing it asks for what is already happening, so
+                // it must not pause the start.
+                if !self.paused && self.heard.is_none() && (self.starting.is_some() || self.cue.is_some()) {
+                    return;
+                }
                 let paused = !self.paused;
                 self.set_paused(paused, now);
             }
@@ -2719,6 +2725,24 @@ mod tests {
         assert_eq!(rig.gain_of("a"), 1.0);
         assert_eq!(rig.queue(), ["b", "c"]);
         assert!(!snap.can_go_back);
+    }
+
+    #[test]
+    fn play_pressed_while_starting_does_not_pause_the_start() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::Start(seed()));
+        rig.cmd(Command::TogglePlay);
+        rig.step(TICK);
+        rig.answer_start(Ok(session(tracks(&["a", "b"]), 0)));
+        rig.step(TICK);
+        rig.cmd(Command::TogglePlay);
+        rig.run(0.3);
+        assert_eq!(rig.snap().phase, Phase::Playing);
+        assert_eq!(rig.state_of("a"), Some(DeckState::Playing));
+        // Once it is heard, the button pauses as before.
+        rig.cmd(Command::TogglePlay);
+        rig.step(TICK);
+        assert_eq!(rig.state_of("a"), Some(DeckState::Paused));
     }
 
     #[test]
