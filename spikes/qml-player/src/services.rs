@@ -4,20 +4,22 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kinora_core::beats::{self, BeatGrid, TrackBeats};
 use kinora_core::dj::{DjSeed, DjSession, RadioPage, RadioRequest};
-use kinora_core::{AccountConfig, Core, Paths, streams};
+use kinora_core::{AccountConfig, Core, Paths};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::Semaphore;
 
+use crate::analysis::{Dirs, Phase};
 use crate::engine::api::{Decoder, Pcm, Services};
+use crate::resolver::Prio;
+use crate::tracks::Tracks;
 
-/// How long a track may take to prepare, waiting for a free slot included
-/// (`kinora-core` runs at most two extractions at a time).
-const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
-const PREPARE_RETRY: Duration = Duration::from_millis(250);
+/// A track's beats wait this long for the one-pass analysis before they are
+/// read the old way.
+const ANALYSIS_WAIT: Duration = Duration::from_secs(40);
 const DECODE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Decoding for beats stays in the background: never more than this at once.
 const MAX_DECODING: usize = 2;
@@ -27,6 +29,7 @@ pub struct CoreServices {
     account: AccountConfig,
     decoder: Arc<dyn Decoder>,
     decoding: Arc<Semaphore>,
+    tracks: Arc<Tracks>,
     runtime: Option<Runtime>,
 }
 
@@ -42,13 +45,30 @@ impl CoreServices {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
+        let core = Arc::new(Core::new(Paths::new(cache_dir.clone())));
+        let dirs = Dirs { beats: core.paths().beats_dir(), ..Dirs::under(&cache_dir) };
+        let tracks = Tracks::new(runtime.handle().clone(), cache_dir, dirs, decoder.clone(), account.clone(), "kinora-prepare", crate::waveform::connection_is_metered);
         Ok(Self {
-            core: Arc::new(Core::new(Paths::new(cache_dir))),
+            core,
             account,
             decoder,
             decoding: Arc::new(Semaphore::new(MAX_DECODING)),
+            tracks,
             runtime: Some(runtime),
         })
+    }
+
+    /// Loads the resolver helper in the background, shortly from now. Not
+    /// done by `new`: tests and fixture runs never ask YouTube for anything.
+    pub fn warm_up(&self) {
+        self.tracks.warm_up();
+    }
+
+    /// Where the Decks view finds the stream of a video: its whole file when
+    /// it is on disk, else the stream the decks were handed.
+    pub fn streams(&self) -> crate::waveform::Resolver {
+        let tracks = self.tracks.clone();
+        Box::new(move |id| tracks.stream_of(id))
     }
 
     fn handle(&self) -> &Handle {
@@ -109,9 +129,23 @@ impl Services for CoreServices {
     }
 
     fn prepare(&self, video_id: &str) -> Receiver<Result<String, String>> {
-        let dir = self.core.paths().streams_dir();
-        let (account, id) = (self.account.clone(), video_id.to_owned());
-        self.answer(prepare_audio(dir, account, id))
+        // A whole file on disk is answered without waiting for anything.
+        if let Some(uri) = self.tracks.instant(video_id, true) {
+            let (send, receive) = channel();
+            let _ = send.send(Ok(uri));
+            crate::timing::mark(video_id, "asked");
+            return receive;
+        }
+        let (tracks, id) = (self.tracks.clone(), video_id.to_owned());
+        self.answer(async move { tracks.prepare(&id, Prio::Now).await })
+    }
+
+    fn coming(&self, now: &[String], next: &[String]) {
+        self.tracks.coming(now, next);
+    }
+
+    fn refused(&self, video_id: &str) {
+        self.tracks.refused(video_id);
     }
 
     fn track_beats(
@@ -127,7 +161,29 @@ impl Services for CoreServices {
         {
             return self.answer(async move { Some(known) });
         }
+        // The song's file is on its way or being read: its beats come out
+        // of that one pass, not out of another decode of the start.
+        if matches!(self.tracks.analyser.phase(video_id), Phase::Pending | Phase::Decoding | Phase::Wave) {
+            let (send, receive) = channel();
+            let (tracks, decoder, id, uri) = (self.tracks.clone(), self.decoder.clone(), video_id.to_owned(), uri.to_owned());
+            let spawned = std::thread::Builder::new().name("kq-beats-wait".into()).spawn(move || {
+                let found = tracks
+                    .analyser
+                    .wait_beats(&id, ANALYSIS_WAIT)
+                    .then(|| beats::load(&dir, &id))
+                    .flatten()
+                    .or_else(|| analyse_track(decoder.as_ref(), &dir, &id, &tracks.localise(&uri).unwrap_or(uri), entry, length));
+                let _ = send.send(found);
+            });
+            if spawned.is_ok() {
+                return receive;
+            }
+            let (send, receive) = channel();
+            let _ = send.send(None);
+            return receive;
+        }
         let (id, uri) = (video_id.to_owned(), uri.to_owned());
+        let uri = self.tracks.localise(&uri).unwrap_or(uri);
         let work = self.decode_then(None, move |decoder| {
             analyse_track(decoder, &dir, &id, &uri, entry, length)
         });
@@ -142,6 +198,7 @@ impl Services for CoreServices {
         near: Option<f64>,
     ) -> Receiver<Option<BeatGrid>> {
         let uri = uri.to_owned();
+        let uri = self.tracks.localise(&uri).unwrap_or(uri);
         let work = self.decode_then(None, move |decoder| {
             let pcm = decoder
                 .decode(&uri, start, seconds, beats::ANALYSIS_RATE, 1, DECODE_TIMEOUT)
@@ -150,33 +207,6 @@ impl Services for CoreServices {
             read_grid(&pcm, near)
         });
         self.answer(work)
-    }
-}
-
-/// `kinora-core` answers at once without preparing when its two slots are
-/// busy or when the same track is already on its way, so this asks until the
-/// track is there.
-async fn prepare_audio(
-    dir: PathBuf,
-    account: AccountConfig,
-    id: String,
-) -> Result<String, String> {
-    let deadline = Instant::now() + PREPARE_TIMEOUT;
-    let cookies = account.cookies().await.ok().flatten();
-    loop {
-        if let Some(uri) = streams::prepared_audio(&id) {
-            return Ok(uri);
-        }
-        streams::prepare_audio_with_ytdlp(dir.clone(), id.clone(), cookies.clone())
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Some(uri) = streams::prepared_audio(&id) {
-            return Ok(uri);
-        }
-        if Instant::now() >= deadline {
-            return Err(format!("{id} took too long to prepare"));
-        }
-        tokio::time::sleep(PREPARE_RETRY).await;
     }
 }
 

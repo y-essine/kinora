@@ -80,6 +80,38 @@ pub trait Decoder: Send + Sync {
         channels: usize,
         timeout: Duration,
     ) -> Result<Pcm, String>;
+
+    /// The whole track at `rate` in one pass. `sink` gets the audio as it is
+    /// decoded (interleaved samples, and where the first one is in the track
+    /// in seconds) and says whether to go on. Returns the seconds decoded.
+    /// The default asks [`Self::decode`] for pieces; a decoder that can read
+    /// a file once should do that instead.
+    fn decode_all(
+        &self,
+        uri: &str,
+        rate: u32,
+        channels: usize,
+        timeout: Duration,
+        sink: &mut dyn FnMut(&[f32], f64) -> bool,
+    ) -> Result<f64, String> {
+        const PIECE: f64 = 30.0;
+        let mut start = 0.0;
+        loop {
+            let pcm = match self.decode(uri, start, PIECE, rate, channels, timeout) {
+                Ok(pcm) => pcm,
+                Err(e) if start == 0.0 => return Err(e),
+                Err(_) => return Ok(start),
+            };
+            let seconds = (pcm.samples.len() / channels.max(1)) as f64 / f64::from(rate.max(1));
+            if !sink(&pcm.samples, start) {
+                return Ok(start + seconds);
+            }
+            start += seconds;
+            if seconds < PIECE - 0.01 {
+                return Ok(start);
+            }
+        }
+    }
 }
 
 /// The slow work the engine asks for. Each call returns at once and answers
@@ -91,6 +123,14 @@ pub trait Services: Send + Sync + 'static {
     fn refill(&self, request: RadioRequest) -> Receiver<Result<RadioPage, String>>;
     /// A playable audio URI for a video id.
     fn prepare(&self, video_id: &str) -> Receiver<Result<String, String>>;
+    /// The tracks heard or about to be (`now`) and the ones that come after
+    /// them (`next`, the soonest first) changed. A chance to get the next
+    /// ones ready ahead of time and to drop work for tracks that are gone.
+    fn coming(&self, _now: &[String], _next: &[String]) {}
+    /// The deck could not open the stream [`Self::prepare`] gave for this
+    /// track (a direct link that was refused): the next `prepare` of it
+    /// gives something else, if there is something else.
+    fn refused(&self, _video_id: &str) {}
     /// The beats of a track's start (kept on disk); `entry`: also where its
     /// drums come in, for "Start on the Beat".
     fn track_beats(

@@ -162,6 +162,7 @@ finally:
     except subprocess.TimeoutExpired:
         sway.kill()
     shutil.rmtree(RT, ignore_errors=True)
-    shutil.rmtree(OUT + "/cache", ignore_errors=True)
+    if not os.environ.get("KQ_E2E_KEEP_CACHE"):  # Set it for a warm second run.
+        shutil.rmtree(OUT + "/cache", ignore_errors=True)
 print(f"RESULT {sum(checks)}/{len(checks)} checks passed")
 sys.exit(0 if all(checks) else 1)

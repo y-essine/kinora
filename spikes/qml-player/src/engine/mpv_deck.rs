@@ -959,12 +959,16 @@ impl Worker {
         self.track = None;
         self.playing = false;
         self.mpv.set_flag(c"pause", true);
-        let options = CString::new(if start > 0.0 {
-            format!("start={start:.6}")
-        } else {
-            String::new()
-        })
-        .unwrap_or_default();
+        // Per-file options: where to start, and who a stream link was
+        // resolved as (its server may only answer that user agent).
+        let mut options = Vec::new();
+        if start > 0.0 {
+            options.push(format!("start={start:.6}"));
+        }
+        if let Some(agent) = uri.to_str().ok().and_then(crate::sources::user_agent_for) {
+            options.push(crate::sources::mpv_option("user-agent", &agent));
+        }
+        let options = CString::new(options.join(",")).unwrap_or_default();
         match self
             .mpv
             .load_entry(&[c"loadfile", uri, c"replace", c"-1", &options])
@@ -1312,6 +1316,23 @@ pub(super) mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn a_link_is_opened_with_the_user_agent_it_was_resolved_with() {
+        let Some(a) = fixture("a-120bpm.opus") else {
+            return;
+        };
+        let server = crate::audio_cache::test_server::serve(std::fs::read(a).unwrap());
+        let agent = "Kinora/1 (X11; test, with commas)";
+        crate::sources::register(&server.url, "agentagent1", Some(agent));
+        let mut deck = MpvDeck::new().unwrap();
+        loaded(&mut deck, &server.url, 0.0);
+        let agents = server.stats.agents.lock().unwrap().clone();
+        assert!(!agents.is_empty() && agents.iter().all(|seen| seen == agent), "{agents:?}");
+        // A seek in it is a range request of the same link: also as that agent.
+        loaded(&mut deck, &server.url, 20.0);
+        assert!(server.stats.agents.lock().unwrap().iter().all(|seen| seen == agent));
     }
 
     fn loaded(deck: &mut MpvDeck, uri: &str, start: f64) {

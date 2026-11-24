@@ -61,6 +61,8 @@ const REQUEST_TIMEOUT: f64 = 40.0;
 const REFILL_PAUSE: f64 = 15.0;
 /// ...but not that long when the music has stopped for lack of tracks.
 const STARVED_REFILL_PAUSE: f64 = 1.0;
+/// How many of the next tracks are got ready ahead of time.
+const PREFETCH: usize = 2;
 /// A fade cut short (another change of track), or a deck brought back to full
 /// volume, takes this long.
 const CUT_SHORT: f64 = 0.15;
@@ -219,6 +221,8 @@ struct Cue {
     /// The last request also looked for the entry.
     beats_for_entry: bool,
     known: Option<TrackBeats>,
+    /// A refused link was asked for again (once).
+    retried: bool,
 }
 
 impl Cue {
@@ -245,6 +249,7 @@ impl Cue {
             beats_asked: false,
             beats_for_entry: false,
             known: None,
+            retried: false,
         }
     }
 
@@ -461,6 +466,8 @@ pub struct DjEngine<D: Deck> {
     gave_up: Option<String>,
     error: Option<String>,
     beat: BeatView,
+    /// What [`Services::coming`] was last told.
+    told: Option<(Vec<String>, Vec<String>)>,
 }
 
 impl<D: Deck> DjEngine<D> {
@@ -505,6 +512,39 @@ impl<D: Deck> DjEngine<D> {
             gave_up: None,
             error: None,
             beat: BeatView::default(),
+            told: None,
+        }
+    }
+
+    /// Tells the services which tracks are heard or on their way and which
+    /// two come after them, when that changed.
+    fn tell_services(&mut self) {
+        let mut now: Vec<String> = Vec::new();
+        for id in [
+            self.heard.as_ref().map(|heard| &heard.track.id),
+            self.mix.as_ref().map(|mix| &mix.track.id),
+            self.cue.as_ref().filter(|cue| cue.now).map(|cue| &cue.track.id),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !now.contains(id) {
+                now.push(id.clone());
+            }
+        }
+        let next: Vec<String> = self.session.as_ref().map_or_else(Vec::new, |session| {
+            session
+                .upcoming()
+                .iter()
+                .map(|track| track.id.clone())
+                .filter(|id| !now.contains(id))
+                .take(PREFETCH)
+                .collect()
+        });
+        let told = (now, next);
+        if self.told.as_ref() != Some(&told) {
+            self.services.coming(&told.0, &told.1);
+            self.told = Some(told);
         }
     }
 
@@ -829,10 +869,28 @@ impl<D: Deck> DjEngine<D> {
         // (What the deck said is about this load only once it was sent.)
         if cue.load_sent && cue.loaded_at.is_none() {
             if let Some(why) = seen.failed {
+                // A link on the internet that was refused: once more, and the
+                // services give a stream that is not that link.
+                let remote = cue.uri.as_deref().is_some_and(|uri| uri.starts_with("http"));
+                if remote && !cue.retried {
+                    cue.retried = true;
+                    cue.load_sent = false;
+                    cue.uri = None;
+                    cue.asked = now;
+                    self.services.refused(&cue.track.id);
+                    cue.prepare = Some(Ask {
+                        generation,
+                        answer: self.services.prepare(&cue.track.id),
+                    });
+                    self.decks[other].stop();
+                    let _ = self.decks[other].poll_events();
+                    return Ok(());
+                }
                 return Err(why);
             }
             if seen.loaded {
                 cue.loaded_at = Some(now);
+                crate::timing::mark(&cue.track.id, "loaded");
             } else if now - cue.asked >= REQUEST_TIMEOUT {
                 return Err("it took too long to load".to_owned());
             }
@@ -847,6 +905,7 @@ impl<D: Deck> DjEngine<D> {
         {
             cue.load_sent = true;
             cue.asked = now;
+            crate::timing::mark(&cue.track.id, "load");
             self.decks[other].stop();
             let _ = self.decks[other].poll_events();
             self.decks[other].set_rate(1.0);
@@ -983,6 +1042,7 @@ impl<D: Deck> DjEngine<D> {
         let Some(uri) = cue.uri else {
             return;
         };
+        crate::timing::mark(&cue.track.id, "audible");
         self.clear(self.live);
         self.live = self.other();
         self.recover = None;
@@ -1158,6 +1218,7 @@ impl<D: Deck> DjEngine<D> {
             mix.fade = mix.fade.min(left);
         }
         mix.stage = Stage::Running { began: now };
+        crate::timing::mark(&mix.track.id, "audible");
         self.decks[other].play();
     }
 
@@ -1510,6 +1571,7 @@ impl<D: Deck> DjEngine<D> {
             beats_asked: mix.known.is_some(),
             beats_for_entry: mix.known.is_some_and(|known| known.entry.is_some()),
             known: mix.known,
+            retried: false,
         });
         self.recover = Some((from, now));
         self.ease_home(now);
@@ -2090,9 +2152,13 @@ impl<D: Deck> DjDriver for DjEngine<D> {
         self.step_tail(now);
         self.poll_start(now);
         if self.session.is_none() || self.error.is_some() {
+            if self.session.is_none() {
+                self.tell_services();
+            }
             return;
         }
         self.poll_refill(now);
+        self.tell_services();
         let live = std::mem::take(&mut seen[self.live]);
         let other = std::mem::take(&mut seen[1 - self.live]);
         if self.mix.is_some() {
@@ -2329,6 +2395,11 @@ mod tests {
         hold_grid: bool,
         held_grids: Vec<Sender<Option<BeatGrid>>>,
         grid_asks: Vec<(String, f64, f64, Option<f64>)>,
+        /// What `coming` was told: (heard or on its way, the next ones).
+        coming: Vec<(Vec<String>, Vec<String>)>,
+        /// Tracks whose first stream is a link that the deck refuses.
+        remote: HashSet<String>,
+        refused: Vec<String>,
     }
 
     #[derive(Default)]
@@ -2349,7 +2420,9 @@ mod tests {
             let (send, answer) = channel();
             let mut s = self.0.lock().unwrap();
             s.prepared.push(video_id.to_owned());
-            if s.drop_prepare.contains(video_id) {
+            if s.remote.contains(video_id) && !s.refused.iter().any(|id| id == video_id) {
+                let _ = send.send(Ok(format!("http://link.invalid/{video_id}")));
+            } else if s.drop_prepare.contains(video_id) {
                 drop(send);
             } else if s.fail_prepare.contains(video_id) {
                 let _ = send.send(Err("no stream".to_owned()));
@@ -2359,6 +2432,12 @@ mod tests {
                 let _ = send.send(Ok(uri(video_id)));
             }
             answer
+        }
+        fn coming(&self, now: &[String], next: &[String]) {
+            self.0.lock().unwrap().coming.push((now.to_vec(), next.to_vec()));
+        }
+        fn refused(&self, video_id: &str) {
+            self.0.lock().unwrap().refused.push(video_id.to_owned());
         }
         fn track_beats(
             &self,
@@ -2669,6 +2748,32 @@ mod tests {
         assert_eq!(rig.gain_of("b"), 0.0);
         assert_eq!(rig.state_of("a"), Some(DeckState::Playing));
         assert_eq!(rig.script().prepared, ["a", "b"]);
+    }
+
+    #[test]
+    fn the_services_hear_which_tracks_come_next_and_only_when_that_changes() {
+        let ids = |list: &[&str]| list.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let mut rig = Rig::begin(tracks(&["a", "b", "c", "d", "e"]));
+        rig.run(0.5);
+        // As soon as the session is known: the first is heard, two more are ahead.
+        assert_eq!(rig.script().coming, [(ids(&["a"]), ids(&["b", "c"]))]);
+        rig.run(5.0);
+        assert_eq!(rig.script().coming.len(), 1, "nothing changed, nothing said");
+
+        // The queue is edited: the plan follows it.
+        rig.cmd(Command::PlayNext("d".to_owned()));
+        rig.run(0.2);
+        assert_eq!(rig.script().coming.last().unwrap(), &(ids(&["a"]), ids(&["d", "b"])));
+        rig.cmd(Command::Remove("d".to_owned()));
+        rig.run(0.2);
+        assert_eq!(rig.script().coming.last().unwrap(), &(ids(&["a"]), ids(&["b", "c"])));
+
+        // Next: the incoming track is heard, and what follows it is ahead.
+        rig.cmd(Command::Next);
+        assert!(rig.run_until(2.0, |s| s.phase == Phase::Mixing));
+        let (now, next) = rig.script().coming.last().unwrap().clone();
+        assert!(now.contains(&"b".to_owned()) && !next.contains(&"b".to_owned()), "{now:?} {next:?}");
+        assert_eq!(next, ids(&["c", "e"]));
     }
 
     #[test]
@@ -3015,6 +3120,29 @@ mod tests {
         assert_eq!(rig.state_of("a"), Some(DeckState::Playing));
         assert_eq!(rig.queue(), ["c"]);
         assert_eq!(rig.state_of("c"), Some(DeckState::Paused));
+    }
+
+    #[test]
+    fn a_link_the_deck_refuses_is_asked_for_again_once_and_the_track_plays() {
+        let mut rig = Rig::new();
+        rig.world.lock().unwrap().bad.insert("http://link.invalid/b".to_owned());
+        rig.script().remote.insert("b".to_owned());
+        rig.play_session(tracks(&["a", "b", "c"]), 0);
+        rig.run(3.6);
+        assert_eq!(rig.state_of("a"), Some(DeckState::Playing));
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused), "b was loaded from what the services gave the second time");
+        assert_eq!(rig.script().refused, ["b"]);
+        assert_eq!(rig.script().prepared.iter().filter(|id| *id == "b").count(), 2);
+        assert_eq!(rig.queue(), ["b", "c"], "not dropped");
+        // A link that is refused again is a track that cannot be played.
+        let mut rig = Rig::new();
+        rig.world.lock().unwrap().bad.insert("http://link.invalid/b".to_owned());
+        rig.world.lock().unwrap().bad.insert(uri("b"));
+        rig.script().remote.insert("b".to_owned());
+        rig.play_session(tracks(&["a", "b", "c"]), 0);
+        rig.run(3.6);
+        assert_eq!(rig.queue(), ["c"]);
+        assert_eq!(rig.script().refused, ["b"], "asked for again once, not forever");
     }
 
     #[test]
