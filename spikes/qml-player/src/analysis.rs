@@ -183,6 +183,7 @@ impl Analyser {
     pub fn is_kept(&self, id: &str) -> bool {
         beats::load(&self.0.dirs.beats, id).is_some_and(|known| known.entry.is_some())
             && self.0.dirs.waves.join(format!("{id}.json")).exists()
+            && structure::load(&self.0.dirs.structure, id).is_some()
     }
 
     /// Reads a whole file, unless that was done. `urgent`: before the others.
@@ -386,11 +387,14 @@ impl Shared {
 
         // Sections, from the same bins.
         let sections_at = Instant::now();
-        if let Some(grid) = known.intro.filter(BeatGrid::is_usable)
-            && let Some(found) = structure::analyse(&bins, &grid)
-        {
-            let _ = structure::store(&self.dirs.structure, &id, &found);
-        }
+        // (Also from an intro grid too unsure for a mix: the whole track
+        // says better, and how steady it is.)
+        let found = known
+            .intro
+            .filter(|grid| grid.bpm.is_finite() && grid.bpm > 1.0)
+            .and_then(|grid| structure::analyse(&bins, &grid))
+            .unwrap_or_else(structure::Structure::none);
+        let _ = structure::store(&self.dirs.structure, &id, &found);
         self.set(&id, |entry| entry.phase = Some(Phase::Done));
         timing::note(&id, "sections", &format!("{:.0}ms", sections_at.elapsed().as_secs_f64() * 1e3));
         timing::note(&id, "analysis", &format!("{:.0}ms in all", began.elapsed().as_secs_f64() * 1e3));
@@ -446,6 +450,50 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         false
+    }
+
+    /// `KQ_SONGS=<folder of audio files> cargo test --release -- analyse_real_songs --nocapture`:
+    /// what the analysis finds in real songs, one line each (a dev check).
+    #[test]
+    fn analyse_real_songs() {
+        let Some(folder) = std::env::var_os("KQ_SONGS") else {
+            return;
+        };
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&folder)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "webm" || ext == "opus" || ext == "m4a"))
+            .collect();
+        files.sort();
+        let cache = scratch("real");
+        let dirs = Dirs::under(&cache);
+        let analyser = Analyser::new(dirs.clone(), Arc::new(MpvDecoder));
+        for file in files {
+            let name = file.file_stem().unwrap().to_string_lossy().chars().take(11).collect::<String>();
+            let id = format!("{name:_<11}");
+            analyser.submit(&id, &file, None, true);
+            if !wait_for(&analyser, &id, Phase::Done, 120) {
+                println!("{id} not analysed");
+                continue;
+            }
+            let known = beats::load(&dirs.beats, &id);
+            let intro = known.as_ref().and_then(|known| known.intro);
+            let found = structure::load(&dirs.structure, &id);
+            let sections = found.as_ref().map_or(String::new(), |found| {
+                found.sections.iter().map(|s| format!("{:.0}:{:?}", s.start, s.kind)).collect::<Vec<_>>().join(" ")
+            });
+            println!(
+                "{id} intro {:.2} conf {:.2} | whole {:.2} down {:.3} sure {} steady {:.3} phrase {} | {sections}",
+                intro.map_or(0.0, |g| g.bpm),
+                intro.map_or(0.0, |g| g.confidence),
+                found.as_ref().map_or(0.0, |f| f.bpm),
+                found.as_ref().map_or(0.0, |f| f.downbeat),
+                found.as_ref().is_some_and(|f| f.bars_sure),
+                found.as_ref().map_or(0.0, |f| f.steady),
+                found.as_ref().map_or(0, |f| f.phrase_bars),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&cache);
     }
 
     #[test]
