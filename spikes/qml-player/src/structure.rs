@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::waveform::{Bin, PER_SECOND};
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const BEATS_PER_BAR: usize = 4;
 /// Less than this share of the track known: it is not analysed.
 const KNOWN_SHARE: f64 = 0.9;
