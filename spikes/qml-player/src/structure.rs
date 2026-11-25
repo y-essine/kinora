@@ -34,6 +34,13 @@ const HIGHEST_BPM: f64 = 200.0;
 const PHASE_BUCKETS: usize = 24;
 /// The best bar start has to beat the second by this share to count as known.
 const BAR_MARGIN: f64 = 0.15;
+/// The kick-and-backbeat reading of the bar start counts when its best beat
+/// beats the second by this much (in units of the average hit).
+const ACCENT_MARGIN: f64 = 0.1;
+/// Onset envelopes are kept at this rate.
+const ACCENT_RATE: f64 = 200.0;
+/// How far from a beat its hits count, as a share of the beat.
+const ACCENT_REACH: f64 = 0.08;
 /// Bars compared on each side of a possible section change.
 const CHANGE_REACH: usize = 4;
 /// The smallest change of level that can start a section.
@@ -156,6 +163,102 @@ struct Beat {
     hit: f64,
 }
 
+/// Where the kick and the claps or snare hit, from the decoded audio (the
+/// waveform's bands are too coarse to tell a clap from a hi-hat): beat one
+/// has the kick, two and four the backbeat.
+pub struct Accents {
+    kick: Vec<f32>,
+    clap: Vec<f32>,
+    /// Values per second (the hop is a whole number of samples).
+    per_second: f64,
+}
+
+impl Accents {
+    /// From mono samples at `rate`.
+    pub fn from_pcm(pcm: &[f32], rate: u32) -> Self {
+        let rate = f64::from(rate);
+        let hop = (rate / ACCENT_RATE).round().max(1.0) as usize;
+        Self { kick: onsets(pcm, rate, hop, 30.0, 120.0), clap: onsets(pcm, rate, hop, 1200.0, 4000.0), per_second: rate / hop as f64 }
+    }
+
+    /// The onsets within `reach` seconds of a beat at `at` seconds, added up
+    /// (the beat grid can sit a little either side of the hits).
+    fn near(&self, values: &[f32], at: f64, reach: f64) -> f64 {
+        let from = ((at - reach) * self.per_second).max(0.0).round() as usize;
+        let to = (((at + reach) * self.per_second).round() as usize + 1).min(values.len());
+        values.get(from..to).map_or(0.0, |part| part.iter().map(|value| f64::from(*value)).sum())
+    }
+
+    /// Which of four beats looks most like beat one, and by how much (in
+    /// units of the average hit) it beats the next best.
+    fn bar_start(&self, beats: &[Beat]) -> (usize, f64) {
+        let (mut kick, mut clap) = ([0.0; BEATS_PER_BAR], [0.0; BEATS_PER_BAR]);
+        let reach = beats.get(1).zip(beats.first()).map_or(0.04, |(next, first)| (next.at - first.at) * ACCENT_REACH);
+        for (index, beat) in beats.iter().enumerate() {
+            kick[index % BEATS_PER_BAR] += self.near(&self.kick, beat.at, reach);
+            clap[index % BEATS_PER_BAR] += self.near(&self.clap, beat.at, reach);
+        }
+        let unit = |values: &mut [f64; BEATS_PER_BAR]| {
+            let mean = values.iter().sum::<f64>() / BEATS_PER_BAR as f64;
+            values.iter_mut().for_each(|value| *value /= mean.max(1e-9));
+        };
+        unit(&mut kick);
+        unit(&mut clap);
+        let score: Vec<f64> = (0..BEATS_PER_BAR)
+            .map(|k| kick[k] - 1.0 + clap[(k + 1) % 4] + clap[(k + 3) % 4] - clap[k] - clap[(k + 2) % 4])
+            .collect();
+        let best = (0..BEATS_PER_BAR).max_by(|a, b| score[*a].total_cmp(&score[*b])).unwrap_or(0);
+        let second = (0..BEATS_PER_BAR).filter(|k| *k != best).map(|k| score[k]).fold(f64::MIN, f64::max);
+        (best, score[best] - second)
+    }
+}
+
+/// How much a band of `pcm` rises every `hop` samples: band passed by two
+/// high passes at `low` and two low passes at `high` (fourth order each
+/// side), its energy smoothed over about ten milliseconds, in log units.
+fn onsets(pcm: &[f32], rate: f64, hop: usize, low: f64, high: f64) -> Vec<f32> {
+    let mut stages = [Biquad::new(rate, low, true), Biquad::new(rate, low, true), Biquad::new(rate, high, false), Biquad::new(rate, high, false)];
+    let smooth = 1.0 - (-1.0 / (0.01 * rate)).exp();
+    let (mut energy, mut last) = (0.0f64, 0.0f64);
+    let mut out = Vec::with_capacity(pcm.len() / hop + 1);
+    for (index, &x) in pcm.iter().enumerate() {
+        let y = stages.iter_mut().fold(f64::from(x), |y, stage| stage.run(y));
+        energy += smooth * (y * y - energy);
+        if (index + 1) % hop == 0 {
+            let level = (1.0 + 100.0 * energy.sqrt()).ln();
+            out.push((level - last).max(0.0) as f32);
+            last = level;
+        }
+    }
+    out
+}
+
+/// A Butterworth (Q = 1/sqrt 2) second-order high or low pass.
+struct Biquad {
+    b: [f64; 3],
+    a: [f64; 2],
+    x: [f64; 2],
+    y: [f64; 2],
+}
+
+impl Biquad {
+    fn new(rate: f64, hz: f64, high: bool) -> Self {
+        let w = std::f64::consts::TAU * hz / rate;
+        let alpha = w.sin() / std::f64::consts::SQRT_2;
+        let cos = w.cos();
+        let a0 = 1.0 + alpha;
+        let b = if high { [(1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0] } else { [(1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0] };
+        Self { b: b.map(|b| b / a0), a: [-2.0 * cos / a0, (1.0 - alpha) / a0], x: [0.0; 2], y: [0.0; 2] }
+    }
+
+    fn run(&mut self, x: f64) -> f64 {
+        let y = self.b[0] * x + self.b[1] * self.x[0] + self.b[2] * self.x[1] - self.a[0] * self.y[0] - self.a[1] * self.y[1];
+        self.x = [x, self.x[0]];
+        self.y = [y, self.y[0]];
+        y
+    }
+}
+
 struct Bar {
     at: f64,
     level: Level,
@@ -163,6 +266,11 @@ struct Bar {
 
 /// The track's structure on `grid`; `None` when too little of it is known.
 pub fn analyse(bins: &[Bin], grid: &BeatGrid) -> Option<Structure> {
+    analyse_with(bins, grid, None)
+}
+
+/// [`analyse`], with the kick and backbeat of the decoded audio for the bar start.
+pub fn analyse_with(bins: &[Bin], grid: &BeatGrid, accents: Option<&Accents>) -> Option<Structure> {
     let known = bins.iter().filter(|bin| bin.known).count();
     if bins.is_empty() || (known as f64) < bins.len() as f64 * KNOWN_SHARE || !grid.bpm.is_finite() || grid.bpm <= 1.0 {
         return None;
@@ -174,7 +282,10 @@ pub fn analyse(bins: &[Bin], grid: &BeatGrid) -> Option<Structure> {
         return None;
     }
     normalise(&mut beats);
-    let (phase, bars_sure) = bar_phase(&beats);
+    let (phase, bars_sure) = match accents.map(|accents| accents.bar_start(&beats)) {
+        Some((phase, margin)) if margin >= ACCENT_MARGIN => (phase, true),
+        _ => bar_phase(&beats),
+    };
     let bars: Vec<Bar> = beats[phase..]
         .chunks_exact(BEATS_PER_BAR)
         .map(|beats| Bar {
@@ -598,6 +709,51 @@ mod tests {
         let first_drop = found.sections.iter().find(|section| section.kind == Kind::Drop).unwrap();
         let expected = start + 24.0 * 240.0 / bpm;
         assert!((first_drop.start - expected).abs() < 0.08, "drop at {} wanted {expected}", first_drop.start);
+    }
+
+    /// A loop that never changes: kicks on every beat, claps on two and
+    /// four. The bins say nothing of the claps; the audio does.
+    fn loop_with_claps(bpm: f64, start: f64, seconds: f64) -> (Vec<Bin>, Accents) {
+        let period = 60.0 / bpm;
+        let rate = 11_025u32;
+        let mut noise = 12345u32;
+        let pcm: Vec<f32> = (0..(seconds * f64::from(rate)) as usize)
+            .map(|index| {
+                let t = index as f64 / f64::from(rate);
+                let since = t - start;
+                if since < 0.0 {
+                    return 0.0;
+                }
+                let beat = (since / period).floor();
+                let into = since - beat * period;
+                noise = noise.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let white = f64::from(noise >> 16) / 32768.0 - 1.0;
+                let kick = 0.8 * (-into * 30.0).exp() * (std::f64::consts::TAU * 60.0 * into).sin();
+                let clap = if (beat as i64).rem_euclid(2) == 1 { 0.5 * (-into * 60.0).exp() * white } else { 0.0 };
+                (kick + clap) as f32
+            })
+            .collect();
+        let bins = (0..(seconds * PER_SECOND) as usize)
+            .map(|index| {
+                let since = index as f64 / PER_SECOND - start;
+                let fresh = since >= 0.0 && since - (since / period).floor() * period < 1.0 / PER_SECOND;
+                Bin { amp: 120, low: if fresh { 230 } else { 90 }, mid: 60, high: 50, known: true }
+            })
+            .collect();
+        (bins, Accents::from_pcm(&pcm, rate))
+    }
+
+    #[test]
+    fn the_kick_and_the_backbeat_find_the_bar_start() {
+        let (bpm, start) = (126.0, 0.4);
+        let (bins, accents) = loop_with_claps(bpm, start, 120.0);
+        for beats_off in 0..4 {
+            let grid = BeatGrid { bpm, anchor: start + 60.0 / bpm * beats_off as f64, confidence: 0.8 };
+            let found = analyse_with(&bins, &grid, Some(&accents)).expect("a structure");
+            let beats_in = ((found.downbeat - start) * bpm / 60.0).round() as i64;
+            assert_eq!(beats_in.rem_euclid(2), 0, "off by {beats_off}: the bar starts on a clap ({})", found.downbeat);
+            assert!(found.bars_sure, "off by {beats_off}");
+        }
     }
 
     #[test]

@@ -397,7 +397,7 @@ impl Shared {
         let found = known
             .intro
             .filter(|grid| grid.bpm.is_finite() && grid.bpm > 1.0)
-            .and_then(|grid| structure::analyse(&bins, &grid))
+            .and_then(|grid| structure::analyse_with(&bins, &grid, Some(&structure::Accents::from_pcm(&mono, rate))))
             .unwrap_or_else(structure::Structure::none);
         let _ = structure::store(&self.dirs.structure, &id, &found);
         self.set(&id, |entry| entry.phase = Some(Phase::Done));
