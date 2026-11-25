@@ -41,8 +41,8 @@ use kinora_core::dj::{
 };
 
 use super::api::{
-    self, BeatView, Command, Deck, DeckEvent, DeckRole, DeckState, DeckView, DjDriver, GridFrom,
-    Phase, Services, Shape, Snapshot, SyncView, TrackView,
+    self, BeatView, Command, Deck, DeckEvent, DeckRole, DeckState, DeckView, DjDriver, FADE_BAR_CHOICES,
+    GridFrom, Phase, Services, Shape, Snapshot, SyncView, TrackView, bars_for_plain, plain_fade_for,
 };
 
 /// The next track is got ready once the current one has been on for this long.
@@ -124,7 +124,7 @@ const RATE_STEP: f64 = 0.0005;
 const PHRASE_LEAD: f64 = 1.0;
 /// A fade by bars ends this long before the outgoing track does.
 const END_MARGIN: f64 = 0.5;
-/// Fades are this many bars: the one nearest to the crossfade setting.
+/// Fades are this many bars: as set, or the one nearest the crossfade setting.
 const FADE_BARS: [u32; 3] = [4, 8, 16];
 /// A mix starts on a phrase when one ends this close (in bars) before the
 /// latest bar it could start on; else on the last four-bar line.
@@ -500,6 +500,8 @@ pub struct DjEngine<D: Deck> {
     paused_at: Option<f64>,
     master: f64,
     crossfade: f64,
+    /// Mixes by bars last this many bars; `None`: the nearest to `crossfade`.
+    fade_bars: Option<u32>,
     match_beats: bool,
     start_on_beat: bool,
     failures: u32,
@@ -548,6 +550,7 @@ impl<D: Deck> DjEngine<D> {
             paused_at: None,
             master: 1.0,
             crossfade: DEFAULT_CROSSFADE.as_secs_f64(),
+            fade_bars: None,
             match_beats: false,
             start_on_beat: false,
             failures: 0,
@@ -656,9 +659,12 @@ impl<D: Deck> DjEngine<D> {
         (matched.multiple == 1.0).then_some((out, inn, matched))
     }
 
-    /// The fade by bars nearest the crossfade setting, in seconds of the
-    /// outgoing track, for bars of `bar` seconds heard at `rate`.
+    /// The fade by bars as set (or nearest the crossfade setting), in
+    /// seconds of the outgoing track, for bars of `bar` seconds heard at `rate`.
     fn fade_by_bars(&self, bar: f64, rate: f64) -> Option<f64> {
+        if let Some(bars) = self.fade_bars {
+            return (bars > 0).then(|| f64::from(bars) * bar);
+        }
         let wanted = self.crossfade * rate / bar;
         FADE_BARS
             .into_iter()
@@ -2366,7 +2372,13 @@ impl<D: Deck> DjDriver for DjEngine<D> {
             Command::SetCrossfade(crossfade) => {
                 if crossfade.is_finite() {
                     self.crossfade = crossfade.clamp(0.0, MAX_CROSSFADE.as_secs_f64());
+                    self.fade_bars = None;
                 }
+            }
+            Command::SetFadeBars(bars) => {
+                let bars = FADE_BAR_CHOICES.into_iter().min_by_key(|choice| choice.abs_diff(bars)).unwrap_or(0);
+                self.fade_bars = Some(bars);
+                self.crossfade = plain_fade_for(bars);
             }
             Command::SetMatchBeats(on) => self.match_beats = on,
             Command::SetStartOnBeat(on) => self.start_on_beat = on,
@@ -2468,6 +2480,7 @@ impl<D: Deck> DjDriver for DjEngine<D> {
             mix,
             master: self.master,
             crossfade: self.crossfade,
+            fade_bars: self.fade_bars.unwrap_or_else(|| bars_for_plain(self.crossfade)),
             match_beats: self.match_beats,
             start_on_beat: self.start_on_beat,
             beat: self.beat,
@@ -4229,6 +4242,27 @@ mod tests {
         let started = *rig.clock.lock().unwrap();
         assert!(rig.run_until(10.0, |s| s.phase == Phase::Playing));
         assert!(close(*rig.clock.lock().unwrap() - started, 7.5, 0.1), "a fade of 4 bars");
+    }
+
+    #[test]
+    fn the_mix_lasts_as_many_bars_as_set() {
+        let mut rig = phrase_rig(0.3);
+        rig.cmd(Command::SetFadeBars(8));
+        let snap = rig.snap();
+        assert_eq!((snap.fade_bars, snap.crossfade), (8, 12.0), "plain fades: 8 bars at 120 BPM, at most 12 s");
+        rig.warm_and_seek(50.3);
+        rig.run(2.0);
+        rig.cmd(Command::Next);
+        until_b_plays(&mut rig, 10.0);
+        let started = *rig.clock.lock().unwrap();
+        assert!(rig.run_until(20.0, |s| s.phase == Phase::Playing));
+        assert!(close(*rig.clock.lock().unwrap() - started, 16.0, 0.1), "a fade of 8 bars of 2 s");
+        rig.cmd(Command::SetFadeBars(5));
+        assert_eq!(rig.snap().fade_bars, 4, "the nearest length there is");
+        rig.cmd(Command::SetFadeBars(0));
+        assert_eq!((rig.snap().fade_bars, rig.snap().crossfade), (0, 0.0), "cuts");
+        rig.cmd(Command::SetCrossfade(12.0));
+        assert_eq!(rig.snap().fade_bars, 8, "seconds set by hand: the bars nearest them");
     }
 
     #[test]

@@ -851,6 +851,7 @@ mod tests {
             duration: Some(200.0),
             master: 0.8,
             crossfade: 8.0,
+            fade_bars: 4,
             ..Default::default()
         }
     }
@@ -1438,6 +1439,7 @@ mod bus_tests {
             duration: Some(200.0),
             master: 0.8,
             crossfade: 8.0,
+            fade_bars: 4,
             can_go_back: true,
             ..Default::default()
         }));

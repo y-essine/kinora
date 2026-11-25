@@ -290,22 +290,23 @@ Rectangle {
 
             Text {
                 anchors.verticalCenter: parent.verticalCenter
-                text: "Crossfade"
+                text: "Mix"
                 color: Theme.textDim
                 font.pixelSize: 13
             }
             TinySlider {
                 anchors.verticalCenter: parent.verticalCenter
                 width: board.compact ? 84 : 110
-                steps: 12
-                value: board.dj.crossfade / 12
-                Accessible.name: "Crossfade length"
-                onMoved: value => board.dj.setCrossfadeSeconds(Math.round(value * 12))
+                // Cut, 4, 8 or 16 bars.
+                steps: 3
+                value: [0, 4, 8, 16].indexOf(board.dj.fadeBars) / 3
+                Accessible.name: "Mix length in bars"
+                onMoved: value => board.dj.setFadeBarsTo([0, 4, 8, 16][Math.round(value * 3)])
             }
             Text {
                 anchors.verticalCenter: parent.verticalCenter
-                width: 30
-                text: board.dj.crossfade < 0.5 ? "Cut" : Math.round(board.dj.crossfade) + " s"
+                width: 52
+                text: board.dj.fadeBars === 0 ? "Cut" : board.dj.fadeBars + " bars"
                 color: Theme.text
                 font.pixelSize: 13
                 font.weight: Font.DemiBold

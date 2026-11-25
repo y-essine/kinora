@@ -218,6 +218,26 @@ impl Shape {
     }
 }
 
+/// The mix lengths that can be set, in bars; 0 means cuts.
+pub const FADE_BAR_CHOICES: [u32; 4] = [0, 4, 8, 16];
+
+/// A plain crossfade's seconds for a mix of `bars` bars: as long at 120 BPM.
+pub fn plain_fade_for(bars: u32) -> f64 {
+    (f64::from(bars) * 2.0).min(12.0)
+}
+
+/// The bars nearest a plain crossfade of `seconds` (at 120 BPM).
+pub fn bars_for_plain(seconds: f64) -> u32 {
+    if seconds <= 0.0 {
+        return 0;
+    }
+    FADE_BAR_CHOICES[1..]
+        .iter()
+        .copied()
+        .min_by(|a, b| (f64::from(*a) * 2.0 / seconds).ln().abs().total_cmp(&(f64::from(*b) * 2.0 / seconds).ln().abs()))
+        .unwrap_or(4)
+}
+
 /// What the UI can ask for.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
@@ -232,6 +252,9 @@ pub enum Command {
     SetMaster(f64),
     /// Seconds, `0.0..=12.0`; 0 means cuts.
     SetCrossfade(f64),
+    /// Mixes this many bars long, one of [`FADE_BAR_CHOICES`] (0: cuts);
+    /// a plain crossfade lasts as long as that many bars at 120 BPM, 12 s at most.
+    SetFadeBars(u32),
     SetMatchBeats(bool),
     SetStartOnBeat(bool),
     /// Moves a queued track (by id) to right after the current one.
@@ -421,6 +444,8 @@ pub struct Snapshot {
     pub mix: f64,
     pub master: f64,
     pub crossfade: f64,
+    /// How many bars a mix lasts (0: cuts), as set or as near the crossfade.
+    pub fade_bars: u32,
     pub match_beats: bool,
     pub start_on_beat: bool,
     pub beat: BeatView,

@@ -92,7 +92,9 @@ fn real_engine() -> Result<Box<dyn DjDriver>, String> {
     let path = settings::default_path();
     let saved = settings::Settings::load(&path);
     engine.command(Command::SetMaster(saved.volume.unwrap_or(START_VOLUME)));
-    if let Some(seconds) = saved.crossfade {
+    if let Some(bars) = saved.fade_bars {
+        engine.command(Command::SetFadeBars(bars));
+    } else if let Some(seconds) = saved.crossfade {
         engine.command(Command::SetCrossfade(seconds));
     }
     if let Some(on) = saved.match_beats {
