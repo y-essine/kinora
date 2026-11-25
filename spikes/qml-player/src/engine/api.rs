@@ -178,9 +178,10 @@ pub struct Shape {
 }
 
 impl Shape {
-    /// Good enough to mix by: a steady beat and known bars.
+    /// Good enough to mix by: a steady beat. (Its bar start is a best guess
+    /// when not [`Self::bars_sure`]: still better than a beat picked blind.)
     pub fn is_steady(&self) -> bool {
-        self.bpm.is_finite() && (60.0..=200.0).contains(&self.bpm) && self.steady >= STEADY && self.bars_sure
+        self.bpm.is_finite() && (60.0..=200.0).contains(&self.bpm) && self.steady >= STEADY
     }
 
     pub fn beat(&self) -> f64 {

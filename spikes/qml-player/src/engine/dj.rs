@@ -247,6 +247,9 @@ struct Cue {
     /// The whole track's analysis, once it is there.
     shape: Option<Shape>,
     shape_seen: f64,
+    /// Asked for by hand, mixed by bars: where in the outgoing track the mix
+    /// goes (the next four-bar line) and its fade, once worked out.
+    on_line: Option<(f64, f64)>,
 }
 
 impl Cue {
@@ -276,6 +279,7 @@ impl Cue {
             retried: false,
             shape: None,
             shape_seen: f64::NEG_INFINITY,
+            on_line: None,
         }
     }
 
@@ -652,6 +656,42 @@ impl<D: Deck> DjEngine<D> {
         (matched.multiple == 1.0).then_some((out, inn, matched))
     }
 
+    /// The fade by bars nearest the crossfade setting, in seconds of the
+    /// outgoing track, for bars of `bar` seconds heard at `rate`.
+    fn fade_by_bars(&self, bar: f64, rate: f64) -> Option<f64> {
+        let wanted = self.crossfade * rate / bar;
+        FADE_BARS
+            .into_iter()
+            .min_by(|a, b| (f64::from(*a) / wanted).ln().abs().total_cmp(&(f64::from(*b) / wanted).ln().abs()))
+            .map(|bars| f64::from(bars) * bar)
+    }
+
+    /// A track asked for by hand, mixed by bars: on the outgoing track's
+    /// first four-bar line that leaves time to get ready, with a fade by
+    /// bars (four, when the longer one would outlast the track). `None`: no
+    /// such plan; it is mixed at once, as before.
+    fn line_plan(&self) -> Option<(f64, f64)> {
+        if !self.match_beats || self.decks[self.live].state() != DeckState::Playing {
+            return None;
+        }
+        let cue = self.cue.as_ref()?;
+        let (out, _, _) = self.steady_pair(cue.shape)?;
+        let rate = self.heard.as_ref().map_or(1.0, |heard| heard.rate);
+        let length = self.decks[self.live].duration()?;
+        let position = self.decks[self.live].position();
+        let bar = out.bar();
+        let earliest = position + PHRASE_LEAD * rate;
+        let mut at = out.bars_before(earliest, 4);
+        if at < earliest {
+            at += 4.0 * bar;
+        }
+        let mut fade = self.fade_by_bars(bar, rate)?;
+        if at + fade > length - END_MARGIN {
+            fade = 4.0 * bar;
+        }
+        (at + fade <= length - END_MARGIN).then_some((at, fade / rate))
+    }
+
     /// Where (in the outgoing track) and for how long (heard) a matched mix
     /// goes, by bars: a fade of 4, 8 or 16 bars that ends just before the
     /// track does, starting on a phrase when one is near, else on a four-bar
@@ -661,11 +701,7 @@ impl<D: Deck> DjEngine<D> {
         let (out, _, _) = self.steady_pair(cue.shape)?;
         let rate = self.heard.as_ref().map_or(1.0, |heard| heard.rate);
         let bar = out.bar();
-        let wanted = self.crossfade * rate / bar;
-        let bars = FADE_BARS
-            .into_iter()
-            .min_by(|a, b| (f64::from(*a) / wanted).ln().abs().total_cmp(&(f64::from(*b) / wanted).ln().abs()))?;
-        let fade = f64::from(bars) * bar;
+        let fade = self.fade_by_bars(bar, rate)?;
         let latest = length - END_MARGIN - fade;
         let four = out.bars_before(latest, 4);
         let start = if out.phrase_bars >= 4 {
@@ -1755,6 +1791,7 @@ impl<D: Deck> DjEngine<D> {
             retried: false,
             shape: mix.shape,
             shape_seen: f64::NEG_INFINITY,
+            on_line: None,
         });
         self.recover = Some((from, now));
         self.ease_home(now);
@@ -1874,8 +1911,24 @@ impl<D: Deck> DjEngine<D> {
         if self.cue.as_ref().is_some_and(|c| c.now && c.ready(now)) {
             if self.paused {
                 self.take_cue(now);
-            } else {
-                self.begin_mix(self.crossfade, now);
+                return;
+            }
+            // By bars: on the outgoing track's next four-bar line.
+            let planned = self.cue.as_ref().and_then(|cue| cue.on_line).or_else(|| self.line_plan());
+            if let Some(cue) = self.cue.as_mut() {
+                cue.on_line = planned;
+            }
+            match planned {
+                Some((at, fade)) => {
+                    let rate = self.heard.as_ref().map_or(1.0, |heard| heard.rate);
+                    if self.decks[self.live].position() >= at - PHRASE_LEAD * rate {
+                        if let Some(mix_id) = self.cue.as_ref().map(|cue| cue.track.id.clone()) {
+                            crate::timing::note(&mix_id, "mix", &format!("asked, by bars: from {at:.3} of the outgoing, a fade of {fade:.2} s"));
+                        }
+                        self.begin_mix(fade, now);
+                    }
+                }
+                None => self.begin_mix(self.crossfade, now),
             }
             return;
         }
@@ -4156,6 +4209,26 @@ mod tests {
         assert!(rig.run_until(10.0, |s| s.phase == Phase::Playing));
         let took = *rig.clock.lock().unwrap() - started;
         assert!(close(took, 8.0, 0.1), "the fade took {took} s");
+    }
+
+    #[test]
+    fn next_waits_for_the_next_four_bar_line() {
+        let mut rig = phrase_rig(0.3);
+        rig.warm_and_seek(50.3);
+        rig.run(2.0);
+        // At 52.3: the next four-bar line at least a second ahead is 56.5.
+        rig.cmd(Command::Next);
+        let at = until_b_plays(&mut rig, 10.0);
+        assert!(close(at, 56.5, 0.03), "started at {at}");
+        let matched = beats::match_tempo(120.0, 1.0, 124.0, beats::MAX_STRETCH).unwrap();
+        let by_bars = BeatMatch { period_in: matched.period_in * 4.0, period_out: matched.period_out * 4.0, ..matched };
+        rig.run(0.5);
+        let (a, b) = (shape(120.0, 0.5, 0.3), shape(124.0, 0.3, 0.3));
+        let error = by_bars.error(&a.bars(), rig.position_of("a"), &b.bars(), rig.position_of("b"));
+        assert!(error.abs() < 0.03, "bars {:.1} ms apart", error * 1000.0);
+        let started = *rig.clock.lock().unwrap();
+        assert!(rig.run_until(10.0, |s| s.phase == Phase::Playing));
+        assert!(close(*rig.clock.lock().unwrap() - started, 7.5, 0.1), "a fade of 4 bars");
     }
 
     #[test]
