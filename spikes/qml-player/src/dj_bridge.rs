@@ -231,6 +231,7 @@ pub mod qobject {
         #[qproperty(f64, mix)]
         #[qproperty(f64, master)]
         #[qproperty(f64, crossfade)]
+        #[qproperty(i32, fade_bars)]
         #[qproperty(bool, match_beats)]
         #[qproperty(bool, start_on_beat)]
         #[qproperty(bool, can_go_back)]
@@ -275,6 +276,8 @@ pub mod qobject {
         fn set_volume(self: &Self, volume: f64);
         #[qinvokable]
         fn set_crossfade_seconds(self: &Self, seconds: f64);
+        #[qinvokable]
+        fn set_fade_bars_to(self: &Self, bars: i32);
         #[qinvokable]
         fn set_match(self: &Self, on: bool);
         #[qinvokable]
@@ -359,6 +362,7 @@ pub struct DjControllerRust {
     mix: f64,
     master: f64,
     crossfade: f64,
+    fade_bars: i32,
     match_beats: bool,
     start_on_beat: bool,
     can_go_back: bool,
@@ -509,6 +513,7 @@ impl qobject::DjController {
         self.as_mut().set_busy(snapshot.phase == Phase::Starting);
         self.as_mut().set_master(snapshot.master);
         self.as_mut().set_crossfade(snapshot.crossfade);
+        self.as_mut().set_fade_bars(i32::try_from(snapshot.fade_bars).unwrap_or(0));
         self.as_mut().set_match_beats(snapshot.match_beats);
         self.as_mut().set_start_on_beat(snapshot.start_on_beat);
         self.as_mut().set_can_go_back(snapshot.can_go_back);
@@ -626,6 +631,11 @@ impl qobject::DjController {
 
     pub fn set_crossfade_seconds(&self, seconds: f64) {
         self.send(Command::SetCrossfade(seconds.clamp(0.0, 12.0)));
+    }
+
+    /// Mixes this many bars long (0: cuts); see [`Command::SetFadeBars`].
+    pub fn set_fade_bars_to(&self, bars: i32) {
+        self.send(Command::SetFadeBars(u32::try_from(bars).unwrap_or(0)));
     }
 
     pub fn set_match(&self, on: bool) {
@@ -867,7 +877,7 @@ impl DemoDriver {
         let mut demo = Self {
             scene,
             art_dir,
-            snapshot: Snapshot { master: 0.8, crossfade: 6.0, match_beats: true, ..Snapshot::default() },
+            snapshot: Snapshot { master: 0.8, crossfade: 6.0, fade_bars: 4, match_beats: true, ..Snapshot::default() },
             current: None,
             incoming: None,
             queue: Vec::new(),
@@ -1043,7 +1053,14 @@ impl DjDriver for DemoDriver {
                 }
             }
             Command::SetMaster(volume) => self.snapshot.master = volume.clamp(0.0, 1.0),
-            Command::SetCrossfade(seconds) => self.snapshot.crossfade = seconds.clamp(0.0, 12.0),
+            Command::SetCrossfade(seconds) => {
+                self.snapshot.crossfade = seconds.clamp(0.0, 12.0);
+                self.snapshot.fade_bars = crate::engine::api::bars_for_plain(self.snapshot.crossfade);
+            }
+            Command::SetFadeBars(bars) => {
+                self.snapshot.fade_bars = bars;
+                self.snapshot.crossfade = crate::engine::api::plain_fade_for(bars);
+            }
             Command::SetMatchBeats(on) => self.snapshot.match_beats = on,
             Command::SetStartOnBeat(on) => self.snapshot.start_on_beat = on,
             Command::PlayNext(id) => {

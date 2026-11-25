@@ -31,6 +31,8 @@ pub struct Settings {
     pub volume: Option<f64>,
     /// Seconds, `0.0..=12.0`.
     pub crossfade: Option<f64>,
+    /// How many bars a mix lasts, one of 0 (cuts), 4, 8 or 16; wins over `crossfade`.
+    pub fade_bars: Option<u32>,
     pub match_beats: Option<bool>,
     pub start_on_beat: Option<bool>,
 }
@@ -41,6 +43,7 @@ impl Settings {
         Self {
             volume: Some(snapshot.master),
             crossfade: Some(snapshot.crossfade),
+            fade_bars: Some(snapshot.fade_bars),
             match_beats: Some(snapshot.match_beats),
             start_on_beat: Some(snapshot.start_on_beat),
         }
@@ -53,6 +56,7 @@ impl Settings {
         Self {
             volume: within(self.volume, 1.0),
             crossfade: within(self.crossfade, 12.0),
+            fade_bars: self.fade_bars.filter(|bars| crate::engine::api::FADE_BAR_CHOICES.contains(bars)),
             ..self
         }
     }
@@ -66,6 +70,7 @@ impl Settings {
         Self {
             volume: map.get("volume").and_then(|v| v.as_f64()),
             crossfade: map.get("crossfade").and_then(|v| v.as_f64()),
+            fade_bars: map.get("fade_bars").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()),
             match_beats: map.get("match_beats").and_then(|v| v.as_bool()),
             start_on_beat: map.get("start_on_beat").and_then(|v| v.as_bool()),
         }
@@ -215,7 +220,7 @@ mod tests {
     }
 
     fn all(volume: f64) -> Settings {
-        Settings { volume: Some(volume), crossfade: Some(8.0), match_beats: Some(false), start_on_beat: Some(true) }
+        Settings { volume: Some(volume), crossfade: Some(8.0), fade_bars: Some(4), match_beats: Some(false), start_on_beat: Some(true) }
     }
 
     #[test]
@@ -244,7 +249,7 @@ mod tests {
     #[test]
     fn one_bad_value_costs_only_itself() {
         let got = Settings::parse(r#"{"volume": 0.4, "crossfade": 99, "match_beats": "yes", "start_on_beat": false, "extra": 1}"#);
-        assert_eq!(got, Settings { volume: Some(0.4), crossfade: None, match_beats: None, start_on_beat: Some(false) });
+        assert_eq!(got, Settings { volume: Some(0.4), crossfade: None, fade_bars: None, match_beats: None, start_on_beat: Some(false) });
         assert_eq!(Settings::parse(r#"{"volume": -1}"#).volume, None);
         assert_eq!(Settings::parse(r#"{"volume": 1e999}"#).volume, None);
         assert_eq!(Settings::parse(r#"{"volume": 0}"#).volume, Some(0.0), "silence is a setting");
