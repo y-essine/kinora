@@ -570,6 +570,8 @@ enum Command {
     Gain(f64),
     Rate(f64),
     Bass(f64),
+    /// The filter chain, with this loop (seconds) or none.
+    Loop(Option<f64>),
 }
 
 /// See the module's documentation.
@@ -579,6 +581,11 @@ pub struct MpvDeck {
     gain: f64,
     rate: f64,
     bass: f64,
+    /// A loop asked for ([`Deck::set_loop`]): its length, where it starts
+    /// once sought to, and whether the deck has played since.
+    looped: Option<f64>,
+    loop_from: Option<f64>,
+    loop_played: bool,
 }
 
 /// Each deck's filter chain. scaletempo2 with a 10 ms window: with its
@@ -591,6 +598,15 @@ pub struct MpvDeck {
 /// off below 80 Hz and 25 dB at 80 to 150 Hz, and almost nothing above
 /// 400 Hz (a -24 dB shelf took 22 dB off the sub-bass and 2 to 7 dB of the mids).
 const BASS_FILTER: &str = "scaletempo2=window-size=10:search-interval=15,@kqbass:lavfi=[acrossover=split=250:order=4th[lo][hi];[lo]volume@kqlow=1[low];[low][hi]amix=inputs=2:normalize=0]";
+
+/// The filter chain with a loop of `seconds` in front: the audio from where
+/// it was last sought to is played twice (aloop counts from the graph's first
+/// sample, and mpv starts the graph again on a seek), at a fixed rate so that
+/// the loop is whole samples.
+fn loop_filter(seconds: f64) -> String {
+    format!("lavfi=[aresample={LOOP_RATE},aloop=loop=1:size={}:start=0],{BASS_FILTER}", (seconds * f64::from(LOOP_RATE)).round() as u64)
+}
+const LOOP_RATE: u32 = 48_000;
 
 /// The bass at or below this is gone (the isolator's low band muted).
 const BASS_KILL: f64 = -48.0;
@@ -665,6 +681,9 @@ impl MpvDeck {
             gain: f64::NAN,
             rate: 1.0,
             bass: 0.0,
+            looped: None,
+            loop_from: None,
+            loop_played: false,
         })
     }
 
@@ -687,6 +706,10 @@ impl Drop for MpvDeck {
 impl Deck for MpvDeck {
     fn load(&mut self, uri: &str, start: f64) {
         let start = if start.is_finite() { start.max(0.0) } else { 0.0 };
+        if self.loop_from.is_some() || self.looped.is_some() {
+            self.send(Command::Loop(None));
+        }
+        (self.looped, self.loop_from, self.loop_played) = (None, None, false);
         if self.bass != 0.0 {
             self.bass = 0.0;
             self.send(Command::Bass(0.0));
@@ -721,6 +744,7 @@ impl Deck for MpvDeck {
     }
 
     fn play(&mut self) {
+        self.loop_played = true;
         {
             let mut state = self.inner.lock();
             match state.state {
@@ -775,6 +799,18 @@ impl Deck for MpvDeck {
             return;
         }
         let seconds = seconds.max(0.0);
+        // A loop is for the first time through: a later seek drops it.
+        if self.loop_played && self.looped.is_some() {
+            self.looped = None;
+        }
+        if self.looped.is_some() || self.loop_from.is_some() {
+            self.loop_from = self.looped.map(|_| seconds);
+            self.send(Command::Loop(self.looped));
+            // (A new chain starts with its bass in.)
+            if self.bass != 0.0 {
+                self.send(Command::Bass(self.bass));
+            }
+        }
         let now = self.inner.now();
         let id = {
             let mut state = self.inner.lock();
@@ -820,6 +856,11 @@ impl Deck for MpvDeck {
         }
     }
 
+    fn set_loop(&mut self, seconds: Option<f64>) {
+        self.looped = seconds.filter(|seconds| seconds.is_finite() && *seconds > 0.0);
+        self.loop_played = false;
+    }
+
     fn set_bass(&mut self, db: f64) {
         if !db.is_finite() {
             return;
@@ -839,6 +880,11 @@ impl Deck for MpvDeck {
         let now = self.inner.now();
         let mut state = self.inner.lock();
         let mut position = state.clock.read(now);
+        if let (Some(from), Some(length)) = (self.loop_from, self.looped)
+            && position >= from + length
+        {
+            position -= length;
+        }
         // (Only what is playing is misreported: a held track is where it was
         // put, and a mix reckons its start from that.)
         if self.rate != 1.0 && state.state == DeckState::Playing {
@@ -1000,6 +1046,12 @@ impl Worker {
             }
             Command::Gain(gain) => self.mpv.set_double(c"volume", volume_for(gain)),
             Command::Rate(rate) => self.set_rate(rate),
+            Command::Loop(seconds) => {
+                let chain = seconds.map_or_else(|| BASS_FILTER.to_owned(), loop_filter);
+                if let Ok(chain) = CString::new(chain) {
+                    self.mpv.command(&[c"set", c"af", &chain]);
+                }
+            }
             Command::Bass(db) => {
                 let gain = if db <= BASS_KILL { "0".to_owned() } else { format!("{db:.1}dB") };
                 if let Ok(gain) = CString::new(gain) {

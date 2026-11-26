@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::waveform::{Bin, PER_SECOND};
 
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const BEATS_PER_BAR: usize = 4;
 /// Less than this share of the track known: it is not analysed.
 const KNOWN_SHARE: f64 = 0.9;
@@ -109,13 +109,18 @@ pub struct Structure {
     /// grid can be trusted for a beat-matched mix.
     #[serde(default)]
     pub steady: f64,
+    /// Where the track first gets going in full (its first drop or main
+    /// groove), on a four-bar line; the track's first bar when it starts so.
+    /// `None`: too even to tell.
+    #[serde(default)]
+    pub drop: Option<f64>,
 }
 
 impl Structure {
     /// Kept for a track that has no structure to find, so that it is not
     /// read again: no tempo, nothing steady.
     pub fn none() -> Self {
-        Self { version: VERSION, bpm: 0.0, downbeat: 0.0, bars_sure: false, phrase_bars: 0, sections: Vec::new(), steady: 0.0 }
+        Self { version: VERSION, bpm: 0.0, downbeat: 0.0, bars_sure: false, phrase_bars: 0, sections: Vec::new(), steady: 0.0, drop: None }
     }
 
     /// Seconds from one beat to the next.
@@ -381,6 +386,48 @@ pub fn analyse_with(bins: &[Bin], grid: &BeatGrid, accents: Option<&Accents>) ->
         phrase_bars: phrase_bars as u32,
         sections: sections(&bars, &cuts, duration),
         steady,
+        drop: first_drop(&bars, phrase_start).map(|bar| bars[bar].at),
+    })
+}
+
+/// The next bars count as full at this share of the track's loud level (the
+/// tenth loudest), with this share of its most bass...
+const DROP_FULL: f64 = 0.9;
+const DROP_LOW: f64 = 0.85;
+/// ...over this many bars, and the four bars before are this much quieter
+/// than the four from there.
+const DROP_SPAN: usize = 8;
+const DROP_BEFORE: f64 = 0.85;
+const DROP_BASS_BEFORE: f64 = 0.8;
+/// A track whose quietest four bars are this close to its loud level is even
+/// throughout: it has no drop to keep clear of.
+const DROP_EVEN: f64 = 0.85;
+
+/// The bar where the track first gets going in full: on a four-bar line of
+/// its phrases, the next [`DROP_SPAN`] bars loud and with their bass, after
+/// quieter ones (or from the first bar). Looked for in the first half.
+fn first_drop(bars: &[Bar], phrase_start: usize) -> Option<usize> {
+    if bars.len() < DROP_SPAN * 2 {
+        return None;
+    }
+    let energies: Vec<f64> = bars.iter().map(|bar| bar.level.energy()).collect();
+    let mean = |from: usize, to: usize| energies[from..to].iter().sum::<f64>() / (to - from).max(1) as f64;
+    let loud = top_share(energies.clone(), 0.9).max(1e-9);
+    // (Silence at the very ends does not make a track uneven.)
+    let quietest = (2..bars.len().saturating_sub(6)).map(|at| mean(at, at + 4)).fold(f64::INFINITY, f64::min);
+    if quietest >= loud * DROP_EVEN {
+        return None;
+    }
+    let bass = top_share(bars.iter().map(|bar| bar.level.low).collect(), 0.9).max(1e-6);
+    let low = |from: usize, to: usize| bars[from..to].iter().map(|bar| bar.level.low / bass).sum::<f64>() / (to - from) as f64;
+    let first = phrase_start % 4;
+    (first..bars.len() / 2).step_by(4).find(|&at| {
+        let to = (at + DROP_SPAN).min(bars.len());
+        let full = mean(at, to) >= loud * DROP_FULL && low(at, to) >= DROP_LOW;
+        let next = (at + 4).min(bars.len());
+        // Quieter before, or the bass comes in here.
+        let rises = at < 4 || mean(at - 4, at) <= mean(at, next) * DROP_BEFORE || low(at - 4, at) <= low(at, next) * DROP_BASS_BEFORE;
+        full && (at == first || rises)
     })
 }
 

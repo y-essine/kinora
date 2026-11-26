@@ -33,7 +33,7 @@ def wait(condition, seconds):
 
 os.makedirs(RT, mode=0o700)
 os.makedirs(OUT + "/config/kinora-qml", exist_ok=True)
-json.dump({"volume": 0.8, "crossfade": 6.0, "match_beats": True, "start_on_beat": False},
+json.dump({"volume": 0.8, "crossfade": 6.0, "match_beats": True, "start_on_beat": False, **({"fade_bars": int(os.environ["KQ_PHASE_FADE_BARS"])} if os.environ.get("KQ_PHASE_FADE_BARS") else {})},
           open(OUT + "/config/kinora-qml/settings.json", "w"))
 shutil.rmtree(OUT + "/cache", ignore_errors=True)
 config = OUT + "/sway.cfg"

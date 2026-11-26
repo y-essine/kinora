@@ -213,6 +213,7 @@ impl Services for CoreServices {
             phrase_bars: found.phrase_bars,
             steady: found.steady,
             outro: found.outro(),
+            drop: found.drop,
         })
     }
 
