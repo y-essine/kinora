@@ -585,9 +585,15 @@ pub struct MpvDeck {
 /// default (20 ms, searching 30) a stretched track's beats wander by ±8 ms
 /// from one to the next; this keeps them within about 1 ms (measured on a
 /// click track at 124 to 120 BPM: deviation 0.3 ms, worst 1.2 ms). Then the
-/// bass control: a low shelf whose gain a mix moves (`af-command`), at 0 dB
-/// a filter that changes nothing.
-const BASS_FILTER: &str = "scaletempo2=window-size=10:search-interval=15,@kqbass:lavfi=[lowshelf=f=200:g=0]";
+/// bass control, an isolator: a 4th-order Linkwitz-Riley split at 250 Hz
+/// whose low band's volume a mix moves (`af-command`). The bands add back to
+/// exactly the input (measured flat to 0.01 dB on noise); muted, it takes 47 dB
+/// off below 80 Hz and 25 dB at 80 to 150 Hz, and almost nothing above
+/// 400 Hz (a -24 dB shelf took 22 dB off the sub-bass and 2 to 7 dB of the mids).
+const BASS_FILTER: &str = "scaletempo2=window-size=10:search-interval=15,@kqbass:lavfi=[acrossover=split=250:order=4th[lo][hi];[lo]volume@kqlow=1[low];[low][hi]amix=inputs=2:normalize=0]";
+
+/// The bass at or below this is gone (the isolator's low band muted).
+const BASS_KILL: f64 = -48.0;
 
 /// With that window, `audio-pts` runs this far ahead of what is heard while
 /// the speed is not 1 (the audio itself is on time: rendered to a file, its
@@ -817,7 +823,7 @@ impl Deck for MpvDeck {
         if !db.is_finite() {
             return;
         }
-        let db = db.clamp(-40.0, 0.0);
+        let db = db.clamp(BASS_KILL, 0.0);
         if db != self.bass {
             self.bass = db;
             self.send(Command::Bass(db));
@@ -832,7 +838,9 @@ impl Deck for MpvDeck {
         let now = self.inner.now();
         let mut state = self.inner.lock();
         let mut position = state.clock.read(now);
-        if self.rate != 1.0 {
+        // (Only what is playing is misreported: a held track is where it was
+        // put, and a mix reckons its start from that.)
+        if self.rate != 1.0 && state.state == DeckState::Playing {
             position = (position - STRETCH_LAG).max(0.0);
         }
         state.duration.map_or(position, |d| position.min(d))
@@ -992,9 +1000,10 @@ impl Worker {
             Command::Gain(gain) => self.mpv.set_double(c"volume", volume_for(gain)),
             Command::Rate(rate) => self.set_rate(rate),
             Command::Bass(db) => {
-                if let Ok(gain) = CString::new(format!("{db:.1}")) {
+                let gain = if db <= BASS_KILL { "0".to_owned() } else { format!("{db:.1}dB") };
+                if let Ok(gain) = CString::new(gain) {
                     // (Fails harmlessly while no file plays: a new file starts flat.)
-                    self.mpv.command(&[c"af-command", c"kqbass", c"g", &gain, c"lowshelf"]);
+                    self.mpv.command(&[c"af-command", c"kqbass", c"volume", &gain, c"volume"]);
                 }
             }
         }
