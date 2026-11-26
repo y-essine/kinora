@@ -129,8 +129,9 @@ const FADE_BARS: [u32; 3] = [4, 8, 16];
 /// A mix starts on a phrase when one ends this close (in bars) before the
 /// latest bar it could start on; else on the last four-bar line.
 const PHRASE_REACH: f64 = 8.0;
-/// During a fade, the incoming track's bass is down this much until the swap.
-const BASS_CUT: f64 = -24.0;
+/// During a fade, the incoming track's bass is gone (below the isolator's
+/// 250 Hz split) until the swap.
+const BASS_CUT: f64 = -48.0;
 /// Fades shorter than this keep both bass lines.
 const BASS_SWAP_SHORTEST: f64 = 4.0;
 /// The swap takes this long at most (a beat, when the beat is known).

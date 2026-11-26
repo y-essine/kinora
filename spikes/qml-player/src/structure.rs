@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::waveform::{Bin, PER_SECOND};
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const BEATS_PER_BAR: usize = 4;
 /// Less than this share of the track known: it is not analysed.
 const KNOWN_SHARE: f64 = 0.9;
@@ -39,6 +39,17 @@ const BAR_MARGIN: f64 = 0.15;
 const ACCENT_MARGIN: f64 = 0.1;
 /// Onset envelopes are kept at this rate.
 const ACCENT_RATE: f64 = 200.0;
+/// How far the fine tempo search reaches each side, as a share of the beat.
+const LOCK_REACH: f64 = 0.0015;
+/// Its steps.
+const LOCK_STEPS: i32 = 30;
+/// Phase bins of a beat when the hits are folded onto it.
+const FOLD_BINS: usize = 96;
+/// A whole (or half) tempo is kept when it lines the hits up at least this
+/// well against the best tempo found (most dance music is made at one).
+const ROUND_KEEPS: f64 = 0.985;
+/// The folded hits must stand out this much (peak over mean) to be trusted.
+const LOCK_SHARP: f64 = 1.6;
 /// How far from a beat its hits count, as a share of the beat.
 const ACCENT_REACH: f64 = 0.08;
 /// Bars compared on each side of a possible section change.
@@ -178,7 +189,71 @@ impl Accents {
     pub fn from_pcm(pcm: &[f32], rate: u32) -> Self {
         let rate = f64::from(rate);
         let hop = (rate / ACCENT_RATE).round().max(1.0) as usize;
-        Self { kick: onsets(pcm, rate, hop, 30.0, 120.0), clap: onsets(pcm, rate, hop, 1200.0, 4000.0), per_second: rate / hop as f64 }
+        Self {
+            kick: onsets(pcm, rate, hop, 30.0, 120.0),
+            clap: onsets(pcm, rate, hop, 1200.0, 4000.0),
+            per_second: rate / hop as f64,
+        }
+    }
+
+    /// `values` folded onto a beat of `period` seconds: how much falls in
+    /// each of [`FOLD_BINS`] phases.
+    fn fold(&self, values: &[f32], period: f64) -> [f64; FOLD_BINS] {
+        let mut bins = [0.0; FOLD_BINS];
+        let step = 1.0 / (self.per_second * period);
+        for (index, value) in values.iter().enumerate() {
+            let phase = (index as f64 * step).fract();
+            bins[((phase * FOLD_BINS as f64) as usize).min(FOLD_BINS - 1)] += f64::from(*value);
+        }
+        bins
+    }
+
+    /// The kick and claps folded onto `period`: how sharply they line up
+    /// (the best three neighbouring phases over the mean) and where (seconds
+    /// into the beat, between bins).
+    fn line_up(&self, period: f64) -> (f64, f64) {
+        let (kick, clap) = (self.fold(&self.kick, period), self.fold(&self.clap, period));
+        let both: Vec<f64> = kick.iter().zip(&clap).map(|(k, c)| k + c).collect();
+        let mean = both.iter().sum::<f64>() / FOLD_BINS as f64;
+        let at = |bin: isize| both[bin.rem_euclid(FOLD_BINS as isize) as usize];
+        let (peak, value) = (0..FOLD_BINS as isize)
+            .map(|bin| (bin, at(bin - 1) + at(bin) + at(bin + 1)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((0, 0.0));
+        // (A parabola through the peak and its neighbours.)
+        let (left, centre, right) = (at(peak - 1), at(peak), at(peak + 1));
+        let bend = left - 2.0 * centre + right;
+        let shift = if bend < 0.0 { (0.5 * (left - right) / bend).clamp(-0.5, 0.5) } else { 0.0 };
+        let phase = (peak as f64 + 0.5 + shift) / FOLD_BINS as f64;
+        (value / (3.0 * mean).max(1e-12), phase.rem_euclid(1.0) * period)
+    }
+
+    /// The beat, finer than the waveform can tell: the tempo near `period`
+    /// that lines the kick and claps up best (a whole or half BPM when that
+    /// does about as well), and where they fall. `None`: they do not line up
+    /// clearly enough to say.
+    fn lock(&self, period: f64) -> Option<(f64, f64)> {
+        let mut best = (0.0, period);
+        for step in -LOCK_STEPS..=LOCK_STEPS {
+            let candidate = period * (1.0 + f64::from(step) * LOCK_REACH / f64::from(LOCK_STEPS));
+            let (sharp, _) = self.line_up(candidate);
+            if sharp > best.0 {
+                best = (sharp, candidate);
+            }
+        }
+        if best.0 < LOCK_SHARP {
+            return None;
+        }
+        let bpm = 60.0 / best.1;
+        let reach = bpm * LOCK_REACH;
+        let rounded = [bpm.round(), (bpm * 2.0).round() / 2.0]
+            .into_iter()
+            .filter(|round| (round - bpm).abs() <= reach)
+            .map(|round| (self.line_up(60.0 / round).0, 60.0 / round))
+            .find(|(sharp, _)| *sharp >= best.0 * ROUND_KEEPS);
+        let period = rounded.map_or(best.1, |(_, period)| period);
+        let (_, anchor) = self.line_up(period);
+        Some((period, anchor.rem_euclid(period)))
     }
 
     /// The onsets within `reach` seconds of a beat at `at` seconds, added up
@@ -277,6 +352,7 @@ pub fn analyse_with(bins: &[Bin], grid: &BeatGrid, accents: Option<&Accents>) ->
     }
     let duration = bins.len() as f64 / PER_SECOND;
     let (period, anchor, steady) = refine(bins, grid);
+    let (period, anchor) = accents.and_then(|accents| accents.lock(period)).unwrap_or((period, anchor));
     let mut beats = read_beats(bins, period, anchor);
     if beats.len() < BEATS_PER_BAR * 8 {
         return None;
@@ -754,6 +830,27 @@ mod tests {
             assert_eq!(beats_in.rem_euclid(2), 0, "off by {beats_off}: the bar starts on a clap ({})", found.downbeat);
             assert!(found.bars_sure, "off by {beats_off}");
         }
+    }
+
+    #[test]
+    fn a_whole_tempo_is_found_exactly_and_the_beat_to_the_millisecond() {
+        let (bins, accents) = loop_with_claps(124.0, 0.437, 150.0);
+        // The waveform's guess, a little off as it often is.
+        let grid = BeatGrid { bpm: 123.95, anchor: 0.42, confidence: 0.8 };
+        let found = analyse_with(&bins, &grid, Some(&accents)).expect("a structure");
+        assert_eq!(found.bpm, 124.0);
+        let period = 60.0 / 124.0;
+        let off = (found.downbeat - 0.437 + period / 2.0).rem_euclid(period) - period / 2.0;
+        // (The onset is found a few milliseconds into the kick, the same for every track.)
+        assert!((0.0..0.012).contains(&off), "the beat is {:.1} ms off", off * 1000.0);
+    }
+
+    #[test]
+    fn a_tempo_between_whole_ones_is_not_rounded() {
+        let (bins, accents) = loop_with_claps(123.7, 0.3, 150.0);
+        let grid = BeatGrid { bpm: 123.7, anchor: 0.3, confidence: 0.8 };
+        let found = analyse_with(&bins, &grid, Some(&accents)).expect("a structure");
+        assert!((found.bpm - 123.7).abs() < 0.01, "{}", found.bpm);
     }
 
     #[test]
