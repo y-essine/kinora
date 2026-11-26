@@ -596,10 +596,11 @@ const BASS_FILTER: &str = "scaletempo2=window-size=10:search-interval=15,@kqbass
 const BASS_KILL: f64 = -48.0;
 
 /// With that window, `audio-pts` runs this far ahead of what is heard while
-/// the speed is not 1 (the audio itself is on time: rendered to a file, its
-/// beats are within 1.3 ms). Measured through the null-sink harness
-/// (`dev/phase.sh`): 41 ms at a 3.3 % stretch, 45 ms at 1.6 %.
-const STRETCH_LAG: f64 = 0.043;
+/// the speed is not 1. Measured through the null-sink harness (`dev/phase.sh`,
+/// 120 against 124 BPM): the stretched deck's beats are heard 3.6 to 3.9 ms
+/// after its clock says, and the harness reads 0.5 ms early. (An earlier
+/// 43 ms came from reading a held deck as if it were stretched.)
+const STRETCH_LAG: f64 = 0.004;
 
 impl MpvDeck {
     pub fn new() -> Result<Self, String> {
