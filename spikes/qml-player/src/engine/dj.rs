@@ -101,17 +101,27 @@ const MOST_REHELD: u8 = 3;
 const LET_GO_EARLY: f64 = 0.01;
 /// The incoming track is held at least this long, in seconds.
 const SHORTEST_HOLD: f64 = 0.04;
-/// Beats further apart than this are nudged together, in seconds...
-const NUDGE_FROM: f64 = 0.012;
-/// ...by playing a little faster or slower: by this much at most, for about
-/// this long.
-const NUDGE_MOST: f64 = 0.04;
-const NUDGE_OVER: f64 = 0.6;
+/// The incoming track starts this many beats (a bar) before its cue, unheard:
+/// a deck lands up to two of the sound server's blocks (about 20 ms each) late
+/// when it starts, which its clock tells at once, and the bar puts it right
+/// before anything is heard.
+const PREROLL_BEATS: f64 = 4.0;
+/// Unheard, beats this far apart are put right...
+const PREROLL_FROM: f64 = 0.001;
+/// ...by up to this much faster or slower (no one hears it).
+const PREROLL_MOST: f64 = 0.08;
+/// Heard (a fallback: the start was put right unheard), beats further apart
+/// than this are nudged together, in seconds...
+const NUDGE_FROM: f64 = 0.004;
+/// ...by playing a little faster or slower, gently: by this much at most,
+/// for about this long.
+const NUDGE_MOST: f64 = 0.01;
+const NUDGE_OVER: f64 = 1.0;
 /// A tempo set now is heard about this much later.
 const NUDGE_HEARD: f64 = 0.6;
-/// A deck's clock is only to be trusted to a few milliseconds once it has
-/// played for this long.
-const CLOCK_SETTLES: f64 = 8.0;
+/// A deck's clock is to be trusted to a millisecond once it has played for
+/// this long (measured: from the first reading, 0.16 s in).
+const CLOCK_SETTLES: f64 = 0.15;
 /// How often the beats are compared during a fade.
 const READ_EVERY: f64 = 0.05;
 /// A rate is only sent to a deck when it changed by this much.
@@ -211,7 +221,7 @@ fn length_of(track: &Track) -> Option<f64> {
 
 fn progress(at: f64, began: f64, fade: f64) -> f64 {
     if fade <= 0.0 {
-        1.0
+        if at >= began { 1.0 } else { 0.0 }
     } else {
         ((at - began) / fade).clamp(0.0, 1.0)
     }
@@ -232,8 +242,11 @@ struct Cue {
     uri: Option<String>,
     load_sent: bool,
     loaded_at: Option<f64>,
-    /// Where the deck is held.
+    /// Where the deck is heard from (its cue).
     start: f64,
+    /// It is held this long (of its own seconds) before [`Self::start`], and
+    /// plays that unheard: see [`PREROLL_BEATS`].
+    preroll: f64,
     /// Told to go to [`Self::start`], at this time.
     seeking: Option<f64>,
     /// Waiting to hear where its entry is.
@@ -271,6 +284,7 @@ impl Cue {
             load_sent: false,
             loaded_at: None,
             start: 0.0,
+            preroll: 0.0,
             seeking: None,
             waiting_entry: false,
             beats_ask: None,
@@ -441,6 +455,8 @@ struct Mix {
     track: Track,
     uri: String,
     start: f64,
+    /// See [`Cue::preroll`].
+    preroll: f64,
     known: Option<TrackBeats>,
     /// How long the fade takes.
     fade: f64,
@@ -677,6 +693,15 @@ impl<D: Deck> DjEngine<D> {
     /// first four-bar line that leaves time to get ready, with a fade by
     /// bars (four, when the longer one would outlast the track). `None`: no
     /// such plan; it is mixed at once, as before.
+    /// How long (of the outgoing track's own seconds) the cue plays unheard
+    /// before its fade: its pre-roll's beats, at the outgoing tempo.
+    fn preroll_out(&self) -> f64 {
+        let Some(cue) = self.cue.as_ref().filter(|cue| cue.preroll > 0.0) else {
+            return 0.0;
+        };
+        self.steady_pair(cue.shape).map_or(0.0, |(out, inn, _)| cue.preroll / inn.beat() * out.beat())
+    }
+
     fn line_plan(&self) -> Option<(f64, f64)> {
         if !self.match_beats || self.decks[self.live].state() != DeckState::Playing {
             return None;
@@ -687,7 +712,7 @@ impl<D: Deck> DjEngine<D> {
         let length = self.decks[self.live].duration()?;
         let position = self.decks[self.live].position();
         let bar = out.bar();
-        let earliest = position + PHRASE_LEAD * rate;
+        let earliest = position + PHRASE_LEAD * rate + self.preroll_out();
         let mut at = out.bars_before(earliest, 4);
         if at < earliest {
             at += 4.0 * bar;
@@ -1126,18 +1151,27 @@ impl<D: Deck> DjEngine<D> {
                 Some(shape) if snap_bars && !cue.first => wanted.map(|at| shape.bar_from(at)),
                 _ => wanted,
             };
+            // A matched mix starts it a bar early, unheard (as much of one
+            // as the track has before its cue).
+            let preroll = match (wanted, cue.shape.filter(Shape::is_steady)) {
+                (Some(at), Some(shape)) if snap_bars && !cue.first => {
+                    ((at - 0.02) / shape.beat()).floor().clamp(0.0, PREROLL_BEATS) * shape.beat()
+                }
+                _ => 0.0,
+            };
             cue.waiting_entry = wanted.is_none();
             if let Some(at) = wanted
-                && (at - cue.start).abs() > 0.05
+                && ((at - cue.start).abs() > 0.05 || (preroll - cue.preroll).abs() > 0.05)
             {
-                self.decks[other].seek(at);
+                self.decks[other].seek(at - preroll);
                 cue.start = at;
+                cue.preroll = preroll;
                 cue.seeking = Some(now);
             }
             if let Some(since) = cue.seeking {
                 let deck = &self.decks[other];
                 let there = deck.state() == DeckState::Paused
-                    && (deck.position() - cue.start).abs() < ENTRY_THERE;
+                    && (deck.position() - (cue.start - cue.preroll)).abs() < ENTRY_THERE;
                 if there || now - since >= ENTRY_SEEK_TIMEOUT {
                     cue.seeking = None;
                 }
@@ -1384,6 +1418,7 @@ impl<D: Deck> DjEngine<D> {
             track: cue.track,
             uri,
             start: cue.start,
+            preroll: cue.preroll,
             known: cue.known,
             fade,
             stage: Stage::Waiting { since: now },
@@ -1411,26 +1446,37 @@ impl<D: Deck> DjEngine<D> {
         let Some(mix) = self.mix.as_mut() else {
             return;
         };
+        // The pre-roll plays unheard first: the fade begins on the cue. A
+        // matched track with less than a bar before its cue plays its first
+        // bar unheard instead (still bar one on bar one: the fade begins a
+        // bar later).
+        let unheard = match (mix.shape.filter(Shape::is_steady), mix.sync.as_ref().and_then(|sync| sync.matched)) {
+            (Some(shape), Some(_)) => mix.preroll.max(PREROLL_BEATS * shape.beat()),
+            _ => mix.preroll,
+        };
+        let preroll = unheard / mix.rate.max(0.01);
+        let began = now + preroll;
         if mix.out_gone {
             mix.fade = 0.0;
         } else if let Some(left) = left {
-            mix.fade = mix.fade.min(left);
+            mix.fade = mix.fade.min((left - preroll).max(0.0));
         }
-        mix.stage = Stage::Running { began: now };
+        mix.stage = Stage::Running { began };
         // The bass lines swap halfway (on a bar, for a fade by bars), over
         // a beat at most.
         mix.swap = (mix.fade >= BASS_SWAP_SHORTEST).then(|| {
             let beat = mix.sync.as_ref().and_then(|sync| sync.matched).map_or(BASS_RAMP, |matched| matched.beat());
-            (now + mix.fade / 2.0, beat.min(BASS_RAMP))
+            (began + mix.fade / 2.0, beat.min(BASS_RAMP))
         });
         let cut = mix.swap.is_some();
         crate::timing::note(
             &mix.track.id,
             "audible",
             &format!(
-                "outgoing at {:.3}, incoming at {:.3}, {}",
+                "outgoing at {:.3}, incoming at {:.3}, {:.2} s unheard first, {}",
                 self.decks[self.live].position(),
                 self.decks[other].position(),
+                preroll,
                 if mix.sync.as_ref().is_some_and(|sync| sync.bars.is_some()) { "bars" } else if mix.sync.is_some() { "beats" } else { "plain" }
             ),
         );
@@ -1578,6 +1624,12 @@ impl<D: Deck> DjEngine<D> {
     /// once it has been heard.
     fn follow(&mut self, now: f64) {
         let (live, other) = (self.live, self.other());
+        let Some(Stage::Running { began }) = self.mix.as_ref().map(|mix| mix.stage) else {
+            return;
+        };
+        // Before the fade, nothing of the incoming track is heard: its start
+        // is put right at once. Heard, only gently.
+        let unheard = now < began;
         let Some(sync) = self.mix.as_mut().and_then(|mix| mix.sync.as_mut()) else {
             return;
         };
@@ -1586,16 +1638,11 @@ impl<D: Deck> DjEngine<D> {
         else {
             return;
         };
-        if let Some(nudge) = sync.nudge.as_mut() {
-            if nudge.until.is_some_and(|until| now >= until) {
-                nudge.until = None;
-                self.decks[other].set_rate(matched.rate);
-            }
-            if now < nudge.heard {
-                return;
-            }
-            sync.nudge = None;
-            sync.readings.clear();
+        if let Some(nudge) = sync.nudge.as_mut()
+            && nudge.until.is_some_and(|until| now >= until)
+        {
+            nudge.until = None;
+            self.decks[other].set_rate(matched.rate);
         }
         let position_in = self.decks[other].position();
         if self.decks[live].state() != DeckState::Playing
@@ -1612,7 +1659,15 @@ impl<D: Deck> DjEngine<D> {
             &incoming,
             position_in,
         );
+        // (Shown also while a nudge is under way; acted on once it is heard.)
         sync.error = Some(error);
+        if let Some(nudge) = sync.nudge {
+            if now < nudge.heard {
+                return;
+            }
+            sync.nudge = None;
+            sync.readings.clear();
+        }
         // A deck's clock wanders in its first seconds: what it says then is
         // shown, but nothing is done about it.
         if now - let_go < CLOCK_SETTLES {
@@ -1625,10 +1680,17 @@ impl<D: Deck> DjEngine<D> {
         sync.readings.sort_by(f64::total_cmp);
         let middle = sync.readings[1];
         sync.readings.clear();
-        if middle.abs() >= NUDGE_FROM {
+        let (from, over, most) = if unheard {
+            // Quickly, so that it is heard, and checked again, before the
+            // fade begins.
+            (PREROLL_FROM, (began - now - NUDGE_HEARD - 0.1).clamp(0.2, 0.4), PREROLL_MOST)
+        } else {
+            (NUDGE_FROM, NUDGE_OVER, NUDGE_MOST)
+        };
+        if middle.abs() >= from {
             // Early beats: slower for a moment. `by` of the tempo for `lasts`
             // seconds takes `by * lasts` seconds off the lead.
-            let by = (middle / NUDGE_OVER).clamp(-NUDGE_MOST, NUDGE_MOST);
+            let by = (middle / over).clamp(-most, most);
             let lasts = middle / by;
             let rate = matched.rate * (1.0 - by);
             self.decks[other].set_rate(rate);
@@ -1776,7 +1838,7 @@ impl<D: Deck> DjEngine<D> {
         self.decks[other].pause();
         self.decks[other].set_rate(1.0);
         self.set_gain(other, 0.0);
-        self.decks[other].seek(mix.start);
+        self.decks[other].seek(mix.start - mix.preroll);
         self.bass_home();
         self.unwind(None);
         self.cue = Some(Cue {
@@ -1789,6 +1851,7 @@ impl<D: Deck> DjEngine<D> {
             load_sent: true,
             loaded_at: Some(now),
             start: mix.start,
+            preroll: mix.preroll,
             seeking: Some(now),
             waiting_entry: false,
             beats_ask: None,
@@ -1928,7 +1991,7 @@ impl<D: Deck> DjEngine<D> {
             match planned {
                 Some((at, fade)) => {
                     let rate = self.heard.as_ref().map_or(1.0, |heard| heard.rate);
-                    if self.decks[self.live].position() >= at - PHRASE_LEAD * rate {
+                    if self.decks[self.live].position() >= at - PHRASE_LEAD * rate - self.preroll_out() {
                         if let Some(mix_id) = self.cue.as_ref().map(|cue| cue.track.id.clone()) {
                             crate::timing::note(&mix_id, "mix", &format!("asked, by bars: from {at:.3} of the outgoing, a fade of {fade:.2} s"));
                         }
@@ -1972,7 +2035,7 @@ impl<D: Deck> DjEngine<D> {
             && let Some((at, fade)) = self.phrase_plan(position, length)
         {
             let rate = self.heard.as_ref().map_or(1.0, |heard| heard.rate);
-            if usable && position >= at - PHRASE_LEAD * rate && self.commit_cue() {
+            if usable && position >= at - PHRASE_LEAD * rate - self.preroll_out() && self.commit_cue() {
                 if let Some(mix_id) = self.cue.as_ref().map(|cue| cue.track.id.clone()) {
                     crate::timing::note(&mix_id, "mix", &format!("by bars: from {at:.3} of the outgoing, a fade of {fade:.2} s"));
                 }
@@ -4221,8 +4284,10 @@ mod tests {
         assert!(beat_error.abs() < 0.03, "beats {:.1} ms apart", beat_error * 1000.0);
         assert!(rig.snap().beat.matched);
         assert!(rig.run_until(10.0, |s| s.phase == Phase::Playing));
+        // (b has nothing before its first bar: that bar plays unheard, and
+        // the fade begins a bar later.)
         let took = *rig.clock.lock().unwrap() - started;
-        assert!(close(took, 8.0, 0.1), "the fade took {took} s");
+        assert!(close(took, 2.0 + 8.0, 0.1), "the fade took {took} s");
     }
 
     #[test]
@@ -4242,7 +4307,7 @@ mod tests {
         assert!(error.abs() < 0.03, "bars {:.1} ms apart", error * 1000.0);
         let started = *rig.clock.lock().unwrap();
         assert!(rig.run_until(10.0, |s| s.phase == Phase::Playing));
-        assert!(close(*rig.clock.lock().unwrap() - started, 7.5, 0.1), "a fade of 4 bars");
+        assert!(close(*rig.clock.lock().unwrap() - started, 1.5 + 8.0, 0.1), "a bar unheard, then a fade of 4 bars");
     }
 
     #[test]
@@ -4257,13 +4322,43 @@ mod tests {
         until_b_plays(&mut rig, 10.0);
         let started = *rig.clock.lock().unwrap();
         assert!(rig.run_until(20.0, |s| s.phase == Phase::Playing));
-        assert!(close(*rig.clock.lock().unwrap() - started, 16.0, 0.1), "a fade of 8 bars of 2 s");
+        assert!(close(*rig.clock.lock().unwrap() - started, 2.0 + 16.0, 0.1), "a bar unheard, then a fade of 8 bars of 2 s");
         rig.cmd(Command::SetFadeBars(5));
         assert_eq!(rig.snap().fade_bars, 4, "the nearest length there is");
         rig.cmd(Command::SetFadeBars(0));
         assert_eq!((rig.snap().fade_bars, rig.snap().crossfade), (0, 0.0), "cuts");
         rig.cmd(Command::SetCrossfade(12.0));
         assert_eq!(rig.snap().fade_bars, 8, "seconds set by hand: the bars nearest them");
+    }
+
+    #[test]
+    fn the_incoming_track_starts_a_bar_early_unheard_and_late_starts_are_put_right_then() {
+        let mut rig = phrase_rig(0.3);
+        rig.cmd(Command::SetStartOnBeat(true));
+        {
+            let mut script = rig.script();
+            let mut beats = TrackBeats::new(Some(grid(124.0, 0.1)), 45.0);
+            beats.entry = Some(Entry { start: 8.0, grid: None, found: EntryFound::Later { beats_in: None } });
+            script.beats.insert("b".to_owned(), beats);
+        }
+        rig.warm_and_seek(150.0);
+        until_b_plays(&mut rig, 60.0);
+        let bar_in: f64 = 4.0 * 60.0 / 124.0;
+        let cue = 0.3 + (((8.0 - 0.3) / bar_in).ceil()) * bar_in;
+        assert!(close(rig.position_of("b"), cue - bar_in, 0.03), "a bar before its cue: {}", rig.position_of("b"));
+        // The deck lands 20 ms late, as a sound server's block makes it.
+        rig.deck_of("b").unwrap().inner.lock().unwrap().position -= 0.02;
+        let mut heard_before_cue = 0.0f64;
+        while rig.position_of("b") < cue - 0.01 {
+            heard_before_cue = heard_before_cue.max(rig.gain_of("b"));
+            rig.step(TICK);
+        }
+        assert_eq!(heard_before_cue, 0.0, "nothing heard before the cue");
+        let error = rig.snap().beat.error_ms.unwrap();
+        assert!(error.abs() < 1.5, "put right before the fade: {error} ms apart");
+        rig.run(0.5);
+        assert!(rig.gain_of("b") > 0.0, "then the fade");
+        assert!(close(rig.rate_of("b"), 120.0 / 124.0, 1e-9), "at its matched rate again");
     }
 
     #[test]
@@ -4274,8 +4369,8 @@ mod tests {
         rig.step(TICK);
         assert_eq!(rig.bass_of("b"), BASS_CUT, "b comes in without its bass");
         assert_eq!(rig.bass_of("a"), 0.0);
-        rig.run(4.2);
-        assert_eq!(rig.bass_of("b"), 0.0, "swapped halfway, after 2 of the 4 bars");
+        rig.run(6.2);
+        assert_eq!(rig.bass_of("b"), 0.0, "swapped halfway, after a bar unheard and 2 of the 4 bars");
         assert_eq!(rig.bass_of("a"), BASS_CUT);
         assert!(rig.run_until(10.0, |s| s.phase == Phase::Playing));
         assert_eq!(rig.bass_of("b"), 0.0);
@@ -4296,7 +4391,7 @@ mod tests {
         let mut rig = phrase_rig(0.3);
         rig.warm_and_seek(150.0);
         until_b_plays(&mut rig, 60.0);
-        rig.run(4.5);
+        rig.run(6.5);
         assert_eq!(rig.bass_of("a"), BASS_CUT);
         rig.cmd(Command::Seek(100.0));
         rig.run(1.0);
@@ -4453,19 +4548,21 @@ mod tests {
         rig.warm_and_seek(165.0);
         assert!(rig.run_until(26.0, |s| s.phase == Phase::Mixing));
         let matched_rate = rig.rate_of("b");
-        // Not acted on while the deck's clock settles.
+        until_b_plays(&mut rig, 5.0);
+        rig.run(1.0);
+        // Heard: put right gently, after three readings.
         rig.deck_of("b").unwrap().inner.lock().unwrap().position += 0.03;
-        rig.run(CLOCK_SETTLES - 1.0);
+        rig.run(0.06);
         assert_eq!(rig.rate_of("b"), matched_rate);
         assert!(rig.snap().beat.error_ms.unwrap().abs() > 20.0, "but shown");
-        rig.run(1.3);
-        // 30 ms early: 4 % slower (the most) for 0.75 s.
+        rig.run(0.2);
+        // 30 ms early: 1 % slower (the most) for 3 s.
         assert!(
-            close(rig.rate_of("b"), matched_rate * 0.96, 1e-6),
+            close(rig.rate_of("b"), matched_rate * 0.99, 1e-6),
             "rate {}",
             rig.rate_of("b")
         );
-        rig.run(0.8);
+        rig.run(3.1);
         assert!(close(rig.rate_of("b"), matched_rate, 1e-6), "back");
         let error = rig.snap().beat.error_ms.unwrap();
         assert!(error.abs() > 0.0);
@@ -4886,12 +4983,14 @@ mod tests {
         rig.cmd(Command::SetCrossfade(12.0));
         rig.warm_and_seek(165.0);
         assert!(rig.run_until(26.0, |s| s.phase == Phase::Mixing));
+        until_b_plays(&mut rig, 5.0);
+        rig.run(1.0);
         rig.deck_of("b").unwrap().inner.lock().unwrap().position += 0.03;
-        rig.run(CLOCK_SETTLES + 0.3);
+        rig.run(0.3);
         let (_, incoming) = decks(&rig);
-        assert!(close(incoming.rate, 120.0 / 124.0 * 0.96, 1e-6), "{}", incoming.rate);
+        assert!(close(incoming.rate, 120.0 / 124.0 * 0.99, 1e-6), "{}", incoming.rate);
         assert!(close(incoming.rate, rig.rate_of("b"), 1e-9));
-        rig.run(0.8);
+        rig.run(3.0);
         let (_, incoming) = decks(&rig);
         assert!(close(incoming.rate, 120.0 / 124.0, 1e-9));
     }
