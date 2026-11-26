@@ -497,6 +497,14 @@ mod tests {
                 found.as_ref().map_or(0.0, |f| f.steady),
                 found.as_ref().map_or(0, |f| f.phrase_bars),
             );
+            let bar = found.as_ref().map_or(f64::NAN, |f| f.bar());
+            let drop = found.as_ref().and_then(|f| f.drop);
+            println!(
+                "{id}   entry {:.1} | drop {} ({} bars in)",
+                known.as_ref().map_or(0.0, |k| k.entry_start()),
+                drop.map_or("none".to_owned(), |d| format!("{d:.1}")),
+                drop.zip(found.as_ref()).map_or("-".to_owned(), |(d, f)| format!("{:.0}", (d - f.downbeat.rem_euclid(bar)) / bar)),
+            );
         }
         let _ = std::fs::remove_dir_all(&cache);
     }

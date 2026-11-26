@@ -53,6 +53,12 @@ pub trait Deck: Send {
     /// Cuts (negative) or restores (0) the bass, in dB: a mix swaps the
     /// two tracks' bass lines instead of playing both. Back to 0 on `load`.
     fn set_bass(&mut self, _db: f64) {}
+    /// Plays `seconds` (from where it is next sought to) twice, seamlessly,
+    /// to lengthen a short intro; `None`: no loop. Kept for the next seek,
+    /// and dropped by a seek after it has played, or a load.
+    /// [`Self::position`] stays a place in the track: past the loop it is
+    /// that much less than the time played.
+    fn set_loop(&mut self, _seconds: Option<f64>) {}
     fn state(&self) -> DeckState;
     /// The position being heard now, in seconds of the track.
     fn position(&self) -> f64;
@@ -175,7 +181,13 @@ pub struct Shape {
     pub steady: f64,
     /// Where its outro starts, when it has one.
     pub outro: Option<f64>,
+    /// Where it first gets going in full (its first drop), on a four-bar line.
+    pub drop: Option<f64>,
 }
+
+/// A mix brings a track in at least this many bars before its first drop
+/// (looping half of them when its intro is shorter).
+pub const MIX_IN_BARS: f64 = 8.0;
 
 impl Shape {
     /// Good enough to mix by: a steady beat. (Its bar start is a best guess
@@ -207,6 +219,37 @@ impl Shape {
         let bar = self.bar();
         let first = self.downbeat.rem_euclid(bar);
         first + ((at.max(0.0) - 0.02 - first) / bar).ceil().max(0.0) * bar
+    }
+
+    /// Where a mix brings the track in, for an entry at `entry` (where its
+    /// drums come in), and the bars it then plays twice (seconds), if any.
+    /// Never on or after its first drop: over its intro, eight bars or more
+    /// before the drop, on a four-bar line counted back from it; with less
+    /// intro than that, four bars before the drop played twice (eight bars
+    /// either way); a track that starts in full plays its first four bars
+    /// twice.
+    pub fn mix_in(&self, entry: f64) -> (f64, Option<f64>) {
+        let bar = self.bar();
+        let start = self.bar_from(entry);
+        let first = self.bar_from(0.0);
+        // No drop found: where its drums come in, when that is later than
+        // its start, may well be one; it is kept clear of all the same.
+        let Some(drop) = self.drop.filter(|drop| drop.is_finite()).or((start > first + bar).then_some(start)) else {
+            return (start, None);
+        };
+        let bars_to = |from: f64| ((drop - from) / bar + 0.05).floor();
+        let lead = bars_to(start);
+        if lead >= MIX_IN_BARS {
+            return (drop - (lead / 4.0).floor() * 4.0 * bar, None);
+        }
+        let room = bars_to(first);
+        if room >= MIX_IN_BARS {
+            (drop - MIX_IN_BARS * bar, None)
+        } else if room >= MIX_IN_BARS / 2.0 {
+            (drop - MIX_IN_BARS / 2.0 * bar, Some(MIX_IN_BARS / 2.0 * bar))
+        } else {
+            (first, Some(MIX_IN_BARS / 2.0 * bar))
+        }
     }
 
     /// The last start, at or before `latest`, of a stretch of `every` bars

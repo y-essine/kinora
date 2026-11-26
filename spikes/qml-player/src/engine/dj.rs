@@ -247,6 +247,8 @@ struct Cue {
     /// It is held this long (of its own seconds) before [`Self::start`], and
     /// plays that unheard: see [`PREROLL_BEATS`].
     preroll: f64,
+    /// It plays this much from [`Self::start`] twice (a short intro).
+    looped: Option<f64>,
     /// Told to go to [`Self::start`], at this time.
     seeking: Option<f64>,
     /// Waiting to hear where its entry is.
@@ -285,6 +287,7 @@ impl Cue {
             loaded_at: None,
             start: 0.0,
             preroll: 0.0,
+            looped: None,
             seeking: None,
             waiting_entry: false,
             beats_ask: None,
@@ -457,6 +460,8 @@ struct Mix {
     start: f64,
     /// See [`Cue::preroll`].
     preroll: f64,
+    /// See [`Cue::looped`].
+    looped: Option<f64>,
     known: Option<TrackBeats>,
     /// How long the fade takes.
     fade: f64,
@@ -1145,27 +1150,33 @@ impl<D: Deck> DjEngine<D> {
             } else {
                 Some(0.0)
             };
-            // On a bar start, when its bars are known: a matched mix lets
-            // it go on the outgoing track's bar.
-            let wanted = match cue.shape.filter(Shape::is_steady) {
-                Some(shape) if snap_bars && !cue.first => wanted.map(|at| shape.bar_from(at)),
-                _ => wanted,
+            // On a bar start, when its bars are known, and over its intro,
+            // never on its drop (see `Shape::mix_in`): a matched mix lets it
+            // go on the outgoing track's bar.
+            let (wanted, looped) = match cue.shape.filter(Shape::is_steady) {
+                Some(shape) if snap_bars && !cue.first => match wanted.map(|at| shape.mix_in(at)) {
+                    Some((at, looped)) => (Some(at), looped),
+                    None => (None, None),
+                },
+                _ => (wanted, None),
             };
             // A matched mix starts it a bar early, unheard (as much of one
-            // as the track has before its cue).
+            // as the track has before its cue; a loop starts on the cue).
             let preroll = match (wanted, cue.shape.filter(Shape::is_steady)) {
-                (Some(at), Some(shape)) if snap_bars && !cue.first => {
+                (Some(at), Some(shape)) if snap_bars && !cue.first && looped.is_none() => {
                     ((at - 0.02) / shape.beat()).floor().clamp(0.0, PREROLL_BEATS) * shape.beat()
                 }
                 _ => 0.0,
             };
             cue.waiting_entry = wanted.is_none();
             if let Some(at) = wanted
-                && ((at - cue.start).abs() > 0.05 || (preroll - cue.preroll).abs() > 0.05)
+                && ((at - cue.start).abs() > 0.05 || (preroll - cue.preroll).abs() > 0.05 || looped != cue.looped)
             {
+                self.decks[other].set_loop(looped);
                 self.decks[other].seek(at - preroll);
                 cue.start = at;
                 cue.preroll = preroll;
+                cue.looped = looped;
                 cue.seeking = Some(now);
             }
             if let Some(since) = cue.seeking {
@@ -1419,6 +1430,7 @@ impl<D: Deck> DjEngine<D> {
             uri,
             start: cue.start,
             preroll: cue.preroll,
+            looped: cue.looped,
             known: cue.known,
             fade,
             stage: Stage::Waiting { since: now },
@@ -1838,6 +1850,7 @@ impl<D: Deck> DjEngine<D> {
         self.decks[other].pause();
         self.decks[other].set_rate(1.0);
         self.set_gain(other, 0.0);
+        self.decks[other].set_loop(mix.looped);
         self.decks[other].seek(mix.start - mix.preroll);
         self.bass_home();
         self.unwind(None);
@@ -1852,6 +1865,7 @@ impl<D: Deck> DjEngine<D> {
             loaded_at: Some(now),
             start: mix.start,
             preroll: mix.preroll,
+            looped: mix.looped,
             seeking: Some(now),
             waiting_entry: false,
             beats_ask: None,
@@ -2593,6 +2607,10 @@ mod tests {
         loads: Vec<String>,
         stops: u32,
         bass: f64,
+        /// A loop asked for, where it starts, and whether it has been played.
+        looped: Option<f64>,
+        loop_from: Option<f64>,
+        loop_done: bool,
     }
 
     #[derive(Clone)]
@@ -2618,6 +2636,9 @@ mod tests {
                     loads: Vec::new(),
                     stops: 0,
                     bass: 0.0,
+                    looped: None,
+                    loop_from: None,
+                    loop_done: false,
                 })),
                 world,
             }
@@ -2644,6 +2665,13 @@ mod tests {
                 }
             } else if d.state == DeckState::Playing {
                 d.position += dt * d.rate;
+                // (Twice through the loop: the place goes back once.)
+                if let (Some(from), Some(length), false) = (d.loop_from, d.looped, d.loop_done)
+                    && d.position >= from + length
+                {
+                    d.position -= length;
+                    d.loop_done = true;
+                }
                 if let Some(length) = d.duration
                     && d.position >= length
                 {
@@ -2667,6 +2695,7 @@ mod tests {
             d.loading = Some(load_time);
             d.loads.push(uri.to_owned());
             d.bass = 0.0;
+            (d.looped, d.loop_from, d.loop_done) = (None, None, false);
         }
         fn play(&mut self) {
             let mut d = self.inner.lock().unwrap();
@@ -2690,7 +2719,18 @@ mod tests {
             d.stops += 1;
         }
         fn seek(&mut self, seconds: f64) {
-            self.inner.lock().unwrap().position = seconds;
+            let mut d = self.inner.lock().unwrap();
+            if d.loop_done || d.loop_from.is_some_and(|from| d.position > from) {
+                d.looped = None;
+            }
+            d.loop_from = d.looped.map(|_| seconds);
+            d.loop_done = false;
+            d.position = seconds;
+        }
+        fn set_loop(&mut self, seconds: Option<f64>) {
+            let mut d = self.inner.lock().unwrap();
+            d.looped = seconds;
+            d.loop_done = false;
         }
         fn set_gain(&mut self, gain: f64) {
             self.inner.lock().unwrap().gain = gain;
@@ -4235,7 +4275,7 @@ mod tests {
     // ---- Mixes by bars and phrases ----
 
     fn shape(bpm: f64, downbeat: f64, steady: f64) -> Shape {
-        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, steady, outro: None }
+        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, steady, outro: None, drop: None }
     }
 
     /// `matched_rig`, with whole analyses of a (120 BPM, bars from 0.5 s) and
@@ -4338,13 +4378,14 @@ mod tests {
         {
             let mut script = rig.script();
             let mut beats = TrackBeats::new(Some(grid(124.0, 0.1)), 45.0);
-            beats.entry = Some(Entry { start: 8.0, grid: None, found: EntryFound::Later { beats_in: None } });
+            beats.entry = Some(Entry { start: 20.0, grid: None, found: EntryFound::Later { beats_in: None } });
             script.beats.insert("b".to_owned(), beats);
         }
         rig.warm_and_seek(150.0);
         until_b_plays(&mut rig, 60.0);
         let bar_in: f64 = 4.0 * 60.0 / 124.0;
-        let cue = 0.3 + (((8.0 - 0.3) / bar_in).ceil()) * bar_in;
+        // (Its drums come in at 20 s: it comes in eight bars before.)
+        let cue = 0.3 + (((20.0 - 0.3) / bar_in).ceil() - 8.0) * bar_in;
         assert!(close(rig.position_of("b"), cue - bar_in, 0.03), "a bar before its cue: {}", rig.position_of("b"));
         // The deck lands 20 ms late, as a sound server's block makes it.
         rig.deck_of("b").unwrap().inner.lock().unwrap().position -= 0.02;
@@ -4359,6 +4400,44 @@ mod tests {
         rig.run(0.5);
         assert!(rig.gain_of("b") > 0.0, "then the fade");
         assert!(close(rig.rate_of("b"), 120.0 / 124.0, 1e-9), "at its matched rate again");
+    }
+
+    #[test]
+    fn a_track_comes_in_over_its_intro_never_on_its_drop() {
+        // 120 BPM: a bar is 2 s, bars from 0.5 s.
+        let with_drop = |drop: f64| Shape { drop: Some(drop), ..shape(120.0, 0.5, 0.3) };
+        // A long intro: from its entry, on a four-bar line counted back from the drop.
+        assert_eq!(with_drop(64.5).mix_in(0.0), (64.5 - 32.0 * 2.0, None));
+        assert_eq!(with_drop(64.5).mix_in(10.0), (64.5 - 24.0 * 2.0, None));
+        // Its drums come in on the drop (or after it): eight bars before it.
+        assert_eq!(with_drop(40.5).mix_in(40.5), (40.5 - 16.0, None));
+        assert_eq!(with_drop(40.5).mix_in(46.0), (40.5 - 16.0, None));
+        // Six bars of intro: four bars before the drop, twice.
+        assert_eq!(with_drop(12.5).mix_in(0.0), (12.5 - 8.0, Some(8.0)));
+        // From the first bar in full: its first four bars, twice.
+        assert_eq!(with_drop(0.5).mix_in(0.0), (0.5, Some(8.0)));
+        // No drop found: from its start when its drums are in there...
+        assert_eq!(shape(120.0, 0.5, 0.3).mix_in(0.0), (0.5, None));
+        // ...and where they come in later, that is kept clear of like a drop.
+        assert_eq!(shape(120.0, 0.5, 0.3).mix_in(20.0), (20.5 - 16.0, None));
+        assert_eq!(shape(120.0, 0.5, 0.3).mix_in(7.0), (0.5, Some(8.0)));
+    }
+
+    #[test]
+    fn a_short_intro_is_played_twice_and_the_drop_lands_eight_bars_in() {
+        let mut rig = phrase_rig(0.3);
+        rig.cmd(Command::SetStartOnBeat(true));
+        // b (124 BPM, bars from 0.3 s): its drop five bars in.
+        let bar_in: f64 = 4.0 * 60.0 / 124.0;
+        let drop = 0.3 + 5.0 * bar_in;
+        rig.script().shapes.insert("b".to_owned(), Shape { drop: Some(drop), ..shape(124.0, 0.3, 0.3) });
+        rig.warm_and_seek(150.0);
+        until_b_plays(&mut rig, 60.0);
+        let cue = drop - 4.0 * bar_in;
+        assert!(close(rig.position_of("b"), cue, 0.03), "on its cue: {}", rig.position_of("b"));
+        // Eight bars at a's tempo (2 s a bar), then b is at its drop.
+        rig.run(16.0);
+        assert!(close(rig.position_of("b"), drop, 0.1), "at its drop (not four bars past it): {}", rig.position_of("b"));
     }
 
     #[test]
