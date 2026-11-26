@@ -572,6 +572,8 @@ enum Command {
     Bass(f64),
     /// The filter chain, with this loop (seconds) or none.
     Loop(Option<f64>),
+    /// The high-pass sweep: its frequency, or none (and whether that changes).
+    Filter(Option<f64>, bool),
 }
 
 /// See the module's documentation.
@@ -586,6 +588,7 @@ pub struct MpvDeck {
     looped: Option<f64>,
     loop_from: Option<f64>,
     loop_played: bool,
+    filter: Option<f64>,
 }
 
 /// Each deck's filter chain. scaletempo2 with a 10 ms window: with its
@@ -597,7 +600,7 @@ pub struct MpvDeck {
 /// exactly the input (measured flat to 0.01 dB on noise); muted, it takes 47 dB
 /// off below 80 Hz and 25 dB at 80 to 150 Hz, and almost nothing above
 /// 400 Hz (a -24 dB shelf took 22 dB off the sub-bass and 2 to 7 dB of the mids).
-const BASS_FILTER: &str = "scaletempo2=window-size=10:search-interval=15,@kqbass:lavfi=[acrossover=split=250:order=4th[lo][hi];[lo]volume@kqlow=1[low];[low][hi]amix=inputs=2:normalize=0]";
+const BASS_FILTER: &str = "scaletempo2=window-size=10:search-interval=15,@kqbass:lavfi=[acrossover=split=250:order=4th[lo][hi];[lo]volume@kqlow=1[low];[low][hi]amix=inputs=2:normalize=0,highpass@kqhp=f=20:mix=0]";
 
 /// The filter chain with a loop of `seconds` in front: the audio from where
 /// it was last sought to is played twice (aloop counts from the graph's first
@@ -684,6 +687,7 @@ impl MpvDeck {
             looped: None,
             loop_from: None,
             loop_played: false,
+            filter: None,
         })
     }
 
@@ -710,6 +714,10 @@ impl Deck for MpvDeck {
             self.send(Command::Loop(None));
         }
         (self.looped, self.loop_from, self.loop_played) = (None, None, false);
+        // (A new file plays through the chain as it is: unfiltered.)
+        if self.filter.take().is_some() {
+            self.send(Command::Filter(None, true));
+        }
         if self.bass != 0.0 {
             self.bass = 0.0;
             self.send(Command::Bass(0.0));
@@ -806,9 +814,12 @@ impl Deck for MpvDeck {
         if self.looped.is_some() || self.loop_from.is_some() {
             self.loop_from = self.looped.map(|_| seconds);
             self.send(Command::Loop(self.looped));
-            // (A new chain starts with its bass in.)
+            // (A new chain starts with its bass in and unfiltered.)
             if self.bass != 0.0 {
                 self.send(Command::Bass(self.bass));
+            }
+            if self.filter.is_some() {
+                self.send(Command::Filter(self.filter, true));
             }
         }
         let now = self.inner.now();
@@ -853,6 +864,21 @@ impl Deck for MpvDeck {
         if rate != self.rate {
             self.rate = rate;
             self.send(Command::Rate(rate));
+        }
+    }
+
+    fn set_filter(&mut self, hz: Option<f64>) {
+        let hz = hz.filter(|hz| hz.is_finite() && *hz > 0.0);
+        // (Steps of 2 % are enough for a sweep.)
+        let moved = match (self.filter, hz) {
+            (Some(was), Some(now)) => (now / was - 1.0).abs() >= 0.02,
+            (None, None) => false,
+            _ => true,
+        };
+        if moved {
+            let toggled = self.filter.is_some() != hz.is_some();
+            self.filter = hz;
+            self.send(Command::Filter(hz, toggled));
         }
     }
 
@@ -1046,6 +1072,17 @@ impl Worker {
             }
             Command::Gain(gain) => self.mpv.set_double(c"volume", volume_for(gain)),
             Command::Rate(rate) => self.set_rate(rate),
+            Command::Filter(hz, toggled) => {
+                if let Some(hz) = hz
+                    && let Ok(hz) = CString::new(format!("{hz:.1}"))
+                {
+                    self.mpv.command(&[c"af-command", c"kqbass", c"f", &hz, c"highpass"]);
+                }
+                if toggled {
+                    let mix = if hz.is_some() { c"1" } else { c"0" };
+                    self.mpv.command(&[c"af-command", c"kqbass", c"mix", mix, c"highpass"]);
+                }
+            }
             Command::Loop(seconds) => {
                 let chain = seconds.map_or_else(|| BASS_FILTER.to_owned(), loop_filter);
                 if let Ok(chain) = CString::new(chain) {

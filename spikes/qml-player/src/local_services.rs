@@ -2,6 +2,8 @@
 //! (the one `dev/fixtures.sh` prints) makes the real engine play those three
 //! synthetic tracks, whatever it is asked to start. Decks, mixing and beat
 //! reading are the real ones; only the track list and the stream come from disk.
+//! A folder with an `order.txt` (one `<id>.webm` a line, as `dev/mixes.sh`
+//! keeps) plays those files instead, in that order.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
@@ -24,6 +26,15 @@ pub struct LocalServices {
     pub real: CoreServices,
 }
 
+impl LocalServices {
+    /// The folder's own list (`order.txt`), if it has one.
+    fn listed(&self) -> Option<Vec<String>> {
+        let text = std::fs::read_to_string(self.folder.join("order.txt")).ok()?;
+        let files: Vec<String> = text.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect();
+        (!files.is_empty()).then_some(files)
+    }
+}
+
 fn track(id: &str, title: &str) -> Track {
     Track {
         id: id.to_owned(),
@@ -39,8 +50,18 @@ fn track(id: &str, title: &str) -> Track {
 
 impl Services for LocalServices {
     fn start(&self, seed: DjSeed) -> Receiver<Result<DjSession, String>> {
+        let tracks = match self.listed() {
+            Some(files) => files
+                .iter()
+                .map(|file| {
+                    let id: String = file.chars().take(11).collect();
+                    track(&id, &id)
+                })
+                .collect(),
+            None => TRACKS.iter().cycle().take(12).map(|(id, title, _)| track(id, title)).collect(),
+        };
         let page = RadioPage {
-            tracks: TRACKS.iter().cycle().take(12).map(|(id, title, _)| track(id, title)).collect(),
+            tracks,
             continuation: None,
             source: RadioSource::Music,
             personal: false,
@@ -57,7 +78,8 @@ impl Services for LocalServices {
     }
 
     fn prepare(&self, video_id: &str) -> Receiver<Result<String, String>> {
-        let file = TRACKS.iter().find(|t| t.0 == video_id).map_or(TRACKS[2].2, |t| t.2);
+        let listed = self.listed().and_then(|files| files.into_iter().find(|file| file.starts_with(video_id)));
+        let file = listed.unwrap_or_else(|| TRACKS.iter().find(|t| t.0 == video_id).map_or(TRACKS[2].2, |t| t.2).to_owned());
         let (send, receive) = channel();
         let path = self.folder.join(file);
         // (Read in full, as a downloaded track is: bars and phrases.)

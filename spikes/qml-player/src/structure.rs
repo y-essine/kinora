@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::waveform::{Bin, PER_SECOND};
 
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 const BEATS_PER_BAR: usize = 4;
 /// Less than this share of the track known: it is not analysed.
 const KNOWN_SHARE: f64 = 0.9;
@@ -114,13 +114,18 @@ pub struct Structure {
     /// `None`: too even to tell.
     #[serde(default)]
     pub drop: Option<f64>,
+    /// Where the track last falls from full to less (its outro or its last
+    /// breakdown), on a four-bar line: where a mix wants the next track's drop.
+    /// `None`: full to its end, or too even to tell.
+    #[serde(default)]
+    pub exit: Option<f64>,
 }
 
 impl Structure {
     /// Kept for a track that has no structure to find, so that it is not
     /// read again: no tempo, nothing steady.
     pub fn none() -> Self {
-        Self { version: VERSION, bpm: 0.0, downbeat: 0.0, bars_sure: false, phrase_bars: 0, sections: Vec::new(), steady: 0.0, drop: None }
+        Self { version: VERSION, bpm: 0.0, downbeat: 0.0, bars_sure: false, phrase_bars: 0, sections: Vec::new(), steady: 0.0, drop: None, exit: None }
     }
 
     /// Seconds from one beat to the next.
@@ -387,6 +392,7 @@ pub fn analyse_with(bins: &[Bin], grid: &BeatGrid, accents: Option<&Accents>) ->
         sections: sections(&bars, &cuts, duration),
         steady,
         drop: first_drop(&bars, phrase_start).map(|bar| bars[bar].at),
+        exit: last_fall(&bars, phrase_start).map(|bar| bars[bar].at),
     })
 }
 
@@ -399,9 +405,41 @@ const DROP_LOW: f64 = 0.85;
 const DROP_SPAN: usize = 8;
 const DROP_BEFORE: f64 = 0.85;
 const DROP_BASS_BEFORE: f64 = 0.8;
+/// What counts as full before the track's last fall.
+const EXIT_FULL: f64 = 0.85;
+const EXIT_LOW: f64 = 0.75;
 /// A track whose quietest four bars are this close to its loud level is even
 /// throughout: it has no drop to keep clear of.
 const DROP_EVEN: f64 = 0.85;
+
+/// The bar where the track last falls from full: on a four-bar line of its
+/// phrases, the [`DROP_SPAN`] bars before full (as for a drop), the four from
+/// there clearly less (quieter, or without their bass) and none of the rest
+/// full again. Looked for in its last half.
+fn last_fall(bars: &[Bar], phrase_start: usize) -> Option<usize> {
+    if bars.len() < DROP_SPAN * 2 {
+        return None;
+    }
+    let energies: Vec<f64> = bars.iter().map(|bar| bar.level.energy()).collect();
+    let mean = |from: usize, to: usize| energies[from..to].iter().sum::<f64>() / (to - from).max(1) as f64;
+    let loud = top_share(energies.clone(), 0.9).max(1e-9);
+    let bass = top_share(bars.iter().map(|bar| bar.level.low).collect(), 0.9).max(1e-6);
+    let low = |from: usize, to: usize| bars[from..to].iter().map(|bar| bar.level.low / bass).sum::<f64>() / (to - from).max(1) as f64;
+    // (A last drop or chorus is often a little under the track's loudest.)
+    let full = |from: usize, to: usize| mean(from, to) >= loud * EXIT_FULL && low(from, to) >= EXIT_LOW;
+    let first = phrase_start % 4;
+    let mut at = first + (bars.len().saturating_sub(4) - first) / 4 * 4;
+    while at >= bars.len() / 2 && at >= DROP_SPAN {
+        let next = (at + 4).min(bars.len());
+        let falls = mean(at, next) <= mean(at - 4, at) * DROP_BEFORE || low(at, next) <= low(at - 4, at) * DROP_BASS_BEFORE;
+        let stays_down = (at..bars.len().saturating_sub(DROP_SPAN - 1)).step_by(4).all(|from| !full(from, from + DROP_SPAN));
+        if full(at - DROP_SPAN, at) && falls && stays_down {
+            return Some(at);
+        }
+        at -= 4;
+    }
+    None
+}
 
 /// The bar where the track first gets going in full: on a four-bar line of
 /// its phrases, the next [`DROP_SPAN`] bars loud and with their bass, after

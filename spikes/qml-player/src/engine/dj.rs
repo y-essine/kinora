@@ -42,7 +42,7 @@ use kinora_core::dj::{
 
 use super::api::{
     self, BeatView, Command, Deck, DeckEvent, DeckRole, DeckState, DeckView, DjDriver, FADE_BAR_CHOICES,
-    GridFrom, Phase, Services, Shape, Snapshot, SyncView, TrackView, bars_for_plain, plain_fade_for,
+    GridFrom, MIX_IN_BARS, Phase, Services, Shape, Snapshot, SyncView, TrackView, bars_for_plain, plain_fade_for,
 };
 
 /// The next track is got ready once the current one has been on for this long.
@@ -146,6 +146,13 @@ const BASS_CUT: f64 = -48.0;
 const BASS_SWAP_SHORTEST: f64 = 4.0;
 /// The swap takes this long at most (a beat, when the beat is known).
 const BASS_RAMP: f64 = 0.25;
+/// A track taken out by filter (asked for by hand, or full to its end): a
+/// high-pass rising from here to here over the second half of the fade.
+const FILTER_FROM: f64 = 30.0;
+const FILTER_TO: f64 = 1500.0;
+/// A track's last fall (its outro) is where a mix ends only from this share
+/// of the track on: an earlier one is a breakdown with more to come.
+const EXIT_SHARE: f64 = 0.7;
 /// A track's whole analysis is looked for this often until it is there.
 const SHAPE_EVERY: f64 = 1.0;
 
@@ -249,6 +256,9 @@ struct Cue {
     preroll: f64,
     /// It plays this much from [`Self::start`] twice (a short intro).
     looped: Option<f64>,
+    /// Bars from its cue (loop included) to its drop: the fade, so that the
+    /// drop lands where the outgoing track ends its part.
+    lead: Option<f64>,
     /// Told to go to [`Self::start`], at this time.
     seeking: Option<f64>,
     /// Waiting to hear where its entry is.
@@ -265,7 +275,7 @@ struct Cue {
     shape_seen: f64,
     /// Asked for by hand, mixed by bars: where in the outgoing track the mix
     /// goes (the next four-bar line) and its fade, once worked out.
-    on_line: Option<(f64, f64)>,
+    on_line: Option<Plan>,
 }
 
 impl Cue {
@@ -288,6 +298,7 @@ impl Cue {
             start: 0.0,
             preroll: 0.0,
             looped: None,
+            lead: None,
             seeking: None,
             waiting_entry: false,
             beats_ask: None,
@@ -348,6 +359,15 @@ enum Stage {
     Held { due: f64, reheld: u8 },
     /// Both play, on the curve.
     Running { began: f64 },
+}
+
+/// A mix by bars: where in the outgoing track it starts, how long its fade
+/// takes (heard), and whether the outgoing track is filtered out.
+#[derive(Clone, Copy, Debug)]
+struct Plan {
+    at: f64,
+    fade: f64,
+    filter_out: bool,
 }
 
 /// A nudge under way.
@@ -462,6 +482,8 @@ struct Mix {
     preroll: f64,
     /// See [`Cue::looped`].
     looped: Option<f64>,
+    /// The outgoing track is taken out by a rising high-pass.
+    filter_out: bool,
     known: Option<TrackBeats>,
     /// How long the fade takes.
     fade: f64,
@@ -650,6 +672,9 @@ impl<D: Deck> DjEngine<D> {
     fn bass_home(&mut self) {
         self.set_bass(0, 0.0);
         self.set_bass(1, 0.0);
+        // (And any filter off.)
+        self.decks[0].set_filter(None);
+        self.decks[1].set_filter(None);
     }
 
     /// Asks for the whole analysis of the heard and the next track until it
@@ -707,7 +732,7 @@ impl<D: Deck> DjEngine<D> {
         self.steady_pair(cue.shape).map_or(0.0, |(out, inn, _)| cue.preroll / inn.beat() * out.beat())
     }
 
-    fn line_plan(&self) -> Option<(f64, f64)> {
+    fn line_plan(&self) -> Option<Plan> {
         if !self.match_beats || self.decks[self.live].state() != DeckState::Playing {
             return None;
         }
@@ -722,33 +747,54 @@ impl<D: Deck> DjEngine<D> {
         if at < earliest {
             at += 4.0 * bar;
         }
-        let mut fade = self.fade_by_bars(bar, rate)?;
+        let mut fade = self.lead_fade(bar, rate)?;
         if at + fade > length - END_MARGIN {
             fade = 4.0 * bar;
         }
-        (at + fade <= length - END_MARGIN).then_some((at, fade / rate))
+        // (Asked for at any moment, likely in the middle of a part: the
+        // outgoing track is filtered out.)
+        (at + fade <= length - END_MARGIN).then_some(Plan { at, fade: fade / rate, filter_out: true })
+    }
+
+    /// The fade by bars, of the outgoing track's own seconds: as many bars
+    /// as the cue takes to reach its drop (which then lands as the fade
+    /// ends), else as set. `None`: set to cuts.
+    fn lead_fade(&self, bar: f64, rate: f64) -> Option<f64> {
+        let set = self.fade_by_bars(bar, rate)?;
+        Some(self.cue.as_ref().and_then(|cue| cue.lead).map_or(set, |lead| lead * bar))
     }
 
     /// Where (in the outgoing track) and for how long (heard) a matched mix
     /// goes, by bars: a fade of 4, 8 or 16 bars that ends just before the
     /// track does, starting on a phrase when one is near, else on a four-bar
     /// line. `None`: no such plan, or too late for one.
-    fn phrase_plan(&self, position: f64, length: f64) -> Option<(f64, f64)> {
+    fn phrase_plan(&self, position: f64, length: f64) -> Option<Plan> {
         let cue = self.cue.as_ref()?;
         let (out, _, _) = self.steady_pair(cue.shape)?;
         let rate = self.heard.as_ref().map_or(1.0, |heard| heard.rate);
         let bar = out.bar();
-        let fade = self.fade_by_bars(bar, rate)?;
-        let latest = length - END_MARGIN - fade;
-        let four = out.bars_before(latest, 4);
-        let start = if out.phrase_bars >= 4 {
-            let phrase = out.bars_before(latest, out.phrase_bars);
-            if latest - phrase <= PHRASE_REACH * bar { phrase } else { four }
-        } else {
-            four
+        let fade = self.lead_fade(bar, rate)?;
+        // The fade ends where the outgoing track falls into its outro (the
+        // incoming drop takes over there), else on its last phrase (or
+        // four-bar line) before its end, filtered out.
+        let latest = length - END_MARGIN;
+        let exit = out.exit.filter(|exit| *exit <= latest && *exit >= length * EXIT_SHARE);
+        let last = {
+            let four = out.bars_before(latest, 4);
+            if out.phrase_bars >= 4 {
+                let phrase = out.bars_before(latest, out.phrase_bars);
+                if latest - phrase <= PHRASE_REACH * bar { phrase } else { four }
+            } else {
+                four
+            }
         };
-        // (Still ahead: the mix is set going [`PHRASE_LEAD`] before it.)
-        (start > position + 0.1 * rate && start > 0.0).then_some((start, fade / rate))
+        // (Still ahead, with the time to get ready.)
+        let ahead = position + 0.1 * rate + self.preroll_out();
+        [exit.map(|exit| (exit, false)), Some((last, true))]
+            .into_iter()
+            .flatten()
+            .map(|(end, filter_out)| Plan { at: end - fade, fade: fade / rate, filter_out })
+            .find(|plan| plan.at > ahead && plan.at > 0.0)
     }
 
     /// The bass lines during a fade: the incoming one is down until the swap,
@@ -764,6 +810,21 @@ impl<D: Deck> DjEngine<D> {
         let (live, other) = (self.live, self.other());
         self.set_bass(other, BASS_CUT * (1.0 - done));
         self.set_bass(live, BASS_CUT * done);
+    }
+
+    /// A track taken out by filter: over the second half of the fade, a
+    /// high-pass rises (evenly in pitch) from [`FILTER_FROM`] to [`FILTER_TO`].
+    fn step_filter(&mut self, now: f64) {
+        let Some(mix) = self.mix.as_ref().filter(|mix| mix.filter_out) else {
+            return;
+        };
+        let Stage::Running { began } = mix.stage else {
+            return;
+        };
+        let done = progress(now, began, mix.fade);
+        let hz = (done > 0.5).then(|| FILTER_FROM * (FILTER_TO / FILTER_FROM).powf((done - 0.5) * 2.0));
+        let live = self.live;
+        self.decks[live].set_filter(hz);
     }
 
     fn set_gain(&mut self, deck: usize, gain: f64) {
@@ -1048,6 +1109,8 @@ impl<D: Deck> DjEngine<D> {
         let want_beats = self.match_beats || want_entry;
         let tail_busy = self.tail.is_some();
         let snap_bars = self.match_beats;
+        // (Eight bars before the drop, or sixteen for a long fade.)
+        let want_bars = self.fade_bars.filter(|bars| *bars > 0).map_or(MIX_IN_BARS, |bars| f64::from(bars).max(MIX_IN_BARS));
         let Some(cue) = self.cue.as_mut() else {
             return Ok(());
         };
@@ -1153,13 +1216,14 @@ impl<D: Deck> DjEngine<D> {
             // On a bar start, when its bars are known, and over its intro,
             // never on its drop (see `Shape::mix_in`): a matched mix lets it
             // go on the outgoing track's bar.
-            let (wanted, looped) = match cue.shape.filter(Shape::is_steady) {
-                Some(shape) if snap_bars && !cue.first => match wanted.map(|at| shape.mix_in(at)) {
-                    Some((at, looped)) => (Some(at), looped),
-                    None => (None, None),
+            let (wanted, looped, lead) = match cue.shape.filter(Shape::is_steady) {
+                Some(shape) if snap_bars && !cue.first => match wanted.map(|at| shape.mix_in(at, want_bars)) {
+                    Some((at, looped, lead)) => (Some(at), looped, lead),
+                    None => (None, None, None),
                 },
-                _ => (wanted, None),
+                _ => (wanted, None, None),
             };
+            cue.lead = lead;
             // A matched mix starts it a bar early, unheard (as much of one
             // as the track has before its cue; a loop starts on the cue).
             let preroll = match (wanted, cue.shape.filter(Shape::is_steady)) {
@@ -1410,7 +1474,7 @@ impl<D: Deck> DjEngine<D> {
     }
 
     /// The cue fades in over `fade` seconds; the session has moved on to it.
-    fn begin_mix(&mut self, fade: f64, now: f64) {
+    fn begin_mix(&mut self, fade: f64, filter_out: bool, now: f64) {
         let Some(mut cue) = self.cue.take() else {
             return;
         };
@@ -1431,6 +1495,7 @@ impl<D: Deck> DjEngine<D> {
             start: cue.start,
             preroll: cue.preroll,
             looped: cue.looped,
+            filter_out,
             known: cue.known,
             fade,
             stage: Stage::Waiting { since: now },
@@ -1468,6 +1533,10 @@ impl<D: Deck> DjEngine<D> {
         };
         let preroll = unheard / mix.rate.max(0.01);
         let began = now + preroll;
+        // (A bar of the cue itself unheard: the fade still ends where it was
+        // planned to, on the incoming drop.)
+        let in_cue = (unheard - mix.preroll).max(0.0) / mix.rate.max(0.01);
+        mix.fade = (mix.fade - in_cue).max(0.0);
         if mix.out_gone {
             mix.fade = 0.0;
         } else if let Some(left) = left {
@@ -1624,6 +1693,7 @@ impl<D: Deck> DjEngine<D> {
                     return self.finish_mix(now);
                 }
                 self.step_bass(now);
+                self.step_filter(now);
                 self.follow(now);
             }
         }
@@ -1866,6 +1936,7 @@ impl<D: Deck> DjEngine<D> {
             start: mix.start,
             preroll: mix.preroll,
             looped: mix.looped,
+            lead: None,
             seeking: Some(now),
             waiting_entry: false,
             beats_ask: None,
@@ -2003,16 +2074,16 @@ impl<D: Deck> DjEngine<D> {
                 cue.on_line = planned;
             }
             match planned {
-                Some((at, fade)) => {
+                Some(Plan { at, fade, filter_out }) => {
                     let rate = self.heard.as_ref().map_or(1.0, |heard| heard.rate);
                     if self.decks[self.live].position() >= at - PHRASE_LEAD * rate - self.preroll_out() {
                         if let Some(mix_id) = self.cue.as_ref().map(|cue| cue.track.id.clone()) {
                             crate::timing::note(&mix_id, "mix", &format!("asked, by bars: from {at:.3} of the outgoing, a fade of {fade:.2} s"));
                         }
-                        self.begin_mix(fade, now);
+                        self.begin_mix(fade, filter_out, now);
                     }
                 }
-                None => self.begin_mix(self.crossfade, now),
+                None => self.begin_mix(self.crossfade, false, now),
             }
             return;
         }
@@ -2046,20 +2117,20 @@ impl<D: Deck> DjEngine<D> {
         // By bars and phrases, when both tracks' beats can be trusted.
         if self.match_beats
             && let Some(length) = length
-            && let Some((at, fade)) = self.phrase_plan(position, length)
+            && let Some(Plan { at, fade, filter_out }) = self.phrase_plan(position, length)
         {
             let rate = self.heard.as_ref().map_or(1.0, |heard| heard.rate);
             if usable && position >= at - PHRASE_LEAD * rate - self.preroll_out() && self.commit_cue() {
                 if let Some(mix_id) = self.cue.as_ref().map(|cue| cue.track.id.clone()) {
                     crate::timing::note(&mix_id, "mix", &format!("by bars: from {at:.3} of the outgoing, a fade of {fade:.2} s"));
                 }
-                self.begin_mix(fade, now);
+                self.begin_mix(fade, filter_out, now);
             }
             return;
         }
         self.read_tail_ahead(start.as_secs_f64(), position);
         if usable && plan.should_start(seconds(position)) && self.commit_cue() {
-            self.begin_mix(plan.fade.as_secs_f64(), now);
+            self.begin_mix(plan.fade.as_secs_f64(), false, now);
         }
     }
 
@@ -2611,6 +2682,7 @@ mod tests {
         looped: Option<f64>,
         loop_from: Option<f64>,
         loop_done: bool,
+        filter: Option<f64>,
     }
 
     #[derive(Clone)]
@@ -2639,6 +2711,7 @@ mod tests {
                     looped: None,
                     loop_from: None,
                     loop_done: false,
+                    filter: None,
                 })),
                 world,
             }
@@ -2696,6 +2769,7 @@ mod tests {
             d.loads.push(uri.to_owned());
             d.bass = 0.0;
             (d.looped, d.loop_from, d.loop_done) = (None, None, false);
+            d.filter = None;
         }
         fn play(&mut self) {
             let mut d = self.inner.lock().unwrap();
@@ -2726,6 +2800,9 @@ mod tests {
             d.loop_from = d.looped.map(|_| seconds);
             d.loop_done = false;
             d.position = seconds;
+        }
+        fn set_filter(&mut self, hz: Option<f64>) {
+            self.inner.lock().unwrap().filter = hz;
         }
         fn set_loop(&mut self, seconds: Option<f64>) {
             let mut d = self.inner.lock().unwrap();
@@ -4275,7 +4352,7 @@ mod tests {
     // ---- Mixes by bars and phrases ----
 
     fn shape(bpm: f64, downbeat: f64, steady: f64) -> Shape {
-        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, steady, outro: None, drop: None }
+        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, steady, outro: None, drop: None, exit: None }
     }
 
     /// `matched_rig`, with whole analyses of a (120 BPM, bars from 0.5 s) and
@@ -4325,9 +4402,9 @@ mod tests {
         assert!(rig.snap().beat.matched);
         assert!(rig.run_until(10.0, |s| s.phase == Phase::Playing));
         // (b has nothing before its first bar: that bar plays unheard, and
-        // the fade begins a bar later.)
+        // the fade is a bar shorter, to end where it was planned to.)
         let took = *rig.clock.lock().unwrap() - started;
-        assert!(close(took, 2.0 + 8.0, 0.1), "the fade took {took} s");
+        assert!(close(took, 8.0, 0.1), "the fade took {took} s");
     }
 
     #[test]
@@ -4347,7 +4424,7 @@ mod tests {
         assert!(error.abs() < 0.03, "bars {:.1} ms apart", error * 1000.0);
         let started = *rig.clock.lock().unwrap();
         assert!(rig.run_until(10.0, |s| s.phase == Phase::Playing));
-        assert!(close(*rig.clock.lock().unwrap() - started, 1.5 + 8.0, 0.1), "a bar unheard, then a fade of 4 bars");
+        assert!(close(*rig.clock.lock().unwrap() - started, 7.5, 0.1), "4 bars in all, the first unheard");
     }
 
     #[test]
@@ -4362,7 +4439,7 @@ mod tests {
         until_b_plays(&mut rig, 10.0);
         let started = *rig.clock.lock().unwrap();
         assert!(rig.run_until(20.0, |s| s.phase == Phase::Playing));
-        assert!(close(*rig.clock.lock().unwrap() - started, 2.0 + 16.0, 0.1), "a bar unheard, then a fade of 8 bars of 2 s");
+        assert!(close(*rig.clock.lock().unwrap() - started, 16.0, 0.1), "8 bars of 2 s in all, the first unheard");
         rig.cmd(Command::SetFadeBars(5));
         assert_eq!(rig.snap().fade_bars, 4, "the nearest length there is");
         rig.cmd(Command::SetFadeBars(0));
@@ -4406,21 +4483,22 @@ mod tests {
     fn a_track_comes_in_over_its_intro_never_on_its_drop() {
         // 120 BPM: a bar is 2 s, bars from 0.5 s.
         let with_drop = |drop: f64| Shape { drop: Some(drop), ..shape(120.0, 0.5, 0.3) };
-        // A long intro: from its entry, on a four-bar line counted back from the drop.
-        assert_eq!(with_drop(64.5).mix_in(0.0), (64.5 - 32.0 * 2.0, None));
-        assert_eq!(with_drop(64.5).mix_in(10.0), (64.5 - 24.0 * 2.0, None));
-        // Its drums come in on the drop (or after it): eight bars before it.
-        assert_eq!(with_drop(40.5).mix_in(40.5), (40.5 - 16.0, None));
-        assert_eq!(with_drop(40.5).mix_in(46.0), (40.5 - 16.0, None));
+        // A long intro: eight bars before the drop (sixteen for a long fade),
+        // which lands eight (sixteen) bars later.
+        assert_eq!(with_drop(64.5).mix_in(0.0, 8.0), (64.5 - 16.0, None, Some(8.0)));
+        assert_eq!(with_drop(64.5).mix_in(0.0, 16.0), (64.5 - 32.0, None, Some(16.0)));
+        // Its drums come in on the drop (or after it): eight bars before it all the same.
+        assert_eq!(with_drop(40.5).mix_in(40.5, 8.0), (40.5 - 16.0, None, Some(8.0)));
+        assert_eq!(with_drop(40.5).mix_in(46.0, 8.0), (40.5 - 16.0, None, Some(8.0)));
         // Six bars of intro: four bars before the drop, twice.
-        assert_eq!(with_drop(12.5).mix_in(0.0), (12.5 - 8.0, Some(8.0)));
+        assert_eq!(with_drop(12.5).mix_in(0.0, 8.0), (12.5 - 8.0, Some(8.0), Some(8.0)));
         // From the first bar in full: its first four bars, twice.
-        assert_eq!(with_drop(0.5).mix_in(0.0), (0.5, Some(8.0)));
+        assert_eq!(with_drop(0.5).mix_in(0.0, 8.0), (0.5, Some(8.0), Some(8.0)));
         // No drop found: from its start when its drums are in there...
-        assert_eq!(shape(120.0, 0.5, 0.3).mix_in(0.0), (0.5, None));
+        assert_eq!(shape(120.0, 0.5, 0.3).mix_in(0.0, 8.0), (0.5, None, None));
         // ...and where they come in later, that is kept clear of like a drop.
-        assert_eq!(shape(120.0, 0.5, 0.3).mix_in(20.0), (20.5 - 16.0, None));
-        assert_eq!(shape(120.0, 0.5, 0.3).mix_in(7.0), (0.5, Some(8.0)));
+        assert_eq!(shape(120.0, 0.5, 0.3).mix_in(20.0, 8.0), (20.5 - 16.0, None, Some(8.0)));
+        assert_eq!(shape(120.0, 0.5, 0.3).mix_in(7.0, 8.0), (0.5, Some(8.0), Some(8.0)));
     }
 
     #[test]
@@ -4438,6 +4516,48 @@ mod tests {
         // Eight bars at a's tempo (2 s a bar), then b is at its drop.
         rig.run(16.0);
         assert!(close(rig.position_of("b"), drop, 0.1), "at its drop (not four bars past it): {}", rig.position_of("b"));
+    }
+
+    #[test]
+    fn the_incoming_drop_lands_where_the_outgoing_track_falls_into_its_outro() {
+        let mut rig = phrase_rig(0.3);
+        rig.cmd(Command::SetStartOnBeat(true));
+        // a falls into its outro at 160.5 (of 200 s); b drops at 0.3 + 12 bars.
+        let bar_in: f64 = 4.0 * 60.0 / 124.0;
+        let drop = 0.3 + 12.0 * bar_in;
+        {
+            let mut script = rig.script();
+            script.shapes.insert("a".to_owned(), Shape { exit: Some(160.5), ..shape(120.0, 0.5, 0.3) });
+            script.shapes.insert("b".to_owned(), Shape { drop: Some(drop), ..shape(124.0, 0.3, 0.3) });
+        }
+        rig.warm_and_seek(130.0);
+        let at = until_b_plays(&mut rig, 60.0);
+        // Eight bars before the fall (144.5), and a bar before that unheard.
+        assert!(close(at, 142.5, 0.03), "started at {at}");
+        let mut filtered = false;
+        while rig.position_of("a") < 160.4 {
+            filtered |= rig.deck_of("a").unwrap().inner.lock().unwrap().filter.is_some();
+            rig.step(TICK);
+        }
+        assert!(!filtered, "into its outro: no filter");
+        // (b plays at 120/124 of its speed: where it is when a is at 160.5.)
+        let b_then = rig.position_of("b") + (160.5 - rig.position_of("a")) * 120.0 / 124.0;
+        assert!(close(b_then, drop, 0.03), "b at its drop as a falls: {b_then}");
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Playing), "the fade over there");
+    }
+
+    #[test]
+    fn a_track_full_to_its_end_is_filtered_out() {
+        let mut rig = phrase_rig(0.3);
+        rig.warm_and_seek(150.0);
+        until_b_plays(&mut rig, 60.0);
+        rig.run(3.0);
+        assert_eq!(rig.deck_of("a").unwrap().inner.lock().unwrap().filter, None, "not in the first half");
+        rig.run(4.0);
+        let hz = rig.deck_of("a").unwrap().inner.lock().unwrap().filter.expect("filtered in the second half");
+        assert!(hz > FILTER_FROM && hz < FILTER_TO, "{hz} Hz");
+        assert!(rig.run_until(3.0, |s| s.phase == Phase::Playing));
+        assert_eq!(rig.deck_of("b").unwrap().inner.lock().unwrap().filter, None, "the new track is never filtered");
     }
 
     #[test]
