@@ -216,6 +216,7 @@ impl Services for CoreServices {
             outro: found.outro(),
             drop: found.drop,
             exit: found.exit,
+            build_end: found.build_end(),
             loudness: found.loudness,
             key: found.key,
         })
