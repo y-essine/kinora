@@ -65,6 +65,11 @@ impl CoreServices {
         self.tracks.analyser.submit(video_id, path, None, true);
     }
 
+    /// [`Self::analyse_file`] for a track that only comes later: after the others.
+    pub fn analyse_ahead(&self, video_id: &str, path: &std::path::Path) {
+        self.tracks.analyser.submit(video_id, path, None, false);
+    }
+
     pub fn warm_up(&self) {
         self.tracks.warm_up();
         // The account's cookies take a couple of seconds to read from the

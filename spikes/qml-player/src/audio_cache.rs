@@ -312,6 +312,11 @@ impl AudioCache {
         }
     }
 
+    /// A song is being fetched (heard or coming up).
+    pub fn busy(&self) -> bool {
+        !self.inner().jobs.is_empty()
+    }
+
     fn busy_now(&self) -> bool {
         self.inner().jobs.values().any(|job| job.priority() == Priority::Now)
     }

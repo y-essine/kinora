@@ -3,7 +3,8 @@
 //! synthetic tracks, whatever it is asked to start. Decks, mixing and beat
 //! reading are the real ones; only the track list and the stream come from disk.
 //! A folder with an `order.txt` (one `<id>.webm` a line, as `dev/mixes.sh`
-//! keeps) plays those files instead, in that order.
+//! keeps) plays those files instead, in that order (with `KQ_LOCAL_AHEAD=1`
+//! and Match Beats: in the order the DJ finds best, see `engine::order`).
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
@@ -86,6 +87,23 @@ impl Services for LocalServices {
         self.real.analyse_file(video_id, &path);
         let _ = send.send(Ok(path.display().to_string()));
         receive
+    }
+
+    /// `KQ_LOCAL_AHEAD=1`: the tracks that come next are read ahead of time,
+    /// as downloaded ones are, so that the DJ can put them in order. Not by
+    /// default: `dev/mixes.sh` plays a folder in the order it lists.
+    fn coming(&self, _now: &[String], next: &[String]) {
+        if std::env::var_os("KQ_LOCAL_AHEAD").is_none() {
+            return;
+        }
+        let Some(files) = self.listed() else {
+            return;
+        };
+        for id in next {
+            if let Some(file) = files.iter().find(|file| file.starts_with(id.as_str())) {
+                self.real.analyse_ahead(id, &self.folder.join(file));
+            }
+        }
     }
 
     fn track_beats(&self, video_id: &str, uri: &str, entry: bool, length: Option<f64>) -> Receiver<Option<TrackBeats>> {
