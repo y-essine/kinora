@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::waveform::{Bin, PER_SECOND};
 
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 const BEATS_PER_BAR: usize = 4;
 /// Less than this share of the track known: it is not analysed.
 const KNOWN_SHARE: f64 = 0.9;
@@ -125,13 +125,22 @@ pub struct Structure {
     /// Its key, and how far it stood above the runner-up (see [`crate::key::of`]).
     #[serde(default)]
     pub key: Option<(crate::key::Key, f64)>,
+    /// How likely it is that someone sings in each bar (0 to 1; see
+    /// [`crate::vocal`]), the first of them starting at [`Self::vocal_from`].
+    /// Empty: not known.
+    #[serde(default)]
+    pub vocal: Vec<f32>,
+    /// Where the first bar of [`Self::vocal`] starts: the bars as the
+    /// analysis found them (marking bar 1 by ear moves `downbeat`, not this).
+    #[serde(default)]
+    pub vocal_from: f64,
 }
 
 impl Structure {
     /// Kept for a track that has no structure to find, so that it is not
     /// read again: no tempo, nothing steady.
     pub fn none() -> Self {
-        Self { version: VERSION, bpm: 0.0, downbeat: 0.0, bars_sure: false, phrase_bars: 0, sections: Vec::new(), steady: 0.0, drop: None, exit: None, loudness: None, key: None }
+        Self { version: VERSION, bpm: 0.0, downbeat: 0.0, bars_sure: false, phrase_bars: 0, sections: Vec::new(), steady: 0.0, drop: None, exit: None, loudness: None, key: None, vocal: Vec::new(), vocal_from: 0.0 }
     }
 
     /// Seconds from one beat to the next.
@@ -154,6 +163,36 @@ impl Structure {
     pub fn build_end(&self) -> Option<f64> {
         let (_, before) = self.sections.split_last()?;
         before.iter().rev().find(|section| matches!(section.kind, Kind::Build | Kind::Break)).map(|section| section.end)
+    }
+
+    /// Listens for singing in the track's audio (mono `pcm` at `rate`), bar
+    /// by bar on its own bars. Nothing is kept for a track without a tempo.
+    pub fn hear_vocals(&mut self, pcm: &[f32], rate: u32) {
+        if !(self.bpm.is_finite() && self.bpm > 1.0) {
+            return;
+        }
+        let Some(curve) = crate::vocal::curve(pcm, rate) else {
+            return;
+        };
+        let (bar, seconds) = (self.bar(), pcm.len() as f64 / f64::from(rate.max(1)));
+        self.vocal_from = self.downbeat.rem_euclid(bar);
+        let bars = ((seconds - self.vocal_from) / bar).floor().max(0.0) as usize;
+        self.vocal = crate::vocal::per_bar(&curve, self.vocal_from, bar, bars);
+    }
+
+    /// The stretches of the track in which someone sings (start and end, in
+    /// seconds), whole bars each.
+    pub fn sung(&self) -> Vec<(f64, f64)> {
+        let bar = self.bar();
+        let mut parts: Vec<(f64, f64)> = Vec::new();
+        for (index, _) in crate::vocal::sung(&self.vocal).into_iter().enumerate().filter(|(_, sung)| *sung) {
+            let (start, end) = (self.vocal_from + index as f64 * bar, self.vocal_from + (index + 1) as f64 * bar);
+            match parts.last_mut() {
+                Some(last) if (last.1 - start).abs() < bar / 2.0 => last.1 = end,
+                _ => parts.push((start, end)),
+            }
+        }
+        parts
     }
 }
 
@@ -408,6 +447,8 @@ pub fn analyse_with(bins: &[Bin], grid: &BeatGrid, accents: Option<&Accents>) ->
         exit: last_fall(&bars, phrase_start).map(|bar| bars[bar].at),
         loudness: None,
         key: None,
+        vocal: Vec::new(),
+        vocal_from: 0.0,
     })
 }
 
@@ -1056,6 +1097,28 @@ mod tests {
         let bins = track(120.0, 0.0, &[(64, 0.8, 0.6, 0.4)]);
         let found = analyse(&bins, &BeatGrid { bpm: 120.0, anchor: 0.0, confidence: 0.8 }).unwrap();
         assert!(found.sections.is_empty(), "{:?}", found.sections);
+    }
+
+    #[test]
+    fn the_sung_parts_are_whole_bars_in_seconds() {
+        let mut found = Structure::none();
+        (found.bpm, found.downbeat, found.vocal_from) = (120.0, 0.5, 0.5);
+        found.vocal = vec![0.1, 0.9, 0.8, 0.5, 0.2, 0.1, 0.7, 0.1];
+        assert_eq!(found.sung(), [(2.5, 8.5), (12.5, 14.5)]);
+        // Bar 1 marked elsewhere: the voice is where it was.
+        found.downbeat = 61.0;
+        assert_eq!(found.sung(), [(2.5, 8.5), (12.5, 14.5)]);
+        found.vocal.clear();
+        assert_eq!(found.sung(), []);
+        // Kept, and read again; an analysis kept before voices were listened for has none.
+        let dir = std::env::temp_dir().join(format!("kq-structure-vocal-{}", std::process::id()));
+        found.vocal = vec![0.25, 0.75];
+        store(&dir, "abcdefghijk", &found).unwrap();
+        assert_eq!(load(&dir, "abcdefghijk"), Some(found.clone()));
+        let old = serde_json::to_string(&found).unwrap().replace(",\"vocal\":[0.25,0.75]", "").replace(",\"vocal_from\":0.5", "");
+        let old: Structure = serde_json::from_str(&old).unwrap();
+        assert!(old.vocal.is_empty() && old.vocal_from == 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

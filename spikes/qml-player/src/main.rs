@@ -38,6 +38,7 @@ mod settings;
 mod marks;
 #[allow(dead_code)]
 mod structure;
+mod vocal;
 
 use std::path::PathBuf;
 use std::sync::Arc;

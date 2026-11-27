@@ -5,7 +5,7 @@
 //!
 //! Stages, in the order a track meets them: `asked`, `cached` or `resolved`,
 //! `load` (the deck was told), `loaded`, `audible` (the track is heard),
-//! `download`, `decode`, `waveform` (whole), `beats`, `sections`, `analysis`
+//! `download`, `decode`, `waveform` (whole), `beats`, `sections`, `vocals`, `analysis`
 //! (all of it). Stream links never go in a note.
 
 use std::collections::HashMap;

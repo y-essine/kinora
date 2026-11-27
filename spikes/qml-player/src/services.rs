@@ -217,6 +217,14 @@ impl Services for CoreServices {
         // What the user marked by ear goes over what the analysis guessed.
         let found = crate::marks::load(&self.marks, video_id).over(self.tracks.analyser.structure(video_id)?);
         // (Also with no tempo: its loudness still counts.)
+        // (Sung parts are kept in seconds: they stay where they are when a
+        // mark moves the bars.)
+        let sung = if found.bpm > 1.0 {
+            let bar = found.bar();
+            crate::engine::api::Sung::of(&found.sung(), found.downbeat.rem_euclid(bar), bar)
+        } else {
+            Default::default()
+        };
         (found.bpm > 0.0 || found.loudness.is_some() || found.key.is_some()).then(|| crate::engine::api::Shape {
             bpm: found.bpm,
             downbeat: found.downbeat,
@@ -229,6 +237,7 @@ impl Services for CoreServices {
             build_end: found.build_end(),
             loudness: found.loudness,
             key: found.key,
+            sung,
         })
     }
 
@@ -390,10 +399,12 @@ mod tests {
         // An analysis that guessed: bars from 0.5 s, a drop at 32.5 s, no outro.
         let mut guessed = crate::structure::Structure::none();
         (guessed.bpm, guessed.downbeat, guessed.steady, guessed.drop) = (120.0, 0.5, 0.4, Some(32.5));
+        (guessed.vocal, guessed.vocal_from) = (vec![0.1, 0.2, 0.9, 0.8, 0.1], 0.5);
         guessed.sections = vec![crate::structure::Section { start: 0.0, end: 200.0, kind: crate::structure::Kind::Groove }];
         crate::structure::store(&dir.join("structure"), "abcdefghijm", &guessed).unwrap();
         let shape = services.shape_of("abcdefghijm").expect("a shape");
         assert_eq!((shape.downbeat, shape.bars_sure, shape.drop, shape.exit), (0.5, false, Some(32.5), None));
+        assert!(!shape.sung_at(4.0) && shape.sung_at(4.6) && shape.sung_at(8.4) && !shape.sung_at(8.6), "{:?}", shape.sung);
 
         // Marked while listening: bar 1 a beat later, the drop and the outro elsewhere.
         let mut marked = Marks::default();
@@ -405,6 +416,9 @@ mod tests {
         assert_eq!((shape.downbeat, shape.bars_sure), (61.0, true));
         assert_eq!((shape.drop, shape.exit, shape.outro), (Some(49.0), Some(177.0), Some(177.0)));
         assert_eq!((shape.bpm, shape.steady), (120.0, 0.4), "the rest is the analysis's");
+        // Its sung bars (two to four as the analysis counted them, from 4.5 s)
+        // are where they were, on the bars as they are now (from 1.0 s).
+        assert!(!shape.sung_at(4.0) && shape.sung_at(5.5) && shape.sung_at(8.0) && !shape.sung_at(9.5), "{:?}", shape.sung);
 
         // The track is analysed again (a new version of the analysis found
         // other bars and another drop): the marks still win.

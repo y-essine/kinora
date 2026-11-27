@@ -11,7 +11,8 @@
 //!    where the engine looks for them ([`beats::store`]);
 //! 2. the whole waveform is kept as the Decks view keeps its own
 //!    ([`waveform::keep`]), so it opens with it, also in the next run;
-//! 3. the sections are read from the bins and kept ([`structure::store`]).
+//! 3. the sections are read from the bins, the bars in which someone sings
+//!    from the audio, and both kept ([`structure::store`]).
 //!
 //! Nothing here downloads: a song whose file is not there is the old piece
 //! decoder's business (a metered connection, or a failed download).
@@ -403,9 +404,13 @@ impl Shared {
         let mut found = found;
         found.loudness = structure::loudness(&mono, rate);
         found.key = crate::key::of(&mono, rate);
+        timing::note(&id, "sections", &format!("{:.0}ms", sections_at.elapsed().as_secs_f64() * 1e3));
+        // Where it is sung: two voices are never mixed over each other.
+        let vocals_at = Instant::now();
+        found.hear_vocals(&mono, rate);
+        timing::note(&id, "vocals", &format!("{:.0}ms", vocals_at.elapsed().as_secs_f64() * 1e3));
         let _ = structure::store(&self.dirs.structure, &id, &found);
         self.set(&id, |entry| entry.phase = Some(Phase::Done));
-        timing::note(&id, "sections", &format!("{:.0}ms", sections_at.elapsed().as_secs_f64() * 1e3));
         timing::note(&id, "analysis", &format!("{:.0}ms in all", began.elapsed().as_secs_f64() * 1e3));
         Some(())
     }
@@ -515,6 +520,17 @@ mod tests {
                     format!("{n}{l} ({} {}) margin {margin:.3}", ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"][k.tonic as usize], if k.minor { "minor" } else { "major" })
                 }),
             );
+            // How sung each bar is (in hundredths), then the sung parts in bars.
+            if let Some(found) = found.as_ref().filter(|found| !found.vocal.is_empty()) {
+                let bars: Vec<String> = found.vocal.iter().map(|bar| format!("{:.0}", bar * 100.0)).collect();
+                let parts: Vec<String> = found
+                    .sung()
+                    .iter()
+                    .map(|(start, end)| format!("{:.0}-{:.0}", (start - found.vocal_from) / bar, (end - found.vocal_from) / bar))
+                    .collect();
+                println!("{id}   vocal from {:.3}: {}", found.vocal_from, bars.join(" "));
+                println!("{id}   sung bars {}", if parts.is_empty() { "none".to_owned() } else { parts.join(" ") });
+            }
         }
         let _ = std::fs::remove_dir_all(&cache);
     }

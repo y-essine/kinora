@@ -21,6 +21,9 @@
 //!   ([`RAMP_MOST`]). Tempos that cannot meet swap drops where the outgoing
 //!   track's last build ends ([`SWAP_SHARE`]), else the outgoing track is
 //!   echoed out.
+//!   A blend never has both tracks singing in one bar: it is made shorter
+//!   until the voices are apart, else the outgoing voice goes first
+//!   ([`VOCAL_SHORTEST`], [`VOCAL_MIDS`]).
 //!
 //! [`DjDriver::tick`] never blocks: everything slow is a [`Services`] call
 //! whose answer is polled. An answer belongs to the request that holds its
@@ -246,6 +249,95 @@ fn blend_out(x: f64) -> (f64, f64, f64) {
     (ramp(x, 0.5, 1.0, 1.0, 0.0), ramp(x, 0.5, 0.9, 0.0, -10.0), ramp(x, 0.25, 0.75, 0.0, -15.0))
 }
 
+// ---- Two voices ----
+//
+// Two voices over each other is the clash a listener hears first, so a blend
+// never has both tracks singing in the same bar (see `Shape::sung`). One
+// track singing over the other's instrumental is what a blend is for: it is
+// left alone. The choices, in order:
+//
+// 1. the blend as planned, when no bar of it has both voices;
+// 2. a blend half as long, and half of that (see [`VOCAL_SHORTEST`]). It
+//    ends where the planned one would (the incoming drop still lands on the
+//    outgoing track's exit), so it starts later in both tracks: past the
+//    outgoing voice's last bars, and over less of the incoming intro;
+// 3. the blend as planned, with the outgoing voice taken out early (see
+//    [`VOCAL_MIDS`]) for the incoming one.
+
+/// The fewest bars a blend is shortened to, to keep two voices apart.
+const VOCAL_SHORTEST: f64 = 4.0;
+/// When no length keeps them apart, the outgoing track's mids (its voice) go
+/// down to this, in dB, over this first share of the fade: gone as the
+/// incoming track's own mids start to come up (see [`blend_in`]).
+const VOCAL_MIDS: f64 = -24.0;
+const VOCAL_MIDS_BY: f64 = 0.25;
+
+/// The outgoing track's mids over a fade (0 to 1) that takes its voice out early.
+fn mids_out_early(x: f64) -> f64 {
+    ramp(x, 0.0, VOCAL_MIDS_BY, 0.0, VOCAL_MIDS)
+}
+
+/// Whether both tracks sing in one of the `bars` bars a blend has them
+/// together: the outgoing one from `at`, the incoming one from `start` (its
+/// first `looped` seconds played twice).
+fn both_sing(out: &Shape, at: f64, inn: &Shape, start: f64, looped: Option<f64>, bars: f64) -> bool {
+    (0..(bars - 0.05).ceil().max(0.0) as usize).any(|bar| {
+        let middle = bar as f64 + 0.5;
+        let into = middle * inn.bar();
+        let into = looped.filter(|looped| into >= *looped).map_or(into, |looped| into - looped);
+        out.sung_at(at + middle * out.bar()) && inn.sung_at(start + into)
+    })
+}
+
+/// What keeping two voices apart needs to know of the outgoing track while
+/// the next one is got ready.
+#[derive(Clone, Copy)]
+struct VoiceRoom {
+    out: Shape,
+    /// Where its blend could end (see `DjEngine::blend_ends`), the first choice first.
+    ends: [Option<(f64, bool)>; 2],
+    /// A blend can still start after this place of it.
+    ahead: f64,
+    /// The bars a fade is set to.
+    set: f64,
+}
+
+impl VoiceRoom {
+    /// Whether a blend that brings `inn` in `bars` bars before its drop (see
+    /// [`Shape::mix_in`]; `cap`: and is no longer than them) has both tracks
+    /// singing in one bar.
+    fn clash(&self, inn: &Shape, entry: f64, bars: f64, cap: bool) -> bool {
+        let (start, looped, lead) = inn.mix_in(entry, bars);
+        let fade = lead.unwrap_or(if cap { self.set.min(bars) } else { self.set });
+        let bar = self.out.bar();
+        let at = self.ends.iter().flatten().map(|(end, _)| end - fade * bar).find(|at| *at > self.ahead && *at > 0.0);
+        at.is_some_and(|at| both_sing(&self.out, at, inn, start, looped, fade))
+    }
+
+    /// How many bars before its drop `inn` comes in: `want`, or the first
+    /// half or quarter of it (not under [`VOCAL_SHORTEST`]) that keeps the
+    /// two voices apart, and then whether the blend is cut to that. None
+    /// does: `want`. A shorter blend chosen before (`kept`) stays while it
+    /// keeps them apart: once the longer one's start is past, that one
+    /// would be looked at on another ending, and seem fine.
+    fn bars(&self, inn: &Shape, entry: f64, want: f64, kept: Option<f64>) -> (f64, Option<f64>) {
+        if let Some(kept) = kept.filter(|kept| *kept < want && !self.clash(inn, entry, *kept, true)) {
+            return (kept, Some(kept));
+        }
+        if !self.clash(inn, entry, want, false) {
+            return (want, None);
+        }
+        let mut bars = want / 2.0;
+        while bars >= VOCAL_SHORTEST {
+            if !self.clash(inn, entry, bars, true) {
+                return (bars, Some(bars));
+            }
+            bars /= 2.0;
+        }
+        (want, None)
+    }
+}
+
 /// Keys found with less of a margin than this are left out of a mix's choices.
 pub(super) const KEY_SURE: f64 = 0.02;
 
@@ -384,6 +476,9 @@ struct Cue {
     /// Bars from its cue (loop included) to its drop: the fade, so that the
     /// drop lands where the outgoing track ends its part.
     lead: Option<f64>,
+    /// Its blend is at most this many bars: shortened, to keep its voice and
+    /// the outgoing track's apart (see [`VoiceRoom::bars`]).
+    cap: Option<f64>,
     /// Told to go to [`Self::start`], at this time.
     seeking: Option<f64>,
     /// Waiting to hear where its entry is.
@@ -424,6 +519,7 @@ impl Cue {
             preroll: 0.0,
             looped: None,
             lead: None,
+            cap: None,
             seeking: None,
             waiting_entry: false,
             beats_ask: None,
@@ -653,6 +749,9 @@ struct Mix {
     shape: Option<Shape>,
     /// When the bass lines swap, and over how long.
     swap: Option<(f64, f64)>,
+    /// Both tracks sing in the blend: the outgoing track's mids go early
+    /// (see [`VOCAL_MIDS`]).
+    mids_early: bool,
 }
 
 /// A deck fading out quickly before it is stopped.
@@ -950,7 +1049,46 @@ impl<D: Deck> DjEngine<D> {
     /// ends), else as set. `None`: set to cuts.
     fn lead_fade(&self, bar: f64, rate: f64) -> Option<f64> {
         let set = self.fade_by_bars(bar, rate)?;
-        Some(self.cue.as_ref().and_then(|cue| cue.lead).map_or(set, |lead| lead * bar))
+        let cue = self.cue.as_ref();
+        // (Shorter, when that keeps two voices apart.)
+        let set = cue.and_then(|cue| cue.cap).map_or(set, |cap| set.min(cap * bar));
+        Some(cue.and_then(|cue| cue.lead).map_or(set, |lead| lead * bar))
+    }
+
+    /// Where a blend out of `out` (`length` seconds long) can end, the first
+    /// choice first, and whether it is filtered out there: where it falls
+    /// into its outro (the incoming drop takes over there), else on its last
+    /// phrase (or four-bar line) before its end.
+    fn blend_ends(out: &Shape, length: f64) -> [Option<(f64, bool)>; 2] {
+        let bar = out.bar();
+        let latest = length - END_MARGIN;
+        let exit = out.exit.filter(|exit| *exit <= latest && *exit >= length * EXIT_SHARE);
+        let last = {
+            let four = out.bars_before(latest, 4);
+            if out.phrase_bars >= 4 {
+                let phrase = out.bars_before(latest, out.phrase_bars);
+                if latest - phrase <= PHRASE_REACH * bar { phrase } else { four }
+            } else {
+                four
+            }
+        };
+        [exit.map(|exit| (exit, false)), Some((last, true))]
+    }
+
+    /// What the next track's blend is checked against for two voices (see
+    /// [`VoiceRoom`]): only for a mix that is planned by phrases.
+    fn voice_room(&self) -> Option<VoiceRoom> {
+        let heard = self.heard.as_ref().filter(|_| self.match_beats)?;
+        let out = heard.shape.filter(Shape::is_steady).filter(|out| out.sung.any())?;
+        let deck = &self.decks[self.live];
+        let length = deck.duration()?;
+        let bar = out.bar();
+        Some(VoiceRoom {
+            out,
+            ends: Self::blend_ends(&out, length),
+            ahead: deck.position() + 0.1 * heard.rate + self.preroll_out(),
+            set: self.fade_by_bars(bar, heard.rate)? / bar,
+        })
     }
 
     /// Where (in the outgoing track) and for how long (heard) a matched mix
@@ -981,23 +1119,11 @@ impl<D: Deck> DjEngine<D> {
         };
         let bar = out.bar();
         let fade = self.lead_fade(bar, rate)?;
-        // The fade ends where the outgoing track falls into its outro (the
-        // incoming drop takes over there), else on its last phrase (or
-        // four-bar line) before its end, filtered out.
-        let latest = length - END_MARGIN;
-        let exit = out.exit.filter(|exit| *exit <= latest && *exit >= length * EXIT_SHARE);
-        let last = {
-            let four = out.bars_before(latest, 4);
-            if out.phrase_bars >= 4 {
-                let phrase = out.bars_before(latest, out.phrase_bars);
-                if latest - phrase <= PHRASE_REACH * bar { phrase } else { four }
-            } else {
-                four
-            }
-        };
+        // The fade ends where the outgoing track falls into its outro, else
+        // on its last phrase, filtered out (see [`Self::blend_ends`]).
         // (Still ahead, with the time to get ready.)
         let ahead = position + 0.1 * heard.rate + self.preroll_out();
-        [exit.map(|exit| (exit, false)), Some((last, true))]
+        Self::blend_ends(&out, length)
             .into_iter()
             .flatten()
             .map(|(end, filter_out)| Plan { at: end - fade, fade: fade / rate, filter_out, ramp: None })
@@ -1110,6 +1236,7 @@ impl<D: Deck> DjEngine<D> {
         };
         let x = progress(now, began, mix.fade);
         let ((_, in_mid, in_high), (_, out_mid, out_high)) = (blend_in(x), blend_out(x));
+        let out_mid = if mix.mids_early { out_mid.min(mids_out_early(x)) } else { out_mid };
         let (live, other) = (self.live, self.other());
         self.decks[other].set_eq(in_mid, in_high);
         self.decks[live].set_eq(out_mid, out_high);
@@ -1498,6 +1625,7 @@ impl<D: Deck> DjEngine<D> {
         let cue_key = self.cue.as_ref().and_then(|cue| cue.shape).and_then(|shape| shape.key);
         let want_bars = key_bars(set_bars, heard_key, cue_key);
         let swap_on = self.swap_plan().map(|(_, drop)| drop);
+        let voices = self.voice_room();
         let Some(cue) = self.cue.as_mut() else {
             return Ok(());
         };
@@ -1603,16 +1731,30 @@ impl<D: Deck> DjEngine<D> {
             // On a bar start, when its bars are known, and over its intro,
             // never on its drop (see `Shape::mix_in`): a matched mix lets it
             // go on the outgoing track's bar.
+            let mut cap = None;
             let (wanted, looped, lead) = match cue.shape.filter(Shape::is_steady) {
                 // (A drop swap plays it from its drop.)
                 _ if swap_on.is_some() => (swap_on, None, None),
-                Some(shape) if snap_bars && !cue.first => match wanted.map(|at| shape.mix_in(at, want_bars)) {
-                    Some((at, looped, lead)) => (Some(at), looped, lead),
+                Some(shape) if snap_bars && !cue.first => match wanted {
+                    Some(entry) => {
+                        // (Over less of its intro, when that keeps its voice
+                        // and the outgoing one apart.)
+                        let (bars, shorter) = voices.filter(|_| !cue.now).map_or((want_bars, None), |room| room.bars(&shape, entry, want_bars, cue.cap));
+                        cap = shorter;
+                        let (at, looped, lead) = shape.mix_in(entry, bars);
+                        (Some(at), looped, lead)
+                    }
                     None => (None, None, None),
                 },
                 _ => (wanted, None, None),
             };
             cue.lead = lead;
+            if cap != cue.cap {
+                if let Some(bars) = cap {
+                    crate::timing::note(&cue.track.id, "mix", &format!("both tracks sing: a blend of {bars:.0} bars keeps them apart"));
+                }
+                cue.cap = cap;
+            }
             // A matched mix starts it a bar early, unheard (as much of one
             // as the track has before its cue; a loop starts on the cue).
             // So does a swap, for the same reason.
@@ -1869,8 +2011,28 @@ impl<D: Deck> DjEngine<D> {
     }
 
     /// The cue fades in over `fade` seconds; the session has moved on to it.
-    fn begin_mix(&mut self, fade: f64, filter_out: bool, now: f64) {
+    /// `at`: where in the outgoing track its blend starts, when that was
+    /// planned (else it starts where the track is).
+    fn begin_mix(&mut self, fade: f64, filter_out: bool, at: Option<f64>, now: f64) {
+        let mids_early = self.voices_meet(fade, at);
         self.begin(fade, filter_out, None, now);
+        if let Some(mix) = self.mix.as_mut().filter(|_| mids_early) {
+            mix.mids_early = true;
+            crate::timing::note(&mix.track.id, "mix", "both tracks sing in the blend: the outgoing track's mids go early");
+        }
+    }
+
+    /// Whether the cue's voice and the outgoing track's are heard together
+    /// in a blend of `fade` seconds (heard) from `at` of the outgoing track.
+    fn voices_meet(&self, fade: f64, at: Option<f64>) -> bool {
+        let (Some(heard), Some(cue)) = (self.heard.as_ref(), self.cue.as_ref()) else {
+            return false;
+        };
+        let (Some(out), Some(inn)) = (heard.shape.filter(Shape::is_steady), cue.shape.filter(Shape::is_steady)) else {
+            return false;
+        };
+        let at = at.unwrap_or_else(|| self.decks[self.live].position());
+        both_sing(&out, at, &inn, cue.start, cue.looped, fade * heard.rate / out.bar())
     }
 
     /// The cue, waiting a bar before its drop, plays that bar unheard and
@@ -1939,6 +2101,7 @@ impl<D: Deck> DjEngine<D> {
             out_gone: false,
             shape: cue.shape,
             swap: None,
+            mids_early: false,
         });
         if plain {
             self.run_incoming(now);
@@ -2406,6 +2569,7 @@ impl<D: Deck> DjEngine<D> {
             preroll: mix.preroll,
             looped: mix.looped,
             lead: None,
+            cap: None,
             seeking: Some(now),
             waiting_entry: false,
             beats_ask: None,
@@ -2550,10 +2714,10 @@ impl<D: Deck> DjEngine<D> {
                         if let Some(mix_id) = self.cue.as_ref().map(|cue| cue.track.id.clone()) {
                             crate::timing::note(&mix_id, "mix", &format!("asked, by bars: from {at:.3} of the outgoing, a fade of {fade:.2} s"));
                         }
-                        self.begin_mix(fade, filter_out, now);
+                        self.begin_mix(fade, filter_out, Some(at), now);
                     }
                 }
-                None => self.begin_mix(self.crossfade, false, now),
+                None => self.begin_mix(self.crossfade, false, None, now),
             }
             return;
         }
@@ -2593,7 +2757,7 @@ impl<D: Deck> DjEngine<D> {
                 if let Some(mix_id) = self.cue.as_ref().map(|cue| cue.track.id.clone()) {
                     crate::timing::note(&mix_id, "mix", &format!("by bars: from {at:.3} of the outgoing, a fade of {fade:.2} s"));
                 }
-                self.begin_mix(fade, filter_out, now);
+                self.begin_mix(fade, filter_out, Some(at), now);
             }
             return;
         }
@@ -2616,7 +2780,7 @@ impl<D: Deck> DjEngine<D> {
         }
         self.read_tail_ahead(start.as_secs_f64(), position);
         if usable && plan.should_start(seconds(position)) && self.commit_cue() {
-            self.begin_mix(plan.fade.as_secs_f64(), false, now);
+            self.begin_mix(plan.fade.as_secs_f64(), false, None, now);
         }
     }
 
@@ -4883,7 +5047,7 @@ mod tests {
     // ---- Mixes by bars and phrases ----
 
     fn shape(bpm: f64, downbeat: f64, steady: f64) -> Shape {
-        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, steady, outro: None, drop: None, exit: None, build_end: None, loudness: None, key: None }
+        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, steady, outro: None, drop: None, exit: None, build_end: None, loudness: None, key: None, sung: Default::default() }
     }
 
     /// `matched_rig`, with whole analyses of a (120 BPM, bars from 0.5 s) and
@@ -5091,6 +5255,130 @@ mod tests {
         let b_then = rig.position_of("b") + (160.5 - rig.position_of("a")) * 120.0 / 124.0;
         assert!(close(b_then, drop, 0.03), "b at its drop as a falls: {b_then}");
         assert!(rig.run_until(1.0, |s| s.phase == Phase::Playing), "the fade over there");
+    }
+
+    // ---- Two voices ----
+
+    /// a (bars of 2 s from 0.5) falls into its outro at 160.5 and is sung in
+    /// `a_sung` (seconds); b drops `drop_bars` bars in and is sung in
+    /// `b_sung` (bars of its own). Fades as set to `fade_bars`; a is then
+    /// sought to `from`. Also gives b's drop.
+    fn voices_rig(a_sung: &[(f64, f64)], b_sung: &[(f64, f64)], fade_bars: Option<u32>, drop_bars: f64, from: f64) -> (Rig, f64) {
+        use super::super::api::Sung;
+        let mut rig = phrase_rig(0.3);
+        rig.cmd(Command::SetStartOnBeat(true));
+        if let Some(bars) = fade_bars {
+            rig.cmd(Command::SetFadeBars(bars));
+        }
+        let bar_in: f64 = 4.0 * 60.0 / 124.0;
+        let drop = 0.3 + drop_bars * bar_in;
+        let b_sung: Vec<(f64, f64)> = b_sung.iter().map(|(from, to)| (0.3 + from * bar_in, 0.3 + to * bar_in)).collect();
+        {
+            let mut script = rig.script();
+            script.shapes.insert("a".to_owned(), Shape { exit: Some(160.5), sung: Sung::of(a_sung, 0.5, 2.0), ..shape(120.0, 0.5, 0.3) });
+            script.shapes.insert("b".to_owned(), Shape { drop: Some(drop), sung: Sung::of(&b_sung, 0.3, bar_in), ..shape(124.0, 0.3, 0.3) });
+        }
+        rig.warm_and_seek(from);
+        (rig, drop)
+    }
+
+    /// Runs until a is at `at`; the mids of a and of b then (dB).
+    fn mids_at(rig: &mut Rig, at: f64) -> (f64, f64) {
+        while rig.position_of("a") < at {
+            rig.step(TICK);
+        }
+        let mid = |id: &str| rig.deck_of(id).unwrap().inner.lock().unwrap().eq.0;
+        (mid("a"), mid("b"))
+    }
+
+    #[test]
+    fn one_voice_over_the_other_tracks_instrumental_is_blended_as_ever() {
+        // a sings into its outro, b not at all; then b sings and a does not.
+        for (a_sung, b_sung) in [(vec![(100.5, 170.5)], vec![]), (vec![], vec![(0.0, 40.0)])] {
+            let (mut rig, drop) = voices_rig(&a_sung, &b_sung, None, 12.0, 130.0);
+            let at = until_b_plays(&mut rig, 60.0);
+            assert!(close(at, 142.5, 0.03), "eight bars before the fall, and a bar unheard: {at}");
+            // A quarter into the fade, a's mids are all there.
+            let (a_mid, b_mid) = mids_at(&mut rig, 148.5);
+            assert_eq!(a_mid, 0.0);
+            assert!(close(b_mid, -10.0, 0.5), "{b_mid}");
+            while rig.position_of("a") < 160.4 {
+                rig.step(TICK);
+            }
+            let b_then = rig.position_of("b") + (160.5 - rig.position_of("a")) * 120.0 / 124.0;
+            assert!(close(b_then, drop, 0.03), "b at its drop as a falls: {b_then}");
+        }
+    }
+
+    #[test]
+    fn a_blend_is_halved_when_that_keeps_two_voices_apart() {
+        // a sings until 152.5, b in the first four of the eight bars before
+        // its drop: over eight bars both would sing from 144.5.
+        let (mut rig, drop) = voices_rig(&[(100.5, 152.5)], &[(4.0, 8.0)], None, 12.0, 130.0);
+        let at = until_b_plays(&mut rig, 60.0);
+        assert!(close(at, 150.5, 0.03), "four bars before the fall, and a bar unheard: {at}");
+        // b came in past its own sung bars, four bars before its drop.
+        let b_from = rig.position_of("b") + (152.5 - rig.position_of("a")) * 120.0 / 124.0;
+        assert!(close(b_from, drop - 4.0 * 240.0 / 124.0, 0.03), "{b_from}");
+        // No voice is in the way: a's mids stay until the half of the fade.
+        assert_eq!(mids_at(&mut rig, 154.5).0, 0.0);
+        while rig.position_of("a") < 160.4 {
+            rig.step(TICK);
+        }
+        let b_then = rig.position_of("b") + (160.5 - rig.position_of("a")) * 120.0 / 124.0;
+        assert!(close(b_then, drop, 0.03), "b's drop still lands as a falls: {b_then}");
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Playing), "the fade over there");
+
+        // Sixteen bars set, b dropping twenty bars in: a sings until 144.5,
+        // b in the first four bars of its sixteen. Eight bars keep them apart.
+        let (mut rig, drop) = voices_rig(&[(100.5, 144.5)], &[(4.0, 8.0)], Some(16), 20.0, 100.0);
+        let at = until_b_plays(&mut rig, 60.0);
+        assert!(close(at, 142.5, 0.03), "eight bars before the fall, and a bar unheard: {at}");
+        while rig.position_of("a") < 160.4 {
+            rig.step(TICK);
+        }
+        let b_then = rig.position_of("b") + (160.5 - rig.position_of("a")) * 120.0 / 124.0;
+        assert!(close(b_then, drop, 0.03), "b's drop still lands as a falls: {b_then}");
+    }
+
+    #[test]
+    fn two_voices_no_length_keeps_apart_cost_the_outgoing_track_its_mids_early() {
+        // Both sing all the way: the blend is the one planned.
+        let (mut rig, drop) = voices_rig(&[(100.5, 170.5)], &[(0.0, 40.0)], None, 12.0, 130.0);
+        let at = until_b_plays(&mut rig, 60.0);
+        assert!(close(at, 142.5, 0.03), "eight bars before the fall, and a bar unheard: {at}");
+        // Halfway to a quarter of the fade a's mids are on their way down;
+        // at the quarter they are out, as b's start to come up.
+        let (a_mid, _) = mids_at(&mut rig, 146.5);
+        assert!(close(a_mid, VOCAL_MIDS / 2.0, 1.0), "{a_mid}");
+        let (a_mid, b_mid) = mids_at(&mut rig, 148.6);
+        assert!(close(a_mid, VOCAL_MIDS, 0.5), "{a_mid}");
+        assert!(close(b_mid, -10.0, 0.5), "{b_mid}");
+        assert!(close(mids_at(&mut rig, 158.0).0, VOCAL_MIDS, 0.5), "and stay out");
+        while rig.position_of("a") < 160.4 {
+            rig.step(TICK);
+        }
+        let b_then = rig.position_of("b") + (160.5 - rig.position_of("a")) * 120.0 / 124.0;
+        assert!(close(b_then, drop, 0.03), "b at its drop as a falls: {b_then}");
+        // The next mix starts with its mids where they belong.
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Playing));
+        assert_eq!(rig.deck_of("b").unwrap().inner.lock().unwrap().eq, (0.0, 0.0));
+    }
+
+    #[test]
+    fn two_voices_meet_only_in_a_bar_both_sing_in() {
+        use super::super::api::Sung;
+        let out = Shape { sung: Sung::of(&[(100.5, 108.5)], 0.5, 2.0), ..shape(120.0, 0.5, 0.3) };
+        let inn = Shape { sung: Sung::of(&[(8.5, 12.5)], 0.5, 2.0), ..shape(120.0, 0.5, 0.3) };
+        assert!(out.sung_at(100.6) && out.sung_at(108.4) && !out.sung_at(108.6) && !out.sung_at(99.0) && !out.sung_at(0.0));
+        // Bar for bar: the outgoing track from 100.5, the incoming from 0.5.
+        assert!(!both_sing(&out, 100.5, &inn, 0.5, None, 4.0), "the incoming voice starts as the outgoing one ends");
+        assert!(both_sing(&out, 100.5, &inn, 2.5, None, 4.0));
+        assert!(!both_sing(&out, 100.5, &inn, 0.5, None, 8.0) && both_sing(&out, 94.5, &inn, 0.5, None, 8.0));
+        // Four bars played twice from 8.5: its sung bars come twice.
+        assert!(both_sing(&out, 96.5, &inn, 8.5, Some(8.0), 8.0));
+        assert!(!both_sing(&out, 108.5, &inn, 8.5, Some(8.0), 8.0));
+        assert!(!both_sing(&shape(120.0, 0.5, 0.3), 100.5, &inn, 8.5, None, 8.0), "a track that was not listened to");
     }
 
     #[test]

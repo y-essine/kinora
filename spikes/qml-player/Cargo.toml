@@ -18,6 +18,9 @@ url = "2.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 realfft = "3.5"
+# The singing voice detector (see `src/vocal.rs`): a small ONNX model, run on the CPU.
+rten = { version = "0.24", default-features = false, features = ["onnx_format"] }
+rten-tensor = "0.24"
 
 [build-dependencies]
 cxx-qt-build = { version = "0.10", features = ["link_qt_object_files"] }

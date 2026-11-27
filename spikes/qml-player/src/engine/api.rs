@@ -205,6 +205,46 @@ pub struct Shape {
     pub loudness: Option<f64>,
     /// Its key, and how sure (see [`crate::key::of`]).
     pub key: Option<(crate::key::Key, f64)>,
+    /// The bars in which someone sings.
+    pub sung: Sung,
+}
+
+/// As many bars as [`Sung`] has room for: a quarter of an hour of house.
+const SUNG_BARS: usize = 512;
+
+/// The bars of a track in which someone sings: one bit a bar, from the
+/// track's first bar start. (Bits, so that a [`Shape`] is still copied
+/// about freely.) Nothing is said of bars past [`SUNG_BARS`], or of a track
+/// that was not listened to: no one sings there, as far as a mix knows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sung([u64; SUNG_BARS / 64]);
+
+impl Sung {
+    /// From the stretches that are sung (start and end, seconds), on bars of
+    /// `bar` seconds, the first one starting at `first`: a bar is sung when
+    /// its middle is.
+    pub fn of(parts: &[(f64, f64)], first: f64, bar: f64) -> Self {
+        let mut sung = Self::default();
+        if !(bar.is_finite() && bar > 0.0) {
+            return sung;
+        }
+        for index in 0..SUNG_BARS {
+            let middle = first + (index as f64 + 0.5) * bar;
+            if parts.iter().any(|(start, end)| (*start..*end).contains(&middle)) {
+                sung.0[index / 64] |= 1 << (index % 64);
+            }
+        }
+        sung
+    }
+
+    /// Whether bar `index` is sung.
+    pub fn bar(&self, index: usize) -> bool {
+        index < SUNG_BARS && self.0[index / 64] >> (index % 64) & 1 == 1
+    }
+
+    pub fn any(&self) -> bool {
+        self.0.iter().any(|bits| *bits != 0)
+    }
 }
 
 /// A mix brings a track in at least this many bars before its first drop
@@ -234,6 +274,13 @@ impl Shape {
     /// Its bars, as a grid of one "beat" per bar.
     pub fn bars(&self) -> BeatGrid {
         BeatGrid { bpm: self.bpm / 4.0, anchor: self.downbeat, confidence: 1.0 }
+    }
+
+    /// Whether someone sings in the bar that `at` is in.
+    pub fn sung_at(&self, at: f64) -> bool {
+        let bar = self.bar();
+        let into = (at - self.downbeat.rem_euclid(bar)) / bar;
+        bar.is_finite() && bar > 0.0 && into >= 0.0 && self.sung.bar(into as usize)
     }
 
     /// The first bar start at or after `at` (a hair before counts).
