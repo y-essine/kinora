@@ -399,6 +399,10 @@ impl Shared {
             .filter(|grid| grid.bpm.is_finite() && grid.bpm > 1.0)
             .and_then(|grid| structure::analyse_with(&bins, &grid, Some(&structure::Accents::from_pcm(&mono, rate))))
             .unwrap_or_else(structure::Structure::none);
+        // (How loud it is, for mixes at one level.)
+        let mut found = found;
+        found.loudness = structure::loudness(&mono, rate);
+        found.key = crate::key::of(&mono, rate);
         let _ = structure::store(&self.dirs.structure, &id, &found);
         self.set(&id, |entry| entry.phase = Some(Phase::Done));
         timing::note(&id, "sections", &format!("{:.0}ms", sections_at.elapsed().as_secs_f64() * 1e3));
@@ -500,11 +504,16 @@ mod tests {
             let bar = found.as_ref().map_or(f64::NAN, |f| f.bar());
             let drop = found.as_ref().and_then(|f| f.drop);
             println!(
-                "{id}   entry {:.1} | drop {} ({} bars in) | exit {}",
+                "{id}   entry {:.1} | drop {} ({} bars in) | exit {} | {:.1} LUFS | key {}",
                 known.as_ref().map_or(0.0, |k| k.entry_start()),
                 drop.map_or("none".to_owned(), |d| format!("{d:.1}")),
                 drop.zip(found.as_ref()).map_or("-".to_owned(), |(d, f)| format!("{:.0}", (d - f.downbeat.rem_euclid(bar)) / bar)),
                 found.as_ref().and_then(|f| f.exit).map_or("none".to_owned(), |e| format!("{e:.1}")),
+                found.as_ref().and_then(|f| f.loudness).unwrap_or(f64::NAN),
+                found.as_ref().and_then(|f| f.key).map_or("none".to_owned(), |(k, margin)| {
+                    let (n, l) = k.camelot();
+                    format!("{n}{l} ({} {}) margin {margin:.3}", ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"][k.tonic as usize], if k.minor { "minor" } else { "major" })
+                }),
             );
         }
         let _ = std::fs::remove_dir_all(&cache);

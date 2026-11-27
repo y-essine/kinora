@@ -574,6 +574,8 @@ enum Command {
     Chain(Option<f64>, f64),
     /// What goes into the echo and what is kept of the track itself.
     Echo(f64, f64),
+    /// The mids and highs, in dB.
+    Eq(f64, f64),
     /// The high-pass sweep: its frequency, or none (and whether that changes).
     Filter(Option<f64>, bool),
 }
@@ -595,6 +597,8 @@ pub struct MpvDeck {
     echo_beat: f64,
     chain_beat: f64,
     echo: (f64, f64),
+    /// Mids and highs (dB) as last sent.
+    eq: (f64, f64),
 }
 
 /// Each deck's filter chain. scaletempo2 with a 10 ms window: with its
@@ -612,7 +616,7 @@ pub struct MpvDeck {
 fn chain(echo: f64) -> String {
     let beat = (echo.clamp(0.2, 2.0) * 1000.0).round();
     format!(
-        "scaletempo2=window-size=10:search-interval=15,@kqbass:lavfi=[acrossover=split=250:order=4th[lo][hi];[lo]volume@kqlow=1[low];[low][hi]amix=inputs=2:normalize=0,highpass@kqhp=f=20:mix=0,asplit[dry][send];[send]volume@kqsend=0,aecho=1:1:{beat}|{}|{}:0.5|0.25|0.12[echo];[dry]volume@kqdry=1[kept];[kept][echo]amix=inputs=2:normalize=0]",
+        "scaletempo2=window-size=10:search-interval=15,@kqbass:lavfi=[acrossover=split=250 2500:order=4th[lo][mid][hi];[lo]volume@kqlow=1[low];[mid]volume@kqmid=1[mids];[hi]volume@kqhigh=1[highs];[low][mids][highs]amix=inputs=3:normalize=0,highpass@kqhp=f=20:mix=0,asplit[dry][send];[send]volume@kqsend=0,aecho=1:1:{beat}|{}|{}:0.5|0.25|0.12[echo];[dry]volume@kqdry=1[kept];[kept][echo]amix=inputs=2:normalize=0]",
         beat * 2.0,
         beat * 3.0
     )
@@ -710,6 +714,7 @@ impl MpvDeck {
             echo_beat: ECHO_BEAT,
             chain_beat: ECHO_BEAT,
             echo: (0.0, 1.0),
+            eq: (0.0, 0.0),
         })
     }
 
@@ -739,6 +744,10 @@ impl Deck for MpvDeck {
         if self.echo != (0.0, 1.0) {
             self.echo = (0.0, 1.0);
             self.send(Command::Echo(0.0, 1.0));
+        }
+        if self.eq != (0.0, 0.0) {
+            self.eq = (0.0, 0.0);
+            self.send(Command::Eq(0.0, 0.0));
         }
         // (A new file plays through the chain as it is: unfiltered.)
         if self.filter.take().is_some() {
@@ -851,6 +860,9 @@ impl Deck for MpvDeck {
             if self.echo != (0.0, 1.0) {
                 self.send(Command::Echo(self.echo.0, self.echo.1));
             }
+            if self.eq != (0.0, 0.0) {
+                self.send(Command::Eq(self.eq.0, self.eq.1));
+            }
         }
         let now = self.inner.now();
         let id = {
@@ -900,6 +912,16 @@ impl Deck for MpvDeck {
     fn set_echo_beat(&mut self, seconds: f64) {
         if seconds.is_finite() && seconds > 0.0 {
             self.echo_beat = seconds;
+        }
+    }
+
+    fn set_eq(&mut self, mid_db: f64, high_db: f64) {
+        // (Half-dB steps, at most 60 dB down.)
+        let step = |db: f64| if db.is_finite() { (db.clamp(-60.0, 0.0) * 2.0).round() / 2.0 } else { 0.0 };
+        let eq = (step(mid_db), step(high_db));
+        if eq != self.eq {
+            self.eq = eq;
+            self.send(Command::Eq(eq.0, eq.1));
         }
     }
 
@@ -1125,6 +1147,13 @@ impl Worker {
                 if toggled {
                     let mix = if hz.is_some() { c"1" } else { c"0" };
                     self.mpv.command(&[c"af-command", c"kqbass", c"mix", mix, c"highpass"]);
+                }
+            }
+            Command::Eq(mid, high) => {
+                for (db, target) in [(mid, c"volume@kqmid"), (high, c"volume@kqhigh")] {
+                    if let Ok(db) = CString::new(format!("{db:.1}dB")) {
+                        self.mpv.command(&[c"af-command", c"kqbass", c"volume", &db, target]);
+                    }
                 }
             }
             Command::Echo(send, dry) => {

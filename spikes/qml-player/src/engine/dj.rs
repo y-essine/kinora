@@ -35,6 +35,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use kinora_core::beats::{self, BeatGrid, BeatMatch, NoMatch, TrackBeats};
+
+use crate::key::Key;
 use kinora_core::dj::{
     DEFAULT_CROSSFADE, DjSeed, DjSession, MAX_CROSSFADE, RadioPage, RadioRequest, Track,
     TransitionPlan, equal_power, plan_transition,
@@ -157,6 +159,56 @@ const EXIT_SHARE: f64 = 0.7;
 /// sent into its echo, then only the echo, while the incoming track comes in
 /// over this many of the outgoing beats (the echo's tail).
 const ECHO_BEATS: f64 = 4.0;
+/// A matched mix is a DJ's EQ blend over its fade (0 to 1), not a plain
+/// crossfade: the incoming track comes in thin (its highs and mids down, its
+/// bass out until the swap halfway) at 0.8 by a quarter and full by half; the
+/// outgoing one stays full to halfway while its highs, then mids, go down,
+/// then fades. (ClubCraft's, OpenMixing's and Vande Veire's curves agree.)
+fn ramp(x: f64, from: f64, to: f64, start: f64, end: f64) -> f64 {
+    start + (end - start) * ((x - from) / (to - from)).clamp(0.0, 1.0)
+}
+
+fn blend_in(x: f64) -> (f64, f64, f64) {
+    let volume = if x < 0.25 { ramp(x, 0.0, 0.25, 0.0, 0.8) } else { ramp(x, 0.25, 0.5, 0.8, 1.0) };
+    (volume, ramp(x, 0.25, 0.6, -10.0, 0.0), ramp(x, 0.0, 0.5, -12.0, 0.0))
+}
+
+fn blend_out(x: f64) -> (f64, f64, f64) {
+    (ramp(x, 0.5, 1.0, 1.0, 0.0), ramp(x, 0.5, 0.9, 0.0, -10.0), ramp(x, 0.25, 0.75, 0.0, -15.0))
+}
+
+/// Keys found with less of a margin than this are left out of a mix's choices.
+const KEY_SURE: f64 = 0.02;
+
+/// How many bars a mix may overlap two keys: as set when they go together
+/// (the same, relative, a step round the Camelot wheel), at most eight for a
+/// looser match (an energy lift, a diagonal step), four for a clash. Either
+/// key unsure: as set.
+fn key_bars(set: f64, out: Option<(Key, f64)>, inn: Option<(Key, f64)>) -> f64 {
+    match (out.filter(|key| key.1 >= KEY_SURE), inn.filter(|key| key.1 >= KEY_SURE)) {
+        (Some((out, _)), Some((inn, _))) => {
+            let fit = out.compatibility(inn);
+            if fit >= 0.9 {
+                set
+            } else if fit >= 0.4 {
+                set.min(MIX_IN_BARS)
+            } else {
+                4.0
+            }
+        }
+        _ => set,
+    }
+}
+
+/// Every track is brought to this loudness (LUFS, about the quietest of club
+/// masters: measured -4 to -9 on a deep house session): a louder one is turned
+/// down, by this much at most; a quieter one is left (the decks cannot go over
+/// full volume).
+const LOUDNESS_TARGET: f64 = -9.0;
+const LOUDNESS_MOST_DOWN: f64 = 12.0;
+/// A heard track's level moves to its loudness this fast (dB a second); one
+/// not heard yet moves at once.
+const LOUDNESS_GLIDE: f64 = 3.0;
 /// A track's whole analysis is looked for this often until it is there.
 const SHAPE_EVERY: f64 = 1.0;
 
@@ -528,6 +580,9 @@ pub struct DjEngine<D: Deck> {
     live: usize,
     /// The gains last sent to the decks (`NAN`: unknown).
     gains: [f64; 2],
+    /// Each deck's share for its track's loudness, and when it was last moved.
+    trims: [f64; 2],
+    trims_at: f64,
     /// The bass each deck was told, in dB.
     basses: [f64; 2],
     services: Arc<dyn Services>,
@@ -582,6 +637,8 @@ impl<D: Deck> DjEngine<D> {
             decks: [deck_a, deck_b],
             live: 0,
             gains: [f64::NAN; 2],
+            trims: [1.0; 2],
+            trims_at: 0.0,
             basses: [0.0; 2],
             services,
             clock: Box::new(clock),
@@ -682,6 +739,7 @@ impl<D: Deck> DjEngine<D> {
         for deck in 0..2 {
             self.decks[deck].set_filter(None);
             self.decks[deck].set_echo(0.0, 1.0);
+            self.decks[deck].set_eq(0.0, 0.0);
         }
     }
 
@@ -820,6 +878,21 @@ impl<D: Deck> DjEngine<D> {
         self.set_bass(live, BASS_CUT * done);
     }
 
+    /// A matched mix's mids and highs, on both decks (see [`blend_in`]).
+    fn step_eq(&mut self, now: f64) {
+        let Some(mix) = self.mix.as_ref().filter(|mix| mix.sync.is_some() && mix.echo_out.is_none()) else {
+            return;
+        };
+        let Stage::Running { began } = mix.stage else {
+            return;
+        };
+        let x = progress(now, began, mix.fade);
+        let ((_, in_mid, in_high), (_, out_mid, out_high)) = (blend_in(x), blend_out(x));
+        let (live, other) = (self.live, self.other());
+        self.decks[other].set_eq(in_mid, in_high);
+        self.decks[live].set_eq(out_mid, out_high);
+    }
+
     /// A track echoed out: its first beat from the fade on goes into its
     /// echo, then nothing more of it but the echo.
     fn step_echo(&mut self, now: f64) {
@@ -848,7 +921,7 @@ impl<D: Deck> DjEngine<D> {
     }
 
     fn set_gain(&mut self, deck: usize, gain: f64) {
-        let gain = gain.clamp(0.0, 1.0);
+        let gain = (gain * self.trims[deck]).clamp(0.0, 1.0);
         // (`NAN` differs from everything: a deck of unknown gain is told.)
         if self.gains[deck] != gain {
             self.gains[deck] = gain;
@@ -856,18 +929,41 @@ impl<D: Deck> DjEngine<D> {
         }
     }
 
+    /// Each deck's share for its track's loudness (see [`LOUDNESS_TARGET`]),
+    /// moved toward the track's own: gently while heard.
+    fn step_trims(&mut self, now: f64) {
+        let since = (now - self.trims_at).clamp(0.0, 1.0);
+        self.trims_at = now;
+        let (live, other) = (self.live, self.other());
+        let incoming = self.mix.as_ref().map_or_else(|| self.cue.as_ref().and_then(|cue| cue.shape), |mix| mix.shape);
+        let heard = self.heard.as_ref().and_then(|heard| heard.shape);
+        for (deck, shape) in [(live, heard), (other, incoming)] {
+            let wanted = shape.and_then(|shape| shape.loudness).map_or(0.0, |loudness| (LOUDNESS_TARGET - loudness).clamp(-LOUDNESS_MOST_DOWN, 0.0));
+            let now_db = 20.0 * self.trims[deck].max(1e-6).log10();
+            let silent = !(self.gains[deck] > 0.0);
+            let db = if silent { wanted } else { now_db + (wanted - now_db).clamp(-LOUDNESS_GLIDE * since, LOUDNESS_GLIDE * since) };
+            self.trims[deck] = 10f64.powf(db / 20.0);
+        }
+    }
+
     /// Send both decks the volume they should be at now.
     fn push_gains(&mut self, now: f64) {
+        self.step_trims(now);
         let master = self.master;
         let (live, other) = (self.live, self.other());
         if let Some(mix) = &self.mix {
             let (out, inc) = match mix.stage {
                 Stage::Running { began } => {
                     let at = self.paused_at.unwrap_or(now);
-                    let gains = equal_power(progress(at, began, mix.fade));
-                    // (Echoed out, the track's own level stays: its echo
-                    // fades by itself.)
-                    (if mix.echo_out.is_some() { 1.0 } else { gains.outgoing }, gains.incoming)
+                    let x = progress(at, began, mix.fade);
+                    let gains = equal_power(x);
+                    if mix.sync.is_some() && mix.echo_out.is_none() {
+                        (blend_out(x).0, blend_in(x).0)
+                    } else {
+                        // (Echoed out, the track's own level stays: its echo
+                        // fades by itself.)
+                        (if mix.echo_out.is_some() { 1.0 } else { gains.outgoing }, gains.incoming)
+                    }
                 }
                 _ => (1.0, 0.0),
             };
@@ -1131,8 +1227,12 @@ impl<D: Deck> DjEngine<D> {
         let want_beats = self.match_beats || want_entry;
         let tail_busy = self.tail.is_some();
         let snap_bars = self.match_beats;
-        // (Eight bars before the drop, or sixteen for a long fade.)
-        let want_bars = self.fade_bars.filter(|bars| *bars > 0).map_or(MIX_IN_BARS, |bars| f64::from(bars).max(MIX_IN_BARS));
+        // (Eight bars before the drop, or sixteen for a long fade; shorter
+        // for keys that do not go together.)
+        let set_bars = self.fade_bars.filter(|bars| *bars > 0).map_or(MIX_IN_BARS, |bars| f64::from(bars).max(MIX_IN_BARS));
+        let heard_key = self.heard.as_ref().and_then(|heard| heard.shape).and_then(|shape| shape.key);
+        let cue_key = self.cue.as_ref().and_then(|cue| cue.shape).and_then(|shape| shape.key);
+        let want_bars = key_bars(set_bars, heard_key, cue_key);
         let Some(cue) = self.cue.as_mut() else {
             return Ok(());
         };
@@ -1734,6 +1834,7 @@ impl<D: Deck> DjEngine<D> {
                 self.step_bass(now);
                 self.step_filter(now);
                 self.step_echo(now);
+                self.step_eq(now);
                 self.follow(now);
             }
         }
@@ -2724,6 +2825,7 @@ mod tests {
         loop_done: bool,
         filter: Option<f64>,
         echo: (f64, f64),
+        eq: (f64, f64),
     }
 
     #[derive(Clone)]
@@ -2754,6 +2856,7 @@ mod tests {
                     loop_done: false,
                     filter: None,
                     echo: (0.0, 1.0),
+                    eq: (0.0, 0.0),
                 })),
                 world,
             }
@@ -2813,6 +2916,7 @@ mod tests {
             (d.looped, d.loop_from, d.loop_done) = (None, None, false);
             d.filter = None;
             d.echo = (0.0, 1.0);
+            d.eq = (0.0, 0.0);
         }
         fn play(&mut self) {
             let mut d = self.inner.lock().unwrap();
@@ -2849,6 +2953,9 @@ mod tests {
         }
         fn set_echo(&mut self, send: f64, dry: f64) {
             self.inner.lock().unwrap().echo = (send, dry);
+        }
+        fn set_eq(&mut self, mid_db: f64, high_db: f64) {
+            self.inner.lock().unwrap().eq = (mid_db, high_db);
         }
         fn set_loop(&mut self, seconds: Option<f64>) {
             let mut d = self.inner.lock().unwrap();
@@ -4398,7 +4505,7 @@ mod tests {
     // ---- Mixes by bars and phrases ----
 
     fn shape(bpm: f64, downbeat: f64, steady: f64) -> Shape {
-        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, steady, outro: None, drop: None, exit: None }
+        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, steady, outro: None, drop: None, exit: None, loudness: None, key: None }
     }
 
     /// `matched_rig`, with whole analyses of a (120 BPM, bars from 0.5 s) and
@@ -4850,6 +4957,54 @@ mod tests {
     }
 
     #[test]
+    fn keys_set_how_long_two_tracks_overlap() {
+        let (a_minor, e_minor, f_sharp_major) = (Key::new(9, true), Key::new(4, true), Key::new(6, false));
+        assert_eq!(a_minor.camelot(), (8, 'A'));
+        assert_eq!(e_minor.camelot(), (9, 'A'));
+        assert_eq!(Key::new(0, false).camelot(), (8, 'B'));
+        let sure = |key: Key| Some((key, 0.1));
+        assert_eq!(key_bars(16.0, sure(a_minor), sure(e_minor)), 16.0, "a step round the wheel");
+        assert_eq!(key_bars(16.0, sure(a_minor), sure(Key::new(0, false))), 16.0, "relative");
+        assert_eq!(key_bars(16.0, sure(a_minor), sure(f_sharp_major)), 4.0, "a clash");
+        assert_eq!(key_bars(16.0, sure(a_minor), Some((f_sharp_major, 0.005))), 16.0, "unsure: as set");
+        assert_eq!(key_bars(16.0, sure(a_minor), sure(Key::new(11, true))), 8.0, "two steps up (an energy lift)");
+    }
+
+    #[test]
+    fn tracks_are_played_at_one_loudness() {
+        let mut rig = phrase_rig(0.3);
+        {
+            let mut script = rig.script();
+            // a is 6 LU over the norm, b 2 under (left as it is).
+            script.shapes.insert("a".to_owned(), Shape { loudness: Some(-3.0), ..shape(120.0, 0.5, 0.3) });
+            script.shapes.insert("b".to_owned(), Shape { loudness: Some(-11.0), ..shape(124.0, 0.3, 0.3) });
+        }
+        rig.run(3.5);
+        let master = rig.snap().master;
+        // (Found while a plays: it glides down, 3 dB a second.)
+        rig.run(3.0);
+        assert!(close(rig.gain_of("a"), master * 10f64.powf(-6.0 / 20.0), 1e-3), "a down 6 dB: {}", rig.gain_of("a"));
+        rig.warm_and_seek(150.0);
+        assert!(rig.run_until(60.0, |s| s.phase == Phase::Playing && s.current.as_ref().is_some_and(|t| t.id == "b")));
+        rig.run(1.0);
+        assert!(close(rig.gain_of("b"), master, 1e-3), "b as it is: {}", rig.gain_of("b"));
+    }
+
+    #[test]
+    fn a_loudness_is_measured_as_ebu_r128_has_it() {
+        // A 997 Hz tone at -23 dBFS (peak) in both channels is -23 LUFS.
+        let rate = 11_025u32;
+        let peak = 10f64.powf(-23.0 / 20.0);
+        let tone: Vec<f32> = (0..rate as usize * 20).map(|i| (peak * (std::f64::consts::TAU * 997.0 * i as f64 / f64::from(rate)).sin()) as f32).collect();
+        let found = crate::structure::loudness(&tone, rate).unwrap();
+        assert!((found + 23.0).abs() < 0.3, "{found} LUFS");
+        // Quieter by 10 dB, 10 LU less; silence has none.
+        let quiet: Vec<f32> = tone.iter().map(|x| x * 10f32.powf(-0.5)).collect();
+        assert!((crate::structure::loudness(&quiet, rate).unwrap() - found + 10.0).abs() < 0.05);
+        assert_eq!(crate::structure::loudness(&vec![0.0; rate as usize * 5], rate), None);
+    }
+
+    #[test]
     fn tempos_too_far_apart_echo_the_outgoing_track_out() {
         let mut rig = matched_rig(&["a", "b", "c"]);
         rig.script().shapes.insert("a".to_owned(), shape(120.0, 0.5, 0.3));
@@ -5208,10 +5363,9 @@ mod tests {
         assert!(close(outgoing.position, rig.position_of("a"), 1e-9));
         assert!(close(incoming.position, rig.position_of("b"), 1e-9));
         assert!(close(incoming.rate, rig.rate_of("b"), 1e-9));
-        // The gains are the ones on the decks: the curve times the master.
-        let gains = equal_power(snap.mix);
-        assert!(close(outgoing.gain, gains.outgoing * 0.8, 1e-6));
-        assert!(close(incoming.gain, gains.incoming * 0.8, 1e-6));
+        // The gains are the ones on the decks: the blend's curves times the master.
+        assert!(close(outgoing.gain, blend_out(snap.mix).0 * 0.8, 1e-6));
+        assert!(close(incoming.gain, blend_in(snap.mix).0 * 0.8, 1e-6));
         assert!(close(outgoing.gain, rig.gain_of("a"), 1e-9));
         // The fade's ends, in each track's own seconds.
         // (Up to its end: the wait for the beat came off its six seconds.)

@@ -69,6 +69,9 @@ pub trait Deck: Send {
     /// (`0.0..=1.0`): an echo out sends a beat in, then keeps nothing but the
     /// echo. Back to (0, 1) on `load`.
     fn set_echo(&mut self, _send: f64, _dry: f64) {}
+    /// The mids (250 Hz to 2.5 kHz) and highs, in dB (0: as they are): a
+    /// blend brings one track's in as the other's go. Back to 0 on `load`.
+    fn set_eq(&mut self, _mid_db: f64, _high_db: f64) {}
     fn state(&self) -> DeckState;
     /// The position being heard now, in seconds of the track.
     fn position(&self) -> f64;
@@ -195,6 +198,10 @@ pub struct Shape {
     pub drop: Option<f64>,
     /// Where it last falls from full (its outro), on a four-bar line.
     pub exit: Option<f64>,
+    /// How loud it is (LUFS).
+    pub loudness: Option<f64>,
+    /// Its key, and how sure (see [`crate::key::of`]).
+    pub key: Option<(crate::key::Key, f64)>,
 }
 
 /// A mix brings a track in at least this many bars before its first drop

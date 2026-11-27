@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::waveform::{Bin, PER_SECOND};
 
-const VERSION: u32 = 6;
+const VERSION: u32 = 8;
 const BEATS_PER_BAR: usize = 4;
 /// Less than this share of the track known: it is not analysed.
 const KNOWN_SHARE: f64 = 0.9;
@@ -119,13 +119,19 @@ pub struct Structure {
     /// `None`: full to its end, or too even to tell.
     #[serde(default)]
     pub exit: Option<f64>,
+    /// How loud the whole track is, in LUFS (EBU R128 integrated loudness).
+    #[serde(default)]
+    pub loudness: Option<f64>,
+    /// Its key, and how far it stood above the runner-up (see [`crate::key::of`]).
+    #[serde(default)]
+    pub key: Option<(crate::key::Key, f64)>,
 }
 
 impl Structure {
     /// Kept for a track that has no structure to find, so that it is not
     /// read again: no tempo, nothing steady.
     pub fn none() -> Self {
-        Self { version: VERSION, bpm: 0.0, downbeat: 0.0, bars_sure: false, phrase_bars: 0, sections: Vec::new(), steady: 0.0, drop: None, exit: None }
+        Self { version: VERSION, bpm: 0.0, downbeat: 0.0, bars_sure: false, phrase_bars: 0, sections: Vec::new(), steady: 0.0, drop: None, exit: None, loudness: None, key: None }
     }
 
     /// Seconds from one beat to the next.
@@ -393,6 +399,8 @@ pub fn analyse_with(bins: &[Bin], grid: &BeatGrid, accents: Option<&Accents>) ->
         steady,
         drop: first_drop(&bars, phrase_start).map(|bar| bars[bar].at),
         exit: last_fall(&bars, phrase_start).map(|bar| bars[bar].at),
+        loudness: None,
+        key: None,
     })
 }
 
@@ -411,6 +419,78 @@ const EXIT_LOW: f64 = 0.75;
 /// A track whose quietest four bars are this close to its loud level is even
 /// throughout: it has no drop to keep clear of.
 const DROP_EVEN: f64 = 0.85;
+
+/// A second-order filter section (direct form I).
+struct Section2 {
+    b: [f64; 3],
+    a: [f64; 2],
+    x: [f64; 2],
+    y: [f64; 2],
+}
+
+impl Section2 {
+    fn run(&mut self, x: f64) -> f64 {
+        let y = self.b[0] * x + self.b[1] * self.x[0] + self.b[2] * self.x[1] - self.a[0] * self.y[0] - self.a[1] * self.y[1];
+        self.x = [x, self.x[0]];
+        self.y = [y, self.y[0]];
+        y
+    }
+}
+
+/// How loud mono `pcm` at `rate` is, in LUFS, as EBU R128 (ITU-R BS.1770-4)
+/// has it: K-weighted (a high shelf, then a high pass), in 400 ms blocks every
+/// 100 ms, blocks under -70 LUFS left out, then those 10 LU under the rest.
+/// Mono is the stereo track's two channels averaged: as loud as one channel
+/// of the same in both, so 3 dB is added (a stereo track reads as itself).
+/// `None`: silence, or less than a block.
+pub fn loudness(pcm: &[f32], rate: u32) -> Option<f64> {
+    let rate = f64::from(rate);
+    // (The filters' design at any rate, as libebur128 does it.)
+    let shelf = {
+        let (f0, gain, q) = (1681.974450955533, 3.999843853973347, 0.7071752369554196);
+        let k = (std::f64::consts::PI * f0 / rate).tan();
+        let vh = 10f64.powf(gain / 20.0);
+        let vb = vh.powf(0.4996667741545416);
+        let a0 = 1.0 + k / q + k * k;
+        Section2 {
+            b: [(vh + vb * k / q + k * k) / a0, 2.0 * (k * k - vh) / a0, (vh - vb * k / q + k * k) / a0],
+            a: [2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0],
+            x: [0.0; 2],
+            y: [0.0; 2],
+        }
+    };
+    let high_pass = {
+        let (f0, q) = (38.13547087602444, 0.5003270373238773);
+        let k = (std::f64::consts::PI * f0 / rate).tan();
+        let a0 = 1.0 + k / q + k * k;
+        Section2 { b: [1.0, -2.0, 1.0], a: [2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0], x: [0.0; 2], y: [0.0; 2] }
+    };
+    let (mut shelf, mut high_pass) = (shelf, high_pass);
+    // Squares summed over 100 ms steps; a block is four steps.
+    let step = (rate * 0.1).round().max(1.0) as usize;
+    let mut steps = Vec::with_capacity(pcm.len() / step + 1);
+    let (mut sum, mut count) = (0.0f64, 0usize);
+    for &x in pcm {
+        let y = high_pass.run(shelf.run(f64::from(x)));
+        sum += y * y;
+        count += 1;
+        if count == step {
+            steps.push(sum);
+            (sum, count) = (0.0, 0);
+        }
+    }
+    let blocks: Vec<f64> = steps.windows(4).map(|four| four.iter().sum::<f64>() / (4 * step) as f64).collect();
+    let lufs = |power: f64| -0.691 + 10.0 * power.max(1e-20).log10() + 3.0103;
+    let gated = |least: f64| -> Option<(f64, f64)> {
+        let kept: Vec<f64> = blocks.iter().copied().filter(|power| lufs(*power) > least).collect();
+        (!kept.is_empty()).then(|| {
+            let mean = kept.iter().sum::<f64>() / kept.len() as f64;
+            (mean, lufs(mean))
+        })
+    };
+    let (_, absolute) = gated(-70.0)?;
+    gated(absolute - 10.0).map(|(_, loudness)| loudness)
+}
 
 /// The bar where the track last falls from full: on a four-bar line of its
 /// phrases, the [`DROP_SPAN`] bars before full (as for a drop), the four from
