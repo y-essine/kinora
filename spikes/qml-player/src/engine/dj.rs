@@ -157,6 +157,15 @@ const EXIT_SHARE: f64 = 0.7;
 /// sent into its echo, then only the echo, while the incoming track comes in
 /// over this many of the outgoing beats (the echo's tail).
 const ECHO_BEATS: f64 = 4.0;
+/// Every track is brought to this loudness (LUFS, about the quietest of club
+/// masters: measured -4 to -9 on a deep house session): a louder one is turned
+/// down, by this much at most; a quieter one is left (the decks cannot go over
+/// full volume).
+const LOUDNESS_TARGET: f64 = -9.0;
+const LOUDNESS_MOST_DOWN: f64 = 12.0;
+/// A heard track's level moves to its loudness this fast (dB a second); one
+/// not heard yet moves at once.
+const LOUDNESS_GLIDE: f64 = 3.0;
 /// A track's whole analysis is looked for this often until it is there.
 const SHAPE_EVERY: f64 = 1.0;
 
@@ -528,6 +537,9 @@ pub struct DjEngine<D: Deck> {
     live: usize,
     /// The gains last sent to the decks (`NAN`: unknown).
     gains: [f64; 2],
+    /// Each deck's share for its track's loudness, and when it was last moved.
+    trims: [f64; 2],
+    trims_at: f64,
     /// The bass each deck was told, in dB.
     basses: [f64; 2],
     services: Arc<dyn Services>,
@@ -582,6 +594,8 @@ impl<D: Deck> DjEngine<D> {
             decks: [deck_a, deck_b],
             live: 0,
             gains: [f64::NAN; 2],
+            trims: [1.0; 2],
+            trims_at: 0.0,
             basses: [0.0; 2],
             services,
             clock: Box::new(clock),
@@ -848,7 +862,7 @@ impl<D: Deck> DjEngine<D> {
     }
 
     fn set_gain(&mut self, deck: usize, gain: f64) {
-        let gain = gain.clamp(0.0, 1.0);
+        let gain = (gain * self.trims[deck]).clamp(0.0, 1.0);
         // (`NAN` differs from everything: a deck of unknown gain is told.)
         if self.gains[deck] != gain {
             self.gains[deck] = gain;
@@ -856,8 +870,26 @@ impl<D: Deck> DjEngine<D> {
         }
     }
 
+    /// Each deck's share for its track's loudness (see [`LOUDNESS_TARGET`]),
+    /// moved toward the track's own: gently while heard.
+    fn step_trims(&mut self, now: f64) {
+        let since = (now - self.trims_at).clamp(0.0, 1.0);
+        self.trims_at = now;
+        let (live, other) = (self.live, self.other());
+        let incoming = self.mix.as_ref().map_or_else(|| self.cue.as_ref().and_then(|cue| cue.shape), |mix| mix.shape);
+        let heard = self.heard.as_ref().and_then(|heard| heard.shape);
+        for (deck, shape) in [(live, heard), (other, incoming)] {
+            let wanted = shape.and_then(|shape| shape.loudness).map_or(0.0, |loudness| (LOUDNESS_TARGET - loudness).clamp(-LOUDNESS_MOST_DOWN, 0.0));
+            let now_db = 20.0 * self.trims[deck].max(1e-6).log10();
+            let silent = !(self.gains[deck] > 0.0);
+            let db = if silent { wanted } else { now_db + (wanted - now_db).clamp(-LOUDNESS_GLIDE * since, LOUDNESS_GLIDE * since) };
+            self.trims[deck] = 10f64.powf(db / 20.0);
+        }
+    }
+
     /// Send both decks the volume they should be at now.
     fn push_gains(&mut self, now: f64) {
+        self.step_trims(now);
         let master = self.master;
         let (live, other) = (self.live, self.other());
         if let Some(mix) = &self.mix {
@@ -4398,7 +4430,7 @@ mod tests {
     // ---- Mixes by bars and phrases ----
 
     fn shape(bpm: f64, downbeat: f64, steady: f64) -> Shape {
-        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, steady, outro: None, drop: None, exit: None }
+        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, steady, outro: None, drop: None, exit: None, loudness: None }
     }
 
     /// `matched_rig`, with whole analyses of a (120 BPM, bars from 0.5 s) and
@@ -4847,6 +4879,40 @@ mod tests {
         rig.run_into_fade();
         assert_eq!(rig.rate_of("b"), 1.0);
         assert!(!rig.snap().beat.matched);
+    }
+
+    #[test]
+    fn tracks_are_played_at_one_loudness() {
+        let mut rig = phrase_rig(0.3);
+        {
+            let mut script = rig.script();
+            // a is 6 LU over the norm, b 2 under (left as it is).
+            script.shapes.insert("a".to_owned(), Shape { loudness: Some(-3.0), ..shape(120.0, 0.5, 0.3) });
+            script.shapes.insert("b".to_owned(), Shape { loudness: Some(-11.0), ..shape(124.0, 0.3, 0.3) });
+        }
+        rig.run(3.5);
+        let master = rig.snap().master;
+        // (Found while a plays: it glides down, 3 dB a second.)
+        rig.run(3.0);
+        assert!(close(rig.gain_of("a"), master * 10f64.powf(-6.0 / 20.0), 1e-3), "a down 6 dB: {}", rig.gain_of("a"));
+        rig.warm_and_seek(150.0);
+        assert!(rig.run_until(60.0, |s| s.phase == Phase::Playing && s.current.as_ref().is_some_and(|t| t.id == "b")));
+        rig.run(1.0);
+        assert!(close(rig.gain_of("b"), master, 1e-3), "b as it is: {}", rig.gain_of("b"));
+    }
+
+    #[test]
+    fn a_loudness_is_measured_as_ebu_r128_has_it() {
+        // A 997 Hz tone at -23 dBFS (peak) in both channels is -23 LUFS.
+        let rate = 11_025u32;
+        let peak = 10f64.powf(-23.0 / 20.0);
+        let tone: Vec<f32> = (0..rate as usize * 20).map(|i| (peak * (std::f64::consts::TAU * 997.0 * i as f64 / f64::from(rate)).sin()) as f32).collect();
+        let found = crate::structure::loudness(&tone, rate).unwrap();
+        assert!((found + 23.0).abs() < 0.3, "{found} LUFS");
+        // Quieter by 10 dB, 10 LU less; silence has none.
+        let quiet: Vec<f32> = tone.iter().map(|x| x * 10f32.powf(-0.5)).collect();
+        assert!((crate::structure::loudness(&quiet, rate).unwrap() - found + 10.0).abs() < 0.05);
+        assert_eq!(crate::structure::loudness(&vec![0.0; rate as usize * 5], rate), None);
     }
 
     #[test]

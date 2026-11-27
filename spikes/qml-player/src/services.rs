@@ -206,7 +206,8 @@ impl Services for CoreServices {
 
     fn shape_of(&self, video_id: &str) -> Option<crate::engine::api::Shape> {
         let found = self.tracks.analyser.structure(video_id)?;
-        (found.bpm > 0.0).then(|| crate::engine::api::Shape {
+        // (Also with no tempo: its loudness still counts.)
+        (found.bpm > 0.0 || found.loudness.is_some()).then(|| crate::engine::api::Shape {
             bpm: found.bpm,
             downbeat: found.downbeat,
             bars_sure: found.bars_sure,
@@ -215,6 +216,7 @@ impl Services for CoreServices {
             outro: found.outro(),
             drop: found.drop,
             exit: found.exit,
+            loudness: found.loudness,
         })
     }
 
