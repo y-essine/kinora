@@ -214,6 +214,7 @@ impl Services for CoreServices {
             steady: found.steady,
             outro: found.outro(),
             drop: found.drop,
+            exit: found.exit,
         })
     }
 

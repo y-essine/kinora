@@ -59,6 +59,16 @@ pub trait Deck: Send {
     /// [`Self::position`] stays a place in the track: past the loop it is
     /// that much less than the time played.
     fn set_loop(&mut self, _seconds: Option<f64>) {}
+    /// Filters out what is below `hz` (a sweep up takes a track out); `None`:
+    /// nothing filtered. Back to `None` on `load`.
+    fn set_filter(&mut self, _hz: Option<f64>) {}
+    /// The beat (seconds) its echo repeats on, for the chain set on its next
+    /// seek: the track's own.
+    fn set_echo_beat(&mut self, _seconds: f64) {}
+    /// How much of it goes into its echo, and how much of itself is kept
+    /// (`0.0..=1.0`): an echo out sends a beat in, then keeps nothing but the
+    /// echo. Back to (0, 1) on `load`.
+    fn set_echo(&mut self, _send: f64, _dry: f64) {}
     fn state(&self) -> DeckState;
     /// The position being heard now, in seconds of the track.
     fn position(&self) -> f64;
@@ -183,6 +193,8 @@ pub struct Shape {
     pub outro: Option<f64>,
     /// Where it first gets going in full (its first drop), on a four-bar line.
     pub drop: Option<f64>,
+    /// Where it last falls from full (its outro), on a four-bar line.
+    pub exit: Option<f64>,
 }
 
 /// A mix brings a track in at least this many bars before its first drop
@@ -222,33 +234,30 @@ impl Shape {
     }
 
     /// Where a mix brings the track in, for an entry at `entry` (where its
-    /// drums come in), and the bars it then plays twice (seconds), if any.
-    /// Never on or after its first drop: over its intro, eight bars or more
-    /// before the drop, on a four-bar line counted back from it; with less
-    /// intro than that, four bars before the drop played twice (eight bars
-    /// either way); a track that starts in full plays its first four bars
-    /// twice.
-    pub fn mix_in(&self, entry: f64) -> (f64, Option<f64>) {
+    /// drums come in), wanting `want` bars before its drop: that place, the
+    /// bars from it played twice (seconds), if any, and how many bars it
+    /// takes to reach its drop from there (`None`: no drop to reach).
+    /// Never on or after the drop: `want` bars before it; with less intro
+    /// than that, half as many played twice; a track that starts in full
+    /// plays its first four bars (or half of `want`) twice.
+    pub fn mix_in(&self, entry: f64, want: f64) -> (f64, Option<f64>, Option<f64>) {
         let bar = self.bar();
         let start = self.bar_from(entry);
         let first = self.bar_from(0.0);
         // No drop found: where its drums come in, when that is later than
         // its start, may well be one; it is kept clear of all the same.
         let Some(drop) = self.drop.filter(|drop| drop.is_finite()).or((start > first + bar).then_some(start)) else {
-            return (start, None);
+            return (start, None, None);
         };
-        let bars_to = |from: f64| ((drop - from) / bar + 0.05).floor();
-        let lead = bars_to(start);
-        if lead >= MIX_IN_BARS {
-            return (drop - (lead / 4.0).floor() * 4.0 * bar, None);
-        }
-        let room = bars_to(first);
-        if room >= MIX_IN_BARS {
-            (drop - MIX_IN_BARS * bar, None)
-        } else if room >= MIX_IN_BARS / 2.0 {
-            (drop - MIX_IN_BARS / 2.0 * bar, Some(MIX_IN_BARS / 2.0 * bar))
+        let want = want.max(4.0);
+        let half = (want / 2.0).max(4.0);
+        let room = ((drop - first) / bar + 0.05).floor();
+        if room >= want {
+            (drop - want * bar, None, Some(want))
+        } else if room >= half {
+            (drop - half * bar, Some(half * bar), Some(2.0 * half))
         } else {
-            (first, Some(MIX_IN_BARS / 2.0 * bar))
+            (first, Some(half * bar), Some(2.0 * half))
         }
     }
 
