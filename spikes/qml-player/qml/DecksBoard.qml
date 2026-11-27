@@ -40,6 +40,26 @@ Rectangle {
         return dj.master > 0.0001 ? Math.max(0, Math.min(1, gain / dj.master)) : 0;
     }
 
+    // Marking by ear (bar 1, the first drop, the outro), at the playhead of
+    // the deck that is heard; with Shift, of the one that is cued.
+    readonly property int heardDeck: status.from === 1 ? 1 : 0
+    readonly property int cuedDeck: status.into === 0 || status.into === 1 ? status.into : 1 - heardDeck
+    function say(words) {
+        if (words === "")
+            return;
+        notice.words = words;
+        notice.shown = true;
+        noticeOff.restart();
+    }
+    function mark(deck, what) {
+        say(decks.mark(deck, what));
+        refresh();
+    }
+    function unmark(deck) {
+        say(decks.clearMarks(deck));
+        refresh();
+    }
+
     color: Theme.bg
     onActiveChanged: {
         decks.setActive(active);
@@ -56,6 +76,14 @@ Rectangle {
     Component.onDestruction: decks.setActive(false)
 
     Kinora.DecksController { id: decks }
+
+    // (The digits too: "1" for bar 1 is what a hand finds first.)
+    Shortcut { sequences: ["B", "1"]; enabled: board.active; onActivated: board.mark(board.heardDeck, "bar1") }
+    Shortcut { sequences: ["F", "2"]; enabled: board.active; onActivated: board.mark(board.heardDeck, "drop") }
+    Shortcut { sequences: ["O", "3"]; enabled: board.active; onActivated: board.mark(board.heardDeck, "outro") }
+    Shortcut { sequence: "Shift+B"; enabled: board.active; onActivated: board.mark(board.cuedDeck, "bar1") }
+    Shortcut { sequence: "Shift+F"; enabled: board.active; onActivated: board.mark(board.cuedDeck, "drop") }
+    Shortcut { sequence: "Shift+O"; enabled: board.active; onActivated: board.mark(board.cuedDeck, "outro") }
 
     // While music moves, every frame; otherwise a few times a second is plenty.
     FrameAnimation {
@@ -94,7 +122,7 @@ Rectangle {
                 visible: bar.width > 560
                 text: !decks.available ? "Waiting for the decks"
                     : (decks.metered ? "Metered connection: waveforms are not downloaded"
-                                     : "Kick, body and air by colour · scroll to zoom")
+                                     : "Kick, body and air by colour · scroll to zoom · B, F, O mark bar 1, drop, outro")
                 color: decks.metered ? Theme.accent : Theme.textFaint
                 font.pixelSize: 12
             }
@@ -125,6 +153,48 @@ Rectangle {
             size: 34
             iconSize: 17
             onActivated: board.closed()
+        }
+    }
+
+    // What a mark just did, for a moment.
+    Rectangle {
+        id: notice
+
+        property string words
+        property bool shown: false
+
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: bar.y + Math.round((bar.height - height) / 2)
+        z: 2
+        width: Math.min(noticeText.implicitWidth + 26, board.laneWidth)
+        height: 28
+        radius: 14
+        color: Theme.surface3
+        border.width: 1
+        border.color: Theme.alpha(Theme.accent, 0.45)
+        opacity: shown ? 1 : 0
+        visible: opacity > 0
+
+        Accessible.role: Accessible.AlertMessage
+        Accessible.name: words
+
+        Behavior on opacity { NumberAnimation { duration: Theme.normal } }
+
+        Text {
+            id: noticeText
+            anchors { left: parent.left; right: parent.right; margins: 13; verticalCenter: parent.verticalCenter }
+            horizontalAlignment: Text.AlignHCenter
+            elide: Text.ElideRight
+            text: notice.words
+            color: Theme.text
+            font.pixelSize: 12
+            font.weight: Font.DemiBold
+            font.features: { "tnum": 1 }
+        }
+        Timer {
+            id: noticeOff
+            interval: 2600
+            onTriggered: notice.shown = false
         }
     }
 
@@ -166,6 +236,8 @@ Rectangle {
             playhead: board.playhead
             level: board.share(decks.gainA)
             onZoomed: by => board.zoom = Math.max(0.5, Math.min(4, board.zoom * by))
+            onMarked: what => board.mark(0, what)
+            onUnmarked: board.unmark(0)
         }
         DecksMix {
             id: between
@@ -194,6 +266,8 @@ Rectangle {
             playhead: board.playhead
             level: board.share(decks.gainB)
             onZoomed: by => board.zoom = Math.max(0.5, Math.min(4, board.zoom * by))
+            onMarked: what => board.mark(1, what)
+            onUnmarked: board.unmark(1)
         }
         DecksHeader {
             id: headerB

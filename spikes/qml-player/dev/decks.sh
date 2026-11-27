@@ -4,7 +4,8 @@
 # after a mix in target/dev/shots:
 #   dev/decks.sh NAME WIDTHxHEIGHT FILE,FILE[,...] match,entry,fade=12 [FLAG...]
 # Flags: metered (as on a phone's hotspot), closed (the view stays shut),
-# cost (print the CPU), toggle (press D twice), short (no mix), fresh (no cache).
+# cost (print the CPU), toggle (press D twice), short (no mix), fresh (no cache),
+# marks (mark bar 1, the drop and the outro with the keys: see src/marks.rs).
 cd "$(dirname "$0")/.." || exit 1
 name=${1:?usage: dev/decks.sh NAME WIDTHxHEIGHT FILES SETTINGS [FLAG...]}
 size=${2:-1280x800}

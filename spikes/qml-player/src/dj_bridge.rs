@@ -1076,6 +1076,8 @@ impl DjDriver for DemoDriver {
                     self.queue.retain(|i| *i != index);
                 }
             }
+            // (The demo mixes by no analysis.)
+            Command::Reshape(_) => {}
             Command::MoveTo(id, to) => {
                 if let Some(index) = Self::index_of(&id) {
                     if let Some(at) = self.queue.iter().position(|i| *i == index) {
