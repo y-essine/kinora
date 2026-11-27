@@ -77,7 +77,7 @@ if "fresh" in FLAGS:
     shutil.rmtree(work + "/cache", ignore_errors=True)
 sway = subprocess.Popen(["sway", "-c", config], env={**base, "WLR_BACKENDS": "headless", "WLR_LIBINPUT_NO_DEVICES": "1"},
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-app = None
+app = held = None
 try:
     display = wait(lambda: [os.path.basename(x) for x in glob.glob(RT + "/wayland-*") if not x.endswith(".lock")], 10)
     env = {**base, "WAYLAND_DISPLAY": display[0]}
@@ -88,7 +88,11 @@ try:
         print("SHOT", path, flush=True)
 
     def key(name):
-        subprocess.run(["wtype", "-k", name], env=env, stderr=subprocess.DEVNULL)
+        subprocess.run(["wtype", "-s", "120", "-k", name], env=env, stderr=subprocess.DEVNULL)
+
+    # A keyboard that stays plugged in, so the seat has one before the app
+    # asks: keys then reach the window from the first one (as in dev/shots.py).
+    held = subprocess.Popen(["wtype", "-s", "3600000"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     app = subprocess.Popen([BIN], env=env, stdout=open(work + "/app.log", "w"), stderr=subprocess.STDOUT, start_new_session=True)
     assert wait(lambda: pc("status") == "Playing", 40), "never played"
@@ -107,6 +111,19 @@ try:
         shot("1c-reopened")
         b = num(pc("position"))
         print(f"CHECK the music went on through closing and opening: {b - a:.1f} s in about 11 s", flush=True)
+    if "marks" in FLAGS:
+        # Bar 1 and the drop where the track is now, the outro further on;
+        # then the drop again in the same place takes that mark away.
+        key("b"); time.sleep(0.4)
+        key("f"); time.sleep(0.6)
+        shot("1m-marked")
+        pc("position", f"{LENGTH * 0.6:.1f}")
+        time.sleep(2.5)
+        key("o"); time.sleep(0.6)
+        shot("1n-outro-marked")
+        print("CHECK marks kept:", sorted(os.listdir(work + "/cache/marks")) if os.path.isdir(work + "/cache/marks") else "none", flush=True)
+        for name in sorted(glob.glob(work + "/cache/marks/*.json")):
+            print("MARKS", os.path.basename(name), open(name).read(), flush=True)
     if "short" not in FLAGS:
         # Leaves the engine the time to read the beats before the fade.
         pc("position", f"{LENGTH - FADE - 24:.1f}")
@@ -136,6 +153,8 @@ finally:
             app.wait(4)
         except subprocess.TimeoutExpired:
             os.killpg(app.pid, signal.SIGKILL)
+    if held:
+        held.kill()
     sway.terminate()
     try:
         sway.wait(5)

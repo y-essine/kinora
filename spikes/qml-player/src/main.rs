@@ -35,6 +35,8 @@ mod waveform;
 #[allow(dead_code)]
 mod settings;
 #[allow(dead_code)]
+mod marks;
+#[allow(dead_code)]
 mod structure;
 
 use std::path::PathBuf;

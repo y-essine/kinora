@@ -2682,6 +2682,20 @@ impl<D: Deck> DjDriver for DjEngine<D> {
                     session.remove(&id);
                 }
             }
+            Command::Reshape(id) => {
+                // Read now, not at the next look: a mark made while
+                // listening counts from this tick on.
+                let shape = self.services.shape_of(&id);
+                if let Some(heard) = self.heard.as_mut().filter(|heard| heard.track.id == id) {
+                    heard.shape = shape;
+                }
+                if let Some(cue) = self.cue.as_mut().filter(|cue| cue.track.id == id) {
+                    cue.shape = shape;
+                }
+                if let Some(mix) = self.mix.as_mut().filter(|mix| mix.track.id == id) {
+                    mix.shape = shape;
+                }
+            }
             Command::MoveTo(id, index) => {
                 if let Some(session) = self.session.as_mut() {
                     session.move_to(&id, index);
@@ -4518,6 +4532,22 @@ mod tests {
             script.shapes.insert("b".to_owned(), shape(124.0, 0.3, steady));
         }
         rig
+    }
+
+    #[test]
+    fn a_track_marked_while_it_plays_is_mixed_out_of_by_its_marks() {
+        let mut rig = phrase_rig(0.3);
+        rig.cmd(Command::SetStartOnBeat(true));
+        let drop = 0.3 + 12.0 * 4.0 * 60.0 / 124.0;
+        rig.script().shapes.insert("b".to_owned(), Shape { drop: Some(drop), ..shape(124.0, 0.3, 0.3) });
+        // a plays with the analysis as it was found: no outro in it.
+        rig.warm_and_seek(130.0);
+        // The user marks a's outro at 160.5 s: the engine reads its shape again.
+        rig.script().shapes.insert("a".to_owned(), Shape { exit: Some(160.5), ..shape(120.0, 0.5, 0.3) });
+        rig.cmd(Command::Reshape("a".to_owned()));
+        let at = until_b_plays(&mut rig, 60.0);
+        // As when the analysis finds that outro: eight bars before it, and a bar unheard.
+        assert!(close(at, 142.5, 0.03), "started at {at}");
     }
 
     /// Runs until b plays; a's position then.

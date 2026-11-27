@@ -320,6 +320,9 @@ pub enum Command {
     PlayNext(String),
     /// Removes a queued track (by id).
     Remove(String),
+    /// What is known of a track (by id) changed, as when the user marks its
+    /// bar 1, drop or outro: its [`Shape`] is read again where it is in use.
+    Reshape(String),
     /// Moves a queued track (by id) to this index of the queue.
     MoveTo(String, usize),
     /// Adds a track from outside the session (a search result, a card) at
