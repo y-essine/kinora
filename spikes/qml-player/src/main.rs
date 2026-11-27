@@ -12,6 +12,7 @@ mod bridge;
 mod decks_bridge;
 #[allow(dead_code)]
 mod dj_bridge;
+mod key;
 #[allow(dead_code)]
 mod engine;
 mod local_services;

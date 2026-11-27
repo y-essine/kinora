@@ -35,6 +35,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use kinora_core::beats::{self, BeatGrid, BeatMatch, NoMatch, TrackBeats};
+
+use crate::key::Key;
 use kinora_core::dj::{
     DEFAULT_CROSSFADE, DjSeed, DjSession, MAX_CROSSFADE, RadioPage, RadioRequest, Track,
     TransitionPlan, equal_power, plan_transition,
@@ -173,6 +175,29 @@ fn blend_in(x: f64) -> (f64, f64, f64) {
 
 fn blend_out(x: f64) -> (f64, f64, f64) {
     (ramp(x, 0.5, 1.0, 1.0, 0.0), ramp(x, 0.5, 0.9, 0.0, -10.0), ramp(x, 0.25, 0.75, 0.0, -15.0))
+}
+
+/// Keys found with less of a margin than this are left out of a mix's choices.
+const KEY_SURE: f64 = 0.02;
+
+/// How many bars a mix may overlap two keys: as set when they go together
+/// (the same, relative, a step round the Camelot wheel), at most eight for a
+/// looser match (an energy lift, a diagonal step), four for a clash. Either
+/// key unsure: as set.
+fn key_bars(set: f64, out: Option<(Key, f64)>, inn: Option<(Key, f64)>) -> f64 {
+    match (out.filter(|key| key.1 >= KEY_SURE), inn.filter(|key| key.1 >= KEY_SURE)) {
+        (Some((out, _)), Some((inn, _))) => {
+            let fit = out.compatibility(inn);
+            if fit >= 0.9 {
+                set
+            } else if fit >= 0.4 {
+                set.min(MIX_IN_BARS)
+            } else {
+                4.0
+            }
+        }
+        _ => set,
+    }
 }
 
 /// Every track is brought to this loudness (LUFS, about the quietest of club
@@ -1202,8 +1227,12 @@ impl<D: Deck> DjEngine<D> {
         let want_beats = self.match_beats || want_entry;
         let tail_busy = self.tail.is_some();
         let snap_bars = self.match_beats;
-        // (Eight bars before the drop, or sixteen for a long fade.)
-        let want_bars = self.fade_bars.filter(|bars| *bars > 0).map_or(MIX_IN_BARS, |bars| f64::from(bars).max(MIX_IN_BARS));
+        // (Eight bars before the drop, or sixteen for a long fade; shorter
+        // for keys that do not go together.)
+        let set_bars = self.fade_bars.filter(|bars| *bars > 0).map_or(MIX_IN_BARS, |bars| f64::from(bars).max(MIX_IN_BARS));
+        let heard_key = self.heard.as_ref().and_then(|heard| heard.shape).and_then(|shape| shape.key);
+        let cue_key = self.cue.as_ref().and_then(|cue| cue.shape).and_then(|shape| shape.key);
+        let want_bars = key_bars(set_bars, heard_key, cue_key);
         let Some(cue) = self.cue.as_mut() else {
             return Ok(());
         };
@@ -4476,7 +4505,7 @@ mod tests {
     // ---- Mixes by bars and phrases ----
 
     fn shape(bpm: f64, downbeat: f64, steady: f64) -> Shape {
-        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, steady, outro: None, drop: None, exit: None, loudness: None }
+        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, steady, outro: None, drop: None, exit: None, loudness: None, key: None }
     }
 
     /// `matched_rig`, with whole analyses of a (120 BPM, bars from 0.5 s) and
@@ -4925,6 +4954,20 @@ mod tests {
         rig.run_into_fade();
         assert_eq!(rig.rate_of("b"), 1.0);
         assert!(!rig.snap().beat.matched);
+    }
+
+    #[test]
+    fn keys_set_how_long_two_tracks_overlap() {
+        let (a_minor, e_minor, f_sharp_major) = (Key::new(9, true), Key::new(4, true), Key::new(6, false));
+        assert_eq!(a_minor.camelot(), (8, 'A'));
+        assert_eq!(e_minor.camelot(), (9, 'A'));
+        assert_eq!(Key::new(0, false).camelot(), (8, 'B'));
+        let sure = |key: Key| Some((key, 0.1));
+        assert_eq!(key_bars(16.0, sure(a_minor), sure(e_minor)), 16.0, "a step round the wheel");
+        assert_eq!(key_bars(16.0, sure(a_minor), sure(Key::new(0, false))), 16.0, "relative");
+        assert_eq!(key_bars(16.0, sure(a_minor), sure(f_sharp_major)), 4.0, "a clash");
+        assert_eq!(key_bars(16.0, sure(a_minor), Some((f_sharp_major, 0.005))), 16.0, "unsure: as set");
+        assert_eq!(key_bars(16.0, sure(a_minor), sure(Key::new(11, true))), 8.0, "two steps up (an energy lift)");
     }
 
     #[test]

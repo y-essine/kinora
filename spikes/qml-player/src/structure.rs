@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::waveform::{Bin, PER_SECOND};
 
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 const BEATS_PER_BAR: usize = 4;
 /// Less than this share of the track known: it is not analysed.
 const KNOWN_SHARE: f64 = 0.9;
@@ -122,13 +122,16 @@ pub struct Structure {
     /// How loud the whole track is, in LUFS (EBU R128 integrated loudness).
     #[serde(default)]
     pub loudness: Option<f64>,
+    /// Its key, and how far it stood above the runner-up (see [`crate::key::of`]).
+    #[serde(default)]
+    pub key: Option<(crate::key::Key, f64)>,
 }
 
 impl Structure {
     /// Kept for a track that has no structure to find, so that it is not
     /// read again: no tempo, nothing steady.
     pub fn none() -> Self {
-        Self { version: VERSION, bpm: 0.0, downbeat: 0.0, bars_sure: false, phrase_bars: 0, sections: Vec::new(), steady: 0.0, drop: None, exit: None, loudness: None }
+        Self { version: VERSION, bpm: 0.0, downbeat: 0.0, bars_sure: false, phrase_bars: 0, sections: Vec::new(), steady: 0.0, drop: None, exit: None, loudness: None, key: None }
     }
 
     /// Seconds from one beat to the next.
@@ -397,6 +400,7 @@ pub fn analyse_with(bins: &[Bin], grid: &BeatGrid, accents: Option<&Accents>) ->
         drop: first_drop(&bars, phrase_start).map(|bar| bars[bar].at),
         exit: last_fall(&bars, phrase_start).map(|bar| bars[bar].at),
         loudness: None,
+        key: None,
     })
 }
 

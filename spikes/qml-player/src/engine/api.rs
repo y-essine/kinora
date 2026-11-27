@@ -200,6 +200,8 @@ pub struct Shape {
     pub exit: Option<f64>,
     /// How loud it is (LUFS).
     pub loudness: Option<f64>,
+    /// Its key, and how sure (see [`crate::key::of`]).
+    pub key: Option<(crate::key::Key, f64)>,
 }
 
 /// A mix brings a track in at least this many bars before its first drop
