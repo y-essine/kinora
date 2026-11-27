@@ -9,9 +9,10 @@
 //! The source a deck is given is decided when it loads and never changed
 //! under it: a track that started from the link finishes from the link.
 //!
-//! Ahead of time ([`Tracks::coming`]): the next two tracks of the session are
-//! resolved and fetched at low priority, and that work is cancelled when the
-//! queue changes. On a metered connection nothing is prefetched or fetched
+//! Ahead of time ([`Tracks::coming`]): the next tracks of the session (two,
+//! or a few more while the DJ puts them in order) are resolved and fetched at
+//! low priority, the soonest first, and that work is cancelled when the queue
+//! changes. On a metered connection nothing is prefetched or fetched
 //! whole: only what is played is streamed.
 
 use std::collections::HashMap;
@@ -31,6 +32,12 @@ use crate::{sources, timing};
 
 /// How long an answer about the connection is good for.
 const METERED_FRESH: Duration = Duration::from_secs(20);
+/// Ahead of time, this many tracks are fetched side by side (the next two);
+/// the ones after them wait for the line to be free, so that they never slow
+/// down the track that is needed first.
+const SIDE_BY_SIDE: usize = 2;
+/// How often a track further ahead looks whether the line is free.
+const LINE_FREE_EVERY: Duration = Duration::from_millis(500);
 /// The helper loads Python and yt-dlp this long after launch.
 const WARM_UP_AFTER: Duration = Duration::from_millis(1200);
 
@@ -331,7 +338,10 @@ impl Tracks {
                 return;
             }
             // One after the other: the first is the one that is needed first.
-            for id in next {
+            for (index, id) in next.into_iter().enumerate() {
+                while index >= SIDE_BY_SIDE && me.cache.busy() && me.plan.load(Ordering::SeqCst) == generation {
+                    tokio::time::sleep(LINE_FREE_EVERY).await;
+                }
                 if me.plan.load(Ordering::SeqCst) != generation {
                     return;
                 }
@@ -507,7 +517,9 @@ done
         let uri = rig.runtime.block_on(tracks.prepare("meteredmete", Prio::Now)).unwrap();
         assert_eq!(uri, rig.server.url, "plays from the link");
         // Ahead of time: not even the extraction.
-        tracks.coming(&["meteredmete".to_owned()], &["nextnextnex".to_owned(), "nextnextne2".to_owned()]);
+        // (Six: as many as the DJ asks for while it puts its queue in order.)
+        let next: Vec<String> = (1..=6).map(|n| format!("nextnextne{n}")).collect();
+        tracks.coming(&["meteredmete".to_owned()], &next);
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(rig.asked(), 1, "only the track that is played was resolved");
         assert_eq!(rig.server.stats.bytes.load(Ordering::SeqCst), 0, "not a byte fetched whole");
@@ -537,6 +549,21 @@ done
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(rig.asked(), 2, "nothing is fetched twice");
         assert!(tracks.cache.path_of("aheadahead2").is_some());
+    }
+
+    #[test]
+    fn tracks_further_ahead_are_fetched_too_after_the_next_ones() {
+        let Some(rig) = rig("further") else {
+            return;
+        };
+        let tracks = rig.tracks(false);
+        let next: Vec<String> = (1..=5).map(|n| format!("furtherfur{n}")).collect();
+        tracks.coming(&["nowplaying2".to_owned()], &next);
+        wait("all fetched and read", || next.iter().all(|id| tracks.cache.path_of(id).is_some() && tracks.analyser.phase(id) == Phase::Done));
+        assert_eq!(rig.asked(), 5, "one extraction each");
+        let asked = std::fs::read_to_string(rig.dir.join("asked")).unwrap();
+        let place = |id: &str| asked.lines().position(|line| line.contains(id)).unwrap();
+        assert!(next.windows(2).all(|pair| place(&pair[0]) < place(&pair[1])), "the soonest first: {asked}");
     }
 
     /// `KQ_MEASURE_FILE=<audio file> KQ_TIMING=1 cargo test --release -- measure_a_song --nocapture`:
