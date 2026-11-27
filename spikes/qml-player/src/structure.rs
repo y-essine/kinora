@@ -6,9 +6,11 @@
 //! 1. the tempo is refined over the whole track (the grid comes from its start);
 //! 2. the levels are averaged per beat, and the bar start is the one of the
 //!    four beats where the music changes most often;
-//! 3. the same per bar gives the phrase length and where phrases start;
-//! 4. the strongest changes cut the track into sections, named by their energy
-//!    against the rest of the track. What is unclear gets no name.
+//! 3. the bars are cut into sections that start on phrases where they can
+//!    (see [`phrases`]), which also says where phrases start and how long
+//!    they are;
+//! 4. the sections are named by their energy against the rest of the track.
+//!    What is unclear gets no name.
 
 use std::path::{Path, PathBuf};
 
@@ -17,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::waveform::{Bin, PER_SECOND};
 
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 const BEATS_PER_BAR: usize = 4;
 /// Less than this share of the track known: it is not analysed.
 const KNOWN_SHARE: f64 = 0.9;
@@ -57,9 +59,25 @@ const CHANGE_REACH: usize = 4;
 /// The smallest change of level that can start a section.
 const LEAST_CHANGE: f64 = 0.05;
 const SHORTEST_SECTION: usize = 4;
-const MOST_CUTS: usize = 24;
-/// Sixteen-bar phrases have to explain the changes this much better than eight.
-const LONG_PHRASE_GAIN: f64 = 1.25;
+/// What one more section costs, in squared units of the bars' levels (each
+/// about 0 to 1, weighted as in [`Level::weighed`]): a section has to explain
+/// that much more of the track than leaving its bars with their neighbours.
+const SECTION_COST: f64 = 0.4;
+/// What it costs more, in [`SECTION_COST`]s, to start a section off a phrase:
+/// on the four-bar line in the middle of one (half a phrase is common), on
+/// another even bar, on an odd one (a fill, almost never a new part).
+const HALF_PHRASE: f64 = 0.3;
+const OFF_FOUR: f64 = 3.0;
+const ODD_BAR: f64 = 4.0;
+/// Phrases are counted from the first bar with music when that cuts the
+/// track about as well as the best count (its cost within this of it).
+const FIRST_BAR_KEEPS: f64 = 1.01;
+/// A bar has music from this share of the loudest bar's energy.
+const MUSIC_FROM: f64 = 0.2;
+/// Phrases are sixteen bars when this share of the sections that start on
+/// an eight-bar line start on every other one, and at least this many do.
+const LONG_PHRASE_SHARE: f64 = 0.75;
+const LONG_PHRASE_LEAST: usize = 4;
 /// Where a part stands between the track's quiet (0) and loud (1) bars.
 const DROP_ENERGY: f64 = 0.6;
 const DROP_BASS: f64 = 0.7;
@@ -103,6 +121,10 @@ pub struct Structure {
     /// The bar start stood out from the other three beats.
     pub bars_sure: bool,
     pub phrase_bars: u32,
+    /// Where one phrase starts (a bar start; the track's phrases are counted
+    /// from it both ways). Phrases need not start with the track's first bar.
+    #[serde(default)]
+    pub phrase_from: f64,
     pub sections: Vec<Section>,
     /// How much of the track's onsets fall on its beats over the whole
     /// track (0 to 1; evenly spread onsets give about 0.08): how far its
@@ -125,13 +147,22 @@ pub struct Structure {
     /// Its key, and how far it stood above the runner-up (see [`crate::key::of`]).
     #[serde(default)]
     pub key: Option<(crate::key::Key, f64)>,
+    /// How likely it is that someone sings in each bar (0 to 1; see
+    /// [`crate::vocal`]), the first of them starting at [`Self::vocal_from`].
+    /// Empty: not known.
+    #[serde(default)]
+    pub vocal: Vec<f32>,
+    /// Where the first bar of [`Self::vocal`] starts: the bars as the
+    /// analysis found them (marking bar 1 by ear moves `downbeat`, not this).
+    #[serde(default)]
+    pub vocal_from: f64,
 }
 
 impl Structure {
     /// Kept for a track that has no structure to find, so that it is not
     /// read again: no tempo, nothing steady.
     pub fn none() -> Self {
-        Self { version: VERSION, bpm: 0.0, downbeat: 0.0, bars_sure: false, phrase_bars: 0, sections: Vec::new(), steady: 0.0, drop: None, exit: None, loudness: None, key: None }
+        Self { version: VERSION, bpm: 0.0, downbeat: 0.0, bars_sure: false, phrase_bars: 0, phrase_from: 0.0, sections: Vec::new(), steady: 0.0, drop: None, exit: None, loudness: None, key: None, vocal: Vec::new(), vocal_from: 0.0 }
     }
 
     /// Seconds from one beat to the next.
@@ -155,6 +186,36 @@ impl Structure {
         let (_, before) = self.sections.split_last()?;
         before.iter().rev().find(|section| matches!(section.kind, Kind::Build | Kind::Break)).map(|section| section.end)
     }
+
+    /// Listens for singing in the track's audio (mono `pcm` at `rate`), bar
+    /// by bar on its own bars. Nothing is kept for a track without a tempo.
+    pub fn hear_vocals(&mut self, pcm: &[f32], rate: u32) {
+        if !(self.bpm.is_finite() && self.bpm > 1.0) {
+            return;
+        }
+        let Some(curve) = crate::vocal::curve(pcm, rate) else {
+            return;
+        };
+        let (bar, seconds) = (self.bar(), pcm.len() as f64 / f64::from(rate.max(1)));
+        self.vocal_from = self.downbeat.rem_euclid(bar);
+        let bars = ((seconds - self.vocal_from) / bar).floor().max(0.0) as usize;
+        self.vocal = crate::vocal::per_bar(&curve, self.vocal_from, bar, bars);
+    }
+
+    /// The stretches of the track in which someone sings (start and end, in
+    /// seconds), whole bars each.
+    pub fn sung(&self) -> Vec<(f64, f64)> {
+        let bar = self.bar();
+        let mut parts: Vec<(f64, f64)> = Vec::new();
+        for (index, _) in crate::vocal::sung(&self.vocal).into_iter().enumerate().filter(|(_, sung)| *sung) {
+            let (start, end) = (self.vocal_from + index as f64 * bar, self.vocal_from + (index + 1) as f64 * bar);
+            match parts.last_mut() {
+                Some(last) if (last.1 - start).abs() < bar / 2.0 => last.1 = end,
+                _ => parts.push((start, end)),
+            }
+        }
+        parts
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -176,6 +237,11 @@ impl Level {
             + (self.mid - other.mid).abs()
             + (self.high - other.high).abs()
             + 1.5 * (self.punch - other.punch).abs()
+    }
+
+    /// The four levels as [`Self::change`] weighs them.
+    fn weighed(self) -> [f64; 4] {
+        [1.5 * self.low, self.mid, self.high, 1.5 * self.punch]
     }
 
     fn plus(self, other: Level) -> Level {
@@ -385,6 +451,9 @@ pub fn analyse_with(bins: &[Bin], grid: &BeatGrid, accents: Option<&Accents>) ->
         Some((phase, margin)) if margin >= ACCENT_MARGIN => (phase, true),
         _ => bar_phase(&beats),
     };
+    // Neither the kick and claps nor the bar-to-bar changes say: the beat
+    // most parts of the track start on (still a guess).
+    let phase = if bars_sure { phase } else { section_phase(&beats).unwrap_or(phase) };
     let bars: Vec<Bar> = beats[phase..]
         .chunks_exact(BEATS_PER_BAR)
         .map(|beats| Bar {
@@ -393,21 +462,22 @@ pub fn analyse_with(bins: &[Bin], grid: &BeatGrid, accents: Option<&Accents>) ->
         })
         .collect();
     let levels: Vec<Level> = bars.iter().map(|bar| bar.level).collect();
-    let change = changes(&levels, CHANGE_REACH, 2);
-    let (phrase_bars, phrase_start) = phrase(&change);
-    let cuts = cuts(&change, phrase_bars, phrase_start);
+    let Phrases { cuts, bars: phrase_bars, start: phrase_start } = phrases(&levels);
     Some(Structure {
         version: VERSION,
         bpm: 60.0 / period,
         downbeat: beats[phase].at,
         bars_sure,
         phrase_bars: phrase_bars as u32,
+        phrase_from: bars.get(phrase_start).map_or(beats[phase].at, |bar| bar.at),
         sections: sections(&bars, &cuts, duration),
         steady,
         drop: first_drop(&bars, phrase_start).map(|bar| bars[bar].at),
         exit: last_fall(&bars, phrase_start).map(|bar| bars[bar].at),
         loudness: None,
         key: None,
+        vocal: Vec::new(),
+        vocal_from: 0.0,
     })
 }
 
@@ -750,57 +820,136 @@ fn clearest(score: &[f64; BEATS_PER_BAR]) -> (usize, bool) {
     (best, score[best] > 0.0 && (score[best] - second) / score[best] >= BAR_MARGIN)
 }
 
-/// The phrase length in bars, and the bar a phrase starts on.
-fn phrase(change: &[f64]) -> (usize, usize) {
-    let best_of = |length: usize| {
-        (0..length)
-            .map(|offset| {
-                let picked: Vec<f64> = change.iter().skip(offset).step_by(length).map(|value| value * value).collect();
-                (picked.iter().sum::<f64>() / picked.len().max(1) as f64, offset)
-            })
-            .fold((-1.0, 0), |best, next| if next.0 > best.0 { next } else { best })
-    };
-    let (eight, eight_at) = best_of(8);
-    let (sixteen, sixteen_at) = best_of(16);
-    if sixteen >= eight * LONG_PHRASE_GAIN { (16, sixteen_at) } else { (8, eight_at) }
-}
-
-/// The bars where a new section starts, on phrase starts when one is at hand.
-fn cuts(change: &[f64], phrase_bars: usize, phrase_start: usize) -> Vec<usize> {
-    if change.len() < SHORTEST_SECTION * 2 + 1 {
-        return Vec::new();
+/// The beat (of four) on which most parts of the track start, when one
+/// clearly is: parts start on bar 1. The same changes as a bar start is read
+/// from in [`bar_phase`], but over [`CHANGE_REACH`] bars each side, where only
+/// a new part shows, and each one counted by how strong it is.
+fn section_phase(beats: &[Beat]) -> Option<usize> {
+    let reach = CHANGE_REACH * BEATS_PER_BAR;
+    if beats.len() < 2 * reach + 1 {
+        return None;
     }
-    // Only where a section can start: the jump from silence at the very
-    // start of a track must not set the bar for everything after it.
-    let inside = &change[SHORTEST_SECTION..=change.len() - SHORTEST_SECTION];
+    let levels: Vec<Level> = beats.iter().map(|beat| beat.level).collect();
+    let change = changes(&levels, reach, reach);
+    let inside = &change[reach..=change.len() - reach];
     let top = inside.iter().copied().fold(0.0, f64::max);
-    if top < LEAST_CHANGE {
-        return Vec::new();
-    }
     let usual = median(inside);
     let spread = median(&inside.iter().map(|value| (value - usual).abs()).collect::<Vec<_>>());
     let floor = (0.35 * top).max(usual + 2.5 * spread).max(LEAST_CHANGE);
-    let mut found: Vec<(f64, usize)> = Vec::new();
-    for bar in SHORTEST_SECTION..=change.len() - SHORTEST_SECTION {
-        if change[bar] < floor || change[bar] < change[bar - 1] || change[bar] <= change[bar + 1] {
-            continue;
-        }
-        let on_phrase = (bar - 1..=bar + 1)
-            .find(|near| near % phrase_bars == phrase_start % phrase_bars && change[*near] >= 0.6 * change[bar]);
-        found.push((change[bar], on_phrase.unwrap_or(bar)));
-    }
-    found.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let mut kept: Vec<usize> = Vec::new();
-    for (_, bar) in found {
-        let clear = bar >= SHORTEST_SECTION
-            && bar + SHORTEST_SECTION <= change.len()
-            && kept.iter().all(|other| other.abs_diff(bar) >= SHORTEST_SECTION);
-        if clear && kept.len() < MOST_CUTS {
-            kept.push(bar);
+    let mut votes = [0.0; BEATS_PER_BAR];
+    for beat in reach..change.len() - reach {
+        if change[beat] >= floor && change[beat] >= change[beat - 1] && change[beat] > change[beat + 1] {
+            votes[beat % BEATS_PER_BAR] += change[beat];
         }
     }
-    kept.sort_unstable();
-    kept
+    match clearest(&votes) {
+        (best, true) => Some(best),
+        _ => None,
+    }
+}
+
+// ---- Phrases and sections ----
+//
+// The idea is ClubCraft's (github.com/beneaze/ClubCraft, MIT OR Apache-2.0,
+// `crates/analysis/src/structure.rs`): instead of looking for the strongest
+// changes and then moving them onto phrases, the whole track is cut at once,
+// into the sections whose bars are most alike (the squared distance of each
+// bar from its section's mean), each section at a cost, and each cut off an
+// eight-bar line at a cost more. Dance music is made of eight-bar phrases,
+// sometimes halved; the cost says so without forbidding the exception.
+//
+// ClubCraft counts phrases from the first bar with music. Here every count
+// (the eight bars a phrase could start on) is tried, and the one that cuts
+// the track cheapest wins: a track may start with a pick-up, or with half a
+// phrase. The first bar with music wins a near tie.
+
+/// The bars at which the track's sections start, the phrase length in bars,
+/// and the bar one phrase starts on.
+struct Phrases {
+    cuts: Vec<usize>,
+    bars: usize,
+    start: usize,
+}
+
+/// The cheapest cut of `levels` into sections for phrases counted from bar
+/// `origin`: its cost, and where each section but the first starts.
+fn cut(levels: &[Level], origin: usize) -> (f64, Vec<usize>) {
+    let count = levels.len();
+    // Running sums, for the squared distance of any stretch from its mean.
+    let mut sums = vec![[0.0f64; 4]; count + 1];
+    let mut squares = vec![0.0f64; count + 1];
+    for (index, level) in levels.iter().enumerate() {
+        let weighed = level.weighed();
+        for band in 0..4 {
+            sums[index + 1][band] = sums[index][band] + weighed[band];
+        }
+        squares[index + 1] = squares[index] + weighed.iter().map(|value| value * value).sum::<f64>();
+    }
+    let apart = |from: usize, to: usize| {
+        let of_mean: f64 = (0..4).map(|band| (sums[to][band] - sums[from][band]).powi(2)).sum::<f64>() / (to - from) as f64;
+        (squares[to] - squares[from] - of_mean).max(0.0)
+    };
+    let off = |bar: usize| {
+        if bar == count {
+            return 0.0;
+        }
+        SECTION_COST
+            * match (bar + 8 - origin % 8) % 8 {
+                0 => 0.0,
+                4 => HALF_PHRASE,
+                2 | 6 => OFF_FOUR,
+                _ => ODD_BAR,
+            }
+    };
+    // The cheapest way to cut the bars before each bar, and where its last
+    // section starts.
+    let mut best = vec![f64::INFINITY; count + 1];
+    let mut from = vec![0usize; count + 1];
+    best[0] = 0.0;
+    for end in 1..=count {
+        for start in 0..end {
+            // (Only the track's first and last sections may be shorter:
+            // what is left before the first phrase, or after the last.)
+            if end - start < SHORTEST_SECTION && start != 0 && end != count {
+                continue;
+            }
+            let cost = best[start] + apart(start, end) + SECTION_COST + off(end);
+            if cost < best[end] {
+                (best[end], from[end]) = (cost, start);
+            }
+        }
+    }
+    let mut cuts = Vec::new();
+    let mut end = count;
+    while from[end] > 0 {
+        end = from[end];
+        cuts.push(end);
+    }
+    cuts.reverse();
+    (best[count], cuts)
+}
+
+/// The track's sections and phrases (see above). A track too short or too
+/// even to cut has eight-bar phrases from its first bar.
+fn phrases(levels: &[Level]) -> Phrases {
+    if levels.len() < SHORTEST_SECTION * 2 + 1 {
+        return Phrases { cuts: Vec::new(), bars: 8, start: 0 };
+    }
+    let found: Vec<(f64, Vec<usize>)> = (0..8).map(|origin| cut(levels, origin)).collect();
+    let cheapest = (0..8).min_by(|a, b| found[*a].0.total_cmp(&found[*b].0)).unwrap_or(0);
+    let loudest = levels.iter().map(|level| level.energy()).fold(0.0, f64::max);
+    let first = levels.iter().position(|level| level.energy() > MUSIC_FROM * loudest).unwrap_or(0) % 8;
+    let origin = if found[first].0 <= found[cheapest].0 * FIRST_BAR_KEEPS { first } else { cheapest };
+    let cuts = &found[origin].1;
+    // Sixteen bars, when the sections keep to every other eight-bar line.
+    let on_eight: Vec<usize> = cuts.iter().copied().filter(|cut| (cut + 8 - origin) % 8 == 0).collect();
+    let on = |second: usize| on_eight.iter().filter(|cut| (*cut + 16 - origin) % 16 == second).count();
+    let (second, most) = if on(8) > on(0) { (8, on(8)) } else { (0, on(0)) };
+    let long = on_eight.len() >= LONG_PHRASE_LEAST && most as f64 >= on_eight.len() as f64 * LONG_PHRASE_SHARE;
+    let (bars, start) = if long { (16, (origin + second) % 16) } else { (8, origin) };
+    // (A bar or two before the first phrase, or after the last, is no section.)
+    let cuts = cuts.iter().copied().filter(|cut| *cut >= SHORTEST_SECTION && cut + SHORTEST_SECTION <= levels.len()).collect();
+    Phrases { cuts, bars, start }
 }
 
 fn sections(bars: &[Bar], cuts: &[usize], duration: f64) -> Vec<Section> {
@@ -1056,6 +1205,90 @@ mod tests {
         let bins = track(120.0, 0.0, &[(64, 0.8, 0.6, 0.4)]);
         let found = analyse(&bins, &BeatGrid { bpm: 120.0, anchor: 0.0, confidence: 0.8 }).unwrap();
         assert!(found.sections.is_empty(), "{:?}", found.sections);
+    }
+
+    /// Bars at these levels, a part after the other: (bars, level).
+    fn parts(parts: &[(usize, f64)]) -> Vec<Level> {
+        parts.iter().flat_map(|&(bars, level)| std::iter::repeat_n(Level { low: level, mid: level, high: level * 0.8, punch: level * 0.5 }, bars)).collect()
+    }
+
+    #[test]
+    fn phrases_need_not_start_with_the_first_bar() {
+        // Four bars of intro, then parts of sixteen and thirty-two bars.
+        let found = phrases(&parts(&[(4, 0.2), (32, 0.9), (16, 0.3), (32, 0.9), (16, 0.2)]));
+        assert_eq!(found.cuts, [4, 36, 52, 84]);
+        assert_eq!((found.bars, found.start), (16, 4));
+        // A pick-up bar before the first phrase is no section of its own.
+        let found = phrases(&parts(&[(1, 0.0), (16, 0.4), (32, 0.9), (16, 0.3)]));
+        assert_eq!(found.cuts, [17, 49]);
+        assert_eq!(found.start % 8, 1);
+    }
+
+    #[test]
+    fn eight_and_sixteen_bar_parts_mixed_are_eight_bar_phrases() {
+        let found = phrases(&parts(&[(8, 0.2), (24, 0.9), (8, 0.3), (16, 0.9), (8, 0.5), (8, 0.2)]));
+        assert_eq!(found.cuts, [8, 32, 40, 56, 64]);
+        assert_eq!((found.bars, found.start), (8, 0));
+    }
+
+    #[test]
+    fn a_part_starts_on_its_phrase_not_on_the_fill_before_it() {
+        // The bar before the drop is half way there (a fill); the bar after
+        // the break's first is too (a tail). Both cuts are on the phrase.
+        let found = phrases(&parts(&[(15, 0.2), (1, 0.55), (32, 0.9), (1, 0.6), (15, 0.3), (16, 0.9)]));
+        assert_eq!(found.cuts, [16, 48, 64]);
+        // A change that small is not worth a section; a clear one off the
+        // phrases still is one, where it is.
+        assert!(phrases(&parts(&[(16, 0.5), (16, 0.52), (16, 0.5)])).cuts.is_empty());
+        assert_eq!(phrases(&parts(&[(16, 0.2), (21, 0.9), (27, 0.2)])).cuts, [16, 37]);
+        // Nothing to cut: eight-bar phrases from the first bar.
+        let even = phrases(&parts(&[(40, 0.7)]));
+        assert_eq!((even.cuts.len(), even.bars, even.start), (0, 8, 0));
+    }
+
+    #[test]
+    fn an_unsure_bar_start_is_the_beat_the_parts_start_on() {
+        // Beats at one level per part; the parts start two beats into the
+        // grid's bars (8 and 16 bars long).
+        let beats = |shift: usize| -> Vec<Beat> {
+            let levels = [0.2, 0.9, 0.3, 0.9, 0.2];
+            let lengths = [32 + shift, 64, 32, 64, 32];
+            let mut out = Vec::new();
+            for (level, length) in levels.iter().zip(lengths) {
+                for _ in 0..length {
+                    out.push(Beat { at: out.len() as f64 * 0.5, level: Level { low: *level, mid: *level, high: *level, punch: 0.0 }, hit: 0.0 });
+                }
+            }
+            out
+        };
+        for shift in 0..4 {
+            assert_eq!(section_phase(&beats(shift)), Some(shift), "parts start {shift} beats in");
+        }
+        // A track of one part says nothing.
+        let even: Vec<Beat> = (0..200).map(|index| Beat { at: index as f64 * 0.5, level: Level { low: 0.5, mid: 0.5, high: 0.5, punch: 0.0 }, hit: 0.0 }).collect();
+        assert_eq!(section_phase(&even), None);
+    }
+
+    #[test]
+    fn the_sung_parts_are_whole_bars_in_seconds() {
+        let mut found = Structure::none();
+        (found.bpm, found.downbeat, found.vocal_from, found.phrase_from) = (120.0, 0.5, 0.5, 8.5);
+        found.vocal = vec![0.1, 0.9, 0.8, 0.5, 0.2, 0.1, 0.7, 0.1];
+        assert_eq!(found.sung(), [(2.5, 8.5), (12.5, 14.5)]);
+        // Bar 1 marked elsewhere: the voice is where it was.
+        found.downbeat = 61.0;
+        assert_eq!(found.sung(), [(2.5, 8.5), (12.5, 14.5)]);
+        found.vocal.clear();
+        assert_eq!(found.sung(), []);
+        // Kept, and read again; an analysis kept before voices were listened for has none.
+        let dir = std::env::temp_dir().join(format!("kq-structure-vocal-{}", std::process::id()));
+        found.vocal = vec![0.25, 0.75];
+        store(&dir, "abcdefghijk", &found).unwrap();
+        assert_eq!(load(&dir, "abcdefghijk"), Some(found.clone()));
+        let old = serde_json::to_string(&found).unwrap().replace(",\"vocal\":[0.25,0.75]", "").replace(",\"vocal_from\":0.5", "");
+        let old: Structure = serde_json::from_str(&old).unwrap();
+        assert!(old.vocal.is_empty() && old.vocal_from == 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

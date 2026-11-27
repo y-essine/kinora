@@ -122,6 +122,7 @@ impl Marks {
     /// nearest the mark: its beats are finer than a key press) and makes
     /// them sure; the drop and the outro replace the guessed ones, on the
     /// bar lines as they are then. Guesses that stay move onto those too.
+    /// A marked drop is also where the phrases are counted from.
     pub fn over(&self, mut found: Structure) -> Structure {
         let has_grid = found.bpm.is_finite() && found.bpm > 1.0;
         if !has_grid {
@@ -137,10 +138,14 @@ impl Marks {
             let downbeat = found.downbeat;
             found.drop = found.drop.map(|at| nearest(at, bar, downbeat));
             found.exit = found.exit.map(|at| nearest(at, bar, downbeat));
+            found.phrase_from = nearest(found.phrase_from, bar, downbeat);
         }
         let downbeat = found.downbeat;
         if let Some(drop) = self.drop {
-            found.drop = Some(nearest(drop, bar, downbeat));
+            let drop = nearest(drop, bar, downbeat);
+            found.drop = Some(drop);
+            // (A drop starts a phrase: the phrases are counted from it.)
+            found.phrase_from = drop;
         }
         if let Some(outro) = self.outro {
             let outro = nearest(outro, bar, downbeat);
