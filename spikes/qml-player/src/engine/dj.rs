@@ -153,6 +153,10 @@ const FILTER_TO: f64 = 1500.0;
 /// A track's last fall (its outro) is where a mix ends only from this share
 /// of the track on: an earlier one is a breakdown with more to come.
 const EXIT_SHARE: f64 = 0.7;
+/// A mix that cannot match the beats echoes the outgoing track out: a beat
+/// sent into its echo, then only the echo, while the incoming track comes in
+/// over this many of the outgoing beats (the echo's tail).
+const ECHO_BEATS: f64 = 4.0;
 /// A track's whole analysis is looked for this often until it is there.
 const SHAPE_EVERY: f64 = 1.0;
 
@@ -484,6 +488,8 @@ struct Mix {
     looped: Option<f64>,
     /// The outgoing track is taken out by a rising high-pass.
     filter_out: bool,
+    /// The outgoing track is echoed out, on this beat (heard seconds).
+    echo_out: Option<f64>,
     known: Option<TrackBeats>,
     /// How long the fade takes.
     fade: f64,
@@ -672,9 +678,11 @@ impl<D: Deck> DjEngine<D> {
     fn bass_home(&mut self) {
         self.set_bass(0, 0.0);
         self.set_bass(1, 0.0);
-        // (And any filter off.)
-        self.decks[0].set_filter(None);
-        self.decks[1].set_filter(None);
+        // (And any filter or echo off.)
+        for deck in 0..2 {
+            self.decks[deck].set_filter(None);
+            self.decks[deck].set_echo(0.0, 1.0);
+        }
     }
 
     /// Asks for the whole analysis of the heard and the next track until it
@@ -812,6 +820,18 @@ impl<D: Deck> DjEngine<D> {
         self.set_bass(live, BASS_CUT * done);
     }
 
+    /// A track echoed out: its first beat from the fade on goes into its
+    /// echo, then nothing more of it but the echo.
+    fn step_echo(&mut self, now: f64) {
+        let Some((Some(beat), Stage::Running { began })) = self.mix.as_ref().map(|mix| (mix.echo_out, mix.stage)) else {
+            return;
+        };
+        let into = now - began;
+        let (send, dry) = if into < 0.0 { (0.0, 1.0) } else if into < beat { (1.0, 1.0) } else { (0.0, 0.0) };
+        let live = self.live;
+        self.decks[live].set_echo(send, dry);
+    }
+
     /// A track taken out by filter: over the second half of the fade, a
     /// high-pass rises (evenly in pitch) from [`FILTER_FROM`] to [`FILTER_TO`].
     fn step_filter(&mut self, now: f64) {
@@ -845,7 +865,9 @@ impl<D: Deck> DjEngine<D> {
                 Stage::Running { began } => {
                     let at = self.paused_at.unwrap_or(now);
                     let gains = equal_power(progress(at, began, mix.fade));
-                    (gains.outgoing, gains.incoming)
+                    // (Echoed out, the track's own level stays: its echo
+                    // fades by itself.)
+                    (if mix.echo_out.is_some() { 1.0 } else { gains.outgoing }, gains.incoming)
                 }
                 _ => (1.0, 0.0),
             };
@@ -1237,6 +1259,9 @@ impl<D: Deck> DjEngine<D> {
                 && ((at - cue.start).abs() > 0.05 || (preroll - cue.preroll).abs() > 0.05 || looped != cue.looped)
             {
                 self.decks[other].set_loop(looped);
+                if let Some(shape) = cue.shape.filter(|shape| shape.bpm > 1.0) {
+                    self.decks[other].set_echo_beat(shape.beat());
+                }
                 self.decks[other].seek(at - preroll);
                 cue.start = at;
                 cue.preroll = preroll;
@@ -1496,6 +1521,7 @@ impl<D: Deck> DjEngine<D> {
             preroll: cue.preroll,
             looped: cue.looped,
             filter_out,
+            echo_out: None,
             known: cue.known,
             fade,
             stage: Stage::Waiting { since: now },
@@ -1515,6 +1541,11 @@ impl<D: Deck> DjEngine<D> {
     /// outlasts the outgoing track.
     fn run_incoming(&mut self, now: f64) {
         let other = self.other();
+        let match_beats = self.match_beats;
+        // (The outgoing beat, for an echo out: its own, else a guess.)
+        let (beat_out, rate_out) = self.heard.as_ref().map_or((0.5, 1.0), |heard| {
+            (heard.shape.filter(|shape| shape.bpm > 1.0).map_or(0.5, |shape| shape.beat()), heard.rate.max(0.01))
+        });
         let outgoing = &self.decks[self.live];
         let left = match (outgoing.state(), outgoing.duration()) {
             (DeckState::Playing, Some(length)) => Some((length - outgoing.position()).max(0.0)),
@@ -1537,6 +1568,14 @@ impl<D: Deck> DjEngine<D> {
         // planned to, on the incoming drop.)
         let in_cue = (unheard - mix.preroll).max(0.0) / mix.rate.max(0.01);
         mix.fade = (mix.fade - in_cue).max(0.0);
+        // Beats that cannot be matched are not blended: the outgoing track
+        // is echoed out on its own beat while the incoming one comes in.
+        if match_beats && mix.sync.is_none() && !mix.out_gone && mix.fade > 0.0 {
+            let beat = beat_out / rate_out;
+            mix.echo_out = Some(beat);
+            mix.fade = ECHO_BEATS * beat;
+            mix.filter_out = false;
+        }
         if mix.out_gone {
             mix.fade = 0.0;
         } else if let Some(left) = left {
@@ -1694,6 +1733,7 @@ impl<D: Deck> DjEngine<D> {
                 }
                 self.step_bass(now);
                 self.step_filter(now);
+                self.step_echo(now);
                 self.follow(now);
             }
         }
@@ -2683,6 +2723,7 @@ mod tests {
         loop_from: Option<f64>,
         loop_done: bool,
         filter: Option<f64>,
+        echo: (f64, f64),
     }
 
     #[derive(Clone)]
@@ -2712,6 +2753,7 @@ mod tests {
                     loop_from: None,
                     loop_done: false,
                     filter: None,
+                    echo: (0.0, 1.0),
                 })),
                 world,
             }
@@ -2770,6 +2812,7 @@ mod tests {
             d.bass = 0.0;
             (d.looped, d.loop_from, d.loop_done) = (None, None, false);
             d.filter = None;
+            d.echo = (0.0, 1.0);
         }
         fn play(&mut self) {
             let mut d = self.inner.lock().unwrap();
@@ -2803,6 +2846,9 @@ mod tests {
         }
         fn set_filter(&mut self, hz: Option<f64>) {
             self.inner.lock().unwrap().filter = hz;
+        }
+        fn set_echo(&mut self, send: f64, dry: f64) {
+            self.inner.lock().unwrap().echo = (send, dry);
         }
         fn set_loop(&mut self, seconds: Option<f64>) {
             let mut d = self.inner.lock().unwrap();
@@ -4801,6 +4847,26 @@ mod tests {
         rig.run_into_fade();
         assert_eq!(rig.rate_of("b"), 1.0);
         assert!(!rig.snap().beat.matched);
+    }
+
+    #[test]
+    fn tempos_too_far_apart_echo_the_outgoing_track_out() {
+        let mut rig = matched_rig(&["a", "b", "c"]);
+        rig.script().shapes.insert("a".to_owned(), shape(120.0, 0.5, 0.3));
+        rig.script().beats.insert("b".to_owned(), TrackBeats::new(Some(grid(150.0, 0.1)), 45.0));
+        rig.run_into_fade();
+        until_b_plays(&mut rig, 5.0);
+        rig.step(TICK);
+        let echo = |rig: &Rig| rig.deck_of("a").unwrap().inner.lock().unwrap().echo;
+        assert_eq!(echo(&rig), (1.0, 1.0), "its first beat into the echo");
+        let master = rig.snap().master;
+        rig.run(0.6);
+        assert_eq!(echo(&rig), (0.0, 0.0), "then only the echo");
+        assert!(close(rig.gain_of("a"), master, 1e-9), "whose level stays");
+        assert!(rig.gain_of("b") > 0.0);
+        // Four beats of a (2 s), and b plays on its own.
+        assert!(rig.run_until(1.6, |s| s.phase == Phase::Playing));
+        assert_eq!(rig.deck_of("b").unwrap().inner.lock().unwrap().echo, (0.0, 1.0));
     }
 
     #[test]

@@ -62,6 +62,13 @@ pub trait Deck: Send {
     /// Filters out what is below `hz` (a sweep up takes a track out); `None`:
     /// nothing filtered. Back to `None` on `load`.
     fn set_filter(&mut self, _hz: Option<f64>) {}
+    /// The beat (seconds) its echo repeats on, for the chain set on its next
+    /// seek: the track's own.
+    fn set_echo_beat(&mut self, _seconds: f64) {}
+    /// How much of it goes into its echo, and how much of itself is kept
+    /// (`0.0..=1.0`): an echo out sends a beat in, then keeps nothing but the
+    /// echo. Back to (0, 1) on `load`.
+    fn set_echo(&mut self, _send: f64, _dry: f64) {}
     fn state(&self) -> DeckState;
     /// The position being heard now, in seconds of the track.
     fn position(&self) -> f64;

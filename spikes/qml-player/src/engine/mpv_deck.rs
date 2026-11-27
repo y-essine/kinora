@@ -570,8 +570,10 @@ enum Command {
     Gain(f64),
     Rate(f64),
     Bass(f64),
-    /// The filter chain, with this loop (seconds) or none.
-    Loop(Option<f64>),
+    /// The filter chain, with this loop (seconds) or none, and this echo beat.
+    Chain(Option<f64>, f64),
+    /// What goes into the echo and what is kept of the track itself.
+    Echo(f64, f64),
     /// The high-pass sweep: its frequency, or none (and whether that changes).
     Filter(Option<f64>, bool),
 }
@@ -589,6 +591,10 @@ pub struct MpvDeck {
     loop_from: Option<f64>,
     loop_played: bool,
     filter: Option<f64>,
+    /// The echo's beat asked for, the one in the chain, and its levels.
+    echo_beat: f64,
+    chain_beat: f64,
+    echo: (f64, f64),
 }
 
 /// Each deck's filter chain. scaletempo2 with a 10 ms window: with its
@@ -600,14 +606,27 @@ pub struct MpvDeck {
 /// exactly the input (measured flat to 0.01 dB on noise); muted, it takes 47 dB
 /// off below 80 Hz and 25 dB at 80 to 150 Hz, and almost nothing above
 /// 400 Hz (a -24 dB shelf took 22 dB off the sub-bass and 2 to 7 dB of the mids).
-const BASS_FILTER: &str = "scaletempo2=window-size=10:search-interval=15,@kqbass:lavfi=[acrossover=split=250:order=4th[lo][hi];[lo]volume@kqlow=1[low];[low][hi]amix=inputs=2:normalize=0,highpass@kqhp=f=20:mix=0]";
+/// Last, an echo for taking a track out: what is sent into it (`kqsend`, at
+/// first nothing) comes back a beat (`echo`, seconds), two and three later,
+/// fading, next to the track itself (`kqdry`).
+fn chain(echo: f64) -> String {
+    let beat = (echo.clamp(0.2, 2.0) * 1000.0).round();
+    format!(
+        "scaletempo2=window-size=10:search-interval=15,@kqbass:lavfi=[acrossover=split=250:order=4th[lo][hi];[lo]volume@kqlow=1[low];[low][hi]amix=inputs=2:normalize=0,highpass@kqhp=f=20:mix=0,asplit[dry][send];[send]volume@kqsend=0,aecho=1:1:{beat}|{}|{}:0.5|0.25|0.12[echo];[dry]volume@kqdry=1[kept];[kept][echo]amix=inputs=2:normalize=0]",
+        beat * 2.0,
+        beat * 3.0
+    )
+}
+
+/// The echo's beat until a track's own is known.
+const ECHO_BEAT: f64 = 0.5;
 
 /// The filter chain with a loop of `seconds` in front: the audio from where
 /// it was last sought to is played twice (aloop counts from the graph's first
 /// sample, and mpv starts the graph again on a seek), at a fixed rate so that
 /// the loop is whole samples.
-fn loop_filter(seconds: f64) -> String {
-    format!("lavfi=[aresample={LOOP_RATE},aloop=loop=1:size={}:start=0],{BASS_FILTER}", (seconds * f64::from(LOOP_RATE)).round() as u64)
+fn loop_filter(seconds: f64, echo: f64) -> String {
+    format!("lavfi=[aresample={LOOP_RATE},aloop=loop=1:size={}:start=0],{}", (seconds * f64::from(LOOP_RATE)).round() as u64, chain(echo))
 }
 const LOOP_RATE: u32 = 48_000;
 
@@ -644,8 +663,8 @@ impl MpvDeck {
             // Always in the chain: mpv would otherwise add it for a speed
             // other than 1 and take it out again, and that is a click
             // (measured on a pure tone). In place, no rate change is audible.
-            // (The bass control follows it: see `BASS_FILTER`.)
-            ("af", BASS_FILTER),
+            // (The bass control follows it: see `chain`.)
+            ("af", &chain(ECHO_BEAT)),
             ("audio-client-name", "kinora"),
         ] {
             mpv.option(name, value)?;
@@ -688,6 +707,9 @@ impl MpvDeck {
             loop_from: None,
             loop_played: false,
             filter: None,
+            echo_beat: ECHO_BEAT,
+            chain_beat: ECHO_BEAT,
+            echo: (0.0, 1.0),
         })
     }
 
@@ -711,9 +733,13 @@ impl Deck for MpvDeck {
     fn load(&mut self, uri: &str, start: f64) {
         let start = if start.is_finite() { start.max(0.0) } else { 0.0 };
         if self.loop_from.is_some() || self.looped.is_some() {
-            self.send(Command::Loop(None));
+            self.send(Command::Chain(None, self.chain_beat));
         }
         (self.looped, self.loop_from, self.loop_played) = (None, None, false);
+        if self.echo != (0.0, 1.0) {
+            self.echo = (0.0, 1.0);
+            self.send(Command::Echo(0.0, 1.0));
+        }
         // (A new file plays through the chain as it is: unfiltered.)
         if self.filter.take().is_some() {
             self.send(Command::Filter(None, true));
@@ -811,15 +837,19 @@ impl Deck for MpvDeck {
         if self.loop_played && self.looped.is_some() {
             self.looped = None;
         }
-        if self.looped.is_some() || self.loop_from.is_some() {
+        if self.looped.is_some() || self.loop_from.is_some() || self.echo_beat != self.chain_beat {
             self.loop_from = self.looped.map(|_| seconds);
-            self.send(Command::Loop(self.looped));
-            // (A new chain starts with its bass in and unfiltered.)
+            self.chain_beat = self.echo_beat;
+            self.send(Command::Chain(self.looped, self.chain_beat));
+            // (A new chain starts with its bass in, unfiltered, no echo.)
             if self.bass != 0.0 {
                 self.send(Command::Bass(self.bass));
             }
             if self.filter.is_some() {
                 self.send(Command::Filter(self.filter, true));
+            }
+            if self.echo != (0.0, 1.0) {
+                self.send(Command::Echo(self.echo.0, self.echo.1));
             }
         }
         let now = self.inner.now();
@@ -864,6 +894,20 @@ impl Deck for MpvDeck {
         if rate != self.rate {
             self.rate = rate;
             self.send(Command::Rate(rate));
+        }
+    }
+
+    fn set_echo_beat(&mut self, seconds: f64) {
+        if seconds.is_finite() && seconds > 0.0 {
+            self.echo_beat = seconds;
+        }
+    }
+
+    fn set_echo(&mut self, send: f64, dry: f64) {
+        let levels = (send.clamp(0.0, 1.0), dry.clamp(0.0, 1.0));
+        if levels != self.echo {
+            self.echo = levels;
+            self.send(Command::Echo(levels.0, levels.1));
         }
     }
 
@@ -1083,8 +1127,15 @@ impl Worker {
                     self.mpv.command(&[c"af-command", c"kqbass", c"mix", mix, c"highpass"]);
                 }
             }
-            Command::Loop(seconds) => {
-                let chain = seconds.map_or_else(|| BASS_FILTER.to_owned(), loop_filter);
+            Command::Echo(send, dry) => {
+                for (level, target) in [(send, c"volume@kqsend"), (dry, c"volume@kqdry")] {
+                    if let Ok(level) = CString::new(format!("{level:.3}")) {
+                        self.mpv.command(&[c"af-command", c"kqbass", c"volume", &level, target]);
+                    }
+                }
+            }
+            Command::Chain(seconds, echo) => {
+                let chain = seconds.map_or_else(|| chain(echo), |seconds| loop_filter(seconds, echo));
                 if let Ok(chain) = CString::new(chain) {
                     self.mpv.command(&[c"set", c"af", &chain]);
                 }
@@ -1093,7 +1144,7 @@ impl Worker {
                 let gain = if db <= BASS_KILL { "0".to_owned() } else { format!("{db:.1}dB") };
                 if let Ok(gain) = CString::new(gain) {
                     // (Fails harmlessly while no file plays: a new file starts flat.)
-                    self.mpv.command(&[c"af-command", c"kqbass", c"volume", &gain, c"volume"]);
+                    self.mpv.command(&[c"af-command", c"kqbass", c"volume", &gain, c"volume@kqlow"]);
                 }
             }
         }
