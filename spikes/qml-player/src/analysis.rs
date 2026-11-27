@@ -520,6 +520,12 @@ mod tests {
                     format!("{n}{l} ({} {}) margin {margin:.3}", ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"][k.tonic as usize], if k.minor { "minor" } else { "major" })
                 }),
             );
+            // Where its phrases are counted from, and the bars its parts start on.
+            if let Some(found) = found.as_ref().filter(|found| found.bpm > 1.0) {
+                let in_bars = |at: f64| ((at - found.downbeat.rem_euclid(bar)) / bar).round();
+                let starts: Vec<String> = found.sections.iter().skip(1).map(|section| format!("{:.0}", in_bars(section.start))).collect();
+                println!("{id}   phrases of {} from bar {:.0} | parts from bars {}", found.phrase_bars, in_bars(found.phrase_from), starts.join(" "));
+            }
             // How sung each bar is (in hundredths), then the sung parts in bars.
             if let Some(found) = found.as_ref().filter(|found| !found.vocal.is_empty()) {
                 let bars: Vec<String> = found.vocal.iter().map(|bar| format!("{:.0}", bar * 100.0)).collect();

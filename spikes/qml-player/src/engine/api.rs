@@ -191,6 +191,9 @@ pub struct Shape {
     pub downbeat: f64,
     pub bars_sure: bool,
     pub phrase_bars: u32,
+    /// Where one phrase starts (a bar start): its phrases, and the four-bar
+    /// lines between them, are counted from there.
+    pub phrase_from: f64,
     pub steady: f64,
     /// Where its outro starts, when it has one.
     pub outro: Option<f64>,
@@ -319,10 +322,10 @@ impl Shape {
     }
 
     /// The last start, at or before `latest`, of a stretch of `every` bars
-    /// counted from the downbeat.
+    /// counted from where a phrase starts.
     pub fn bars_before(&self, latest: f64, every: u32) -> f64 {
         let span = self.bar() * f64::from(every.max(1));
-        let first = self.downbeat.rem_euclid(span);
+        let first = self.phrase_from.rem_euclid(span);
         first + ((latest - first) / span).floor() * span
     }
 }

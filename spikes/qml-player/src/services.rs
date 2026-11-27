@@ -230,6 +230,7 @@ impl Services for CoreServices {
             downbeat: found.downbeat,
             bars_sure: found.bars_sure,
             phrase_bars: found.phrase_bars,
+            phrase_from: found.phrase_from,
             steady: found.steady,
             outro: found.outro(),
             drop: found.drop,

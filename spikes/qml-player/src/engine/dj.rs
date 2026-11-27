@@ -5047,7 +5047,7 @@ mod tests {
     // ---- Mixes by bars and phrases ----
 
     fn shape(bpm: f64, downbeat: f64, steady: f64) -> Shape {
-        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, steady, outro: None, drop: None, exit: None, build_end: None, loudness: None, key: None, sung: Default::default() }
+        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, phrase_from: downbeat, steady, outro: None, drop: None, exit: None, build_end: None, loudness: None, key: None, sung: Default::default() }
     }
 
     /// `matched_rig`, with whole analyses of a (120 BPM, bars from 0.5 s) and
