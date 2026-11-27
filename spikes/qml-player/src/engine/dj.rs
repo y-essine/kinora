@@ -46,6 +46,7 @@ use super::api::{
     self, BeatView, Command, Deck, DeckEvent, DeckRole, DeckState, DeckView, DjDriver, FADE_BAR_CHOICES,
     GridFrom, MIX_IN_BARS, Phase, Services, Shape, Snapshot, SyncView, TrackView, bars_for_plain, plain_fade_for,
 };
+use super::order::{self, Arranger};
 
 /// The next track is got ready once the current one has been on for this long.
 const WARM_AFTER: f64 = 3.0;
@@ -63,7 +64,8 @@ const REQUEST_TIMEOUT: f64 = 40.0;
 const REFILL_PAUSE: f64 = 15.0;
 /// ...but not that long when the music has stopped for lack of tracks.
 const STARVED_REFILL_PAUSE: f64 = 1.0;
-/// How many of the next tracks are got ready ahead of time.
+/// How many of the next tracks are got ready ahead of time ([`order::AHEAD`]
+/// of them while the queue is put in order: see [`DjEngine::arrange`]).
 const PREFETCH: usize = 2;
 /// A fade cut short (another change of track), or a deck brought back to full
 /// volume, takes this long.
@@ -178,7 +180,7 @@ fn blend_out(x: f64) -> (f64, f64, f64) {
 }
 
 /// Keys found with less of a margin than this are left out of a mix's choices.
-const KEY_SURE: f64 = 0.02;
+pub(super) const KEY_SURE: f64 = 0.02;
 
 /// How many bars a mix may overlap two keys: as set when they go together
 /// (the same, relative, a step round the Camelot wheel), at most eight for a
@@ -616,6 +618,8 @@ pub struct DjEngine<D: Deck> {
     beat: BeatView,
     /// What [`Services::coming`] was last told.
     told: Option<(Vec<String>, Vec<String>)>,
+    /// Puts the next tracks in the order that mixes best (see [`order`]).
+    arranger: Arranger,
 }
 
 impl<D: Deck> DjEngine<D> {
@@ -665,12 +669,15 @@ impl<D: Deck> DjEngine<D> {
             error: None,
             beat: BeatView::default(),
             told: None,
+            arranger: Arranger::default(),
         }
     }
 
     /// Tells the services which tracks are heard or on their way and which
-    /// two come after them, when that changed.
+    /// come after them (two, or more while they are put in order: their
+    /// analyses are what the order goes by), when that changed.
     fn tell_services(&mut self) {
+        let ahead = if self.match_beats { order::AHEAD } else { PREFETCH };
         let mut now: Vec<String> = Vec::new();
         for id in [
             self.heard.as_ref().map(|heard| &heard.track.id),
@@ -690,7 +697,7 @@ impl<D: Deck> DjEngine<D> {
                 .iter()
                 .map(|track| track.id.clone())
                 .filter(|id| !now.contains(id))
-                .take(PREFETCH)
+                .take(ahead)
                 .collect()
         });
         let told = (now, next);
@@ -698,6 +705,24 @@ impl<D: Deck> DjEngine<D> {
             self.services.coming(&told.0, &told.1);
             self.told = Some(told);
         }
+    }
+
+    /// While "Match Beats" is on, the next few tracks are kept in the order
+    /// that mixes best (see [`order`]), again whenever a track changes, an
+    /// analysis arrives or the queue does. The next track stays next once it
+    /// is being got ready: what is on the other deck is never swapped.
+    fn arrange(&mut self, now: f64) {
+        if !self.match_beats {
+            return;
+        }
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let cued = self
+            .cue
+            .as_ref()
+            .is_some_and(|cue| !cue.now && session.peek_next().is_some_and(|next| next.id == cue.track.id));
+        self.arranger.arrange(session, self.services.as_ref(), cued, now);
     }
 
     fn other(&self) -> usize {
@@ -1056,6 +1081,7 @@ impl<D: Deck> DjEngine<D> {
         self.gave_up = None;
         self.error = None;
         self.beat = BeatView::default();
+        self.arranger = Arranger::default();
     }
 
     fn start(&mut self, seed: DjSeed, now: f64) {
@@ -2040,6 +2066,10 @@ impl<D: Deck> DjEngine<D> {
                     break;
                 }
             }
+            // What was on its way is next again, whatever order would be best.
+            if let Some(next) = session.peek_next() {
+                self.arranger.place(&next.id);
+            }
         }
         if let Some(id) = dropped {
             session.remove(id);
@@ -2393,6 +2423,10 @@ impl<D: Deck> DjEngine<D> {
                 return;
             }
         }
+        // "Next" returns to the track that is left: it keeps its place.
+        if can_go_back && let Some(current) = self.session.as_ref().and_then(DjSession::current) {
+            self.arranger.place(&current.id);
+        }
         let target = self
             .session
             .as_mut()
@@ -2675,6 +2709,7 @@ impl<D: Deck> DjDriver for DjEngine<D> {
             Command::PlayNext(id) => {
                 if let Some(session) = self.session.as_mut() {
                     session.move_to(&id, 0);
+                    self.arranger.place(&id);
                 }
             }
             Command::Remove(id) => {
@@ -2685,6 +2720,7 @@ impl<D: Deck> DjDriver for DjEngine<D> {
             Command::MoveTo(id, index) => {
                 if let Some(session) = self.session.as_mut() {
                     session.move_to(&id, index);
+                    self.arranger.place(&id);
                 }
             }
             Command::Enqueue(track) => {
@@ -2699,6 +2735,7 @@ impl<D: Deck> DjDriver for DjEngine<D> {
                 if let Some(session) = self.session.as_mut()
                     && session.current().is_none_or(|current| current.id != track.id)
                 {
+                    self.arranger.place(&track.id);
                     session.play_next(track);
                 }
             }
@@ -2717,6 +2754,7 @@ impl<D: Deck> DjDriver for DjEngine<D> {
             return;
         }
         self.poll_refill(now);
+        self.arrange(now);
         self.tell_services();
         self.refresh_shapes(now);
         let live = std::mem::take(&mut seen[self.live]);
@@ -5490,5 +5528,144 @@ mod tests {
         let live = rig.engine.live;
         assert_eq!(snap.decks[live].track.as_ref().unwrap().id, "a");
         assert_eq!(snap.decks[1 - live].track.as_ref().unwrap().id, "b");
+    }
+
+    // ---- The queue put in order ----
+
+    /// A radio of these tracks at these tempos (0: not analysed yet), the
+    /// first one playing. (A radio: a playlist that is not shuffled keeps
+    /// its own order.)
+    fn radio(match_beats: bool, tempos: &[(&str, f64)]) -> Rig {
+        let mut rig = Rig::new();
+        rig.cmd(Command::SetMatchBeats(match_beats));
+        let ids: Vec<&str> = tempos.iter().map(|(id, _)| *id).collect();
+        for (id, bpm) in tempos {
+            rig.know(id);
+            if *bpm > 0.0 {
+                rig.script().shapes.insert((*id).to_owned(), shape(*bpm, 0.0, 0.3));
+            }
+        }
+        rig.cmd(Command::Start(seed()));
+        let shuffled = DjSeed::Playlist { id: "PLtest".to_owned(), title: None, shuffle: true };
+        let options = DjOptions { avoid_repeats: true, refill_below: 0 };
+        rig.answer_start(Ok(DjSession::start(shuffled, options, page(tracks(&ids)))));
+        rig.run(0.3);
+        rig
+    }
+
+    #[test]
+    fn the_queue_is_put_in_the_order_that_avoids_a_tempo_jump() {
+        // As the radio has them, x (140 BPM) comes between tracks at 125.
+        let mut rig = radio(true, &[("a", 125.0), ("b", 125.0), ("x", 140.0), ("c", 125.0), ("d", 126.0)]);
+        assert_eq!(rig.current().as_deref(), Some("a"));
+        assert_eq!(rig.queue(), ["b", "c", "d", "x"]);
+        rig.run(3.5);
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused), "the next track is warmed as ever");
+        // The order holds when the music moves on.
+        rig.cmd(Command::Next);
+        assert!(rig.run_until(90.0, |s| s.phase == Phase::Playing && s.current.as_ref().is_some_and(|t| t.id == "b")));
+        rig.run(4.0);
+        assert_eq!(rig.queue(), ["c", "d", "x"]);
+        assert_eq!(rig.state_of("c"), Some(DeckState::Paused));
+    }
+
+    #[test]
+    fn without_match_beats_the_queue_is_left_as_the_radio_had_it() {
+        let mut rig = radio(false, &[("a", 125.0), ("b", 125.0), ("x", 140.0), ("c", 125.0), ("d", 126.0)]);
+        rig.run(2.0);
+        assert_eq!(rig.queue(), ["b", "x", "c", "d"]);
+        // Turned on while it plays: from then on.
+        rig.cmd(Command::SetMatchBeats(true));
+        rig.run(0.1);
+        assert_eq!(rig.queue(), ["b", "c", "d", "x"]);
+    }
+
+    #[test]
+    fn a_queue_whose_tracks_go_together_or_are_not_known_keeps_its_order() {
+        let mut rig = radio(true, &[("a", 125.0), ("b", 125.0), ("c", 125.0), ("d", 125.0), ("e", 125.0)]);
+        rig.run(2.0);
+        assert_eq!(rig.queue(), ["b", "c", "d", "e"]);
+        let mut rig = radio(true, &[("a", 0.0), ("b", 0.0), ("c", 0.0), ("d", 0.0)]);
+        rig.run(2.0);
+        assert_eq!(rig.queue(), ["b", "c", "d"]);
+    }
+
+    #[test]
+    fn an_analysis_that_arrives_puts_the_queue_in_order_again() {
+        let mut rig = radio(true, &[("a", 125.0), ("b", 125.0), ("x", 0.0), ("c", 125.0), ("d", 125.0)]);
+        rig.run(4.0);
+        assert_eq!(rig.queue(), ["b", "x", "c", "d"], "nothing moves on a guess");
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused));
+        rig.script().shapes.insert("x".to_owned(), shape(140.0, 0.0, 0.3));
+        rig.run(1.5);
+        assert_eq!(rig.queue(), ["b", "c", "d", "x"]);
+        assert_eq!(rig.state_of("b"), Some(DeckState::Paused), "b is still the one that is warm");
+        assert_eq!(rig.script().prepared.iter().filter(|id| *id == "b").count(), 1);
+    }
+
+    #[test]
+    fn the_track_that_is_being_got_ready_stays_next() {
+        // x is next, and nothing is known about it until it is on the other deck.
+        let mut rig = radio(true, &[("a", 125.0), ("x", 0.0), ("b", 125.0), ("c", 125.0)]);
+        rig.run(3.5);
+        assert_eq!(rig.state_of("x"), Some(DeckState::Paused));
+        rig.script().shapes.insert("x".to_owned(), shape(140.0, 0.0, 0.3));
+        rig.run(2.0);
+        assert_eq!(rig.queue(), ["x", "b", "c"], "it would be last if it were not loaded");
+        assert_eq!(rig.state_of("x"), Some(DeckState::Paused));
+        assert_eq!(rig.script().prepared.iter().filter(|id| *id == "x").count(), 1, "never got ready twice");
+        // Nor is the track of a mix that runs put back in the queue.
+        rig.cmd(Command::Next);
+        assert!(rig.run_until(2.0, |s| s.phase == Phase::Mixing));
+        assert_eq!(rig.incoming().as_deref(), Some("x"));
+        assert_eq!(rig.queue(), ["b", "c"]);
+    }
+
+    #[test]
+    fn tracks_the_user_placed_stay_there_and_removed_ones_stay_out() {
+        let mut rig = radio(true, &[("a", 125.0), ("b", 125.0), ("c", 125.0), ("x", 140.0), ("d", 125.0), ("e", 125.0)]);
+        assert_eq!(rig.queue(), ["b", "c", "d", "e", "x"]);
+        rig.cmd(Command::PlayNext("x".to_owned()));
+        rig.run(2.0);
+        assert_eq!(rig.queue(), ["x", "b", "c", "d", "e"], "Play Next is next");
+        rig.cmd(Command::Remove("c".to_owned()));
+        rig.run(2.0);
+        assert_eq!(rig.queue(), ["x", "b", "d", "e"]);
+        // A track dragged to a place keeps it.
+        rig.cmd(Command::MoveTo("x".to_owned(), 2));
+        rig.run(2.0);
+        assert_eq!(rig.queue(), ["b", "d", "x", "e"]);
+        // And one from outside, asked for next.
+        rig.know("y");
+        rig.script().shapes.insert("y".to_owned(), shape(100.0, 0.0, 0.3));
+        rig.cmd(Command::PlayNextTrack(track("y", 200)));
+        rig.run(2.0);
+        assert_eq!(rig.queue(), ["y", "b", "d", "x", "e"]);
+    }
+
+    #[test]
+    fn a_playlist_that_is_not_shuffled_keeps_its_own_order() {
+        let mut rig = Rig::new();
+        rig.cmd(Command::SetMatchBeats(true));
+        for (id, bpm) in [("a", 125.0), ("b", 125.0), ("x", 140.0), ("c", 125.0), ("d", 126.0)] {
+            rig.script().shapes.insert(id.to_owned(), shape(bpm, 0.0, 0.3));
+        }
+        rig.play_session(tracks(&["a", "b", "x", "c", "d"]), 0);
+        rig.run(2.0);
+        assert_eq!(rig.queue(), ["b", "x", "c", "d"]);
+    }
+
+    #[test]
+    fn more_tracks_are_got_ready_ahead_while_the_queue_is_put_in_order() {
+        let ids = |list: &[&str]| list.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+        let unknown: Vec<(&str, f64)> = names.iter().map(|id| (*id, 0.0)).collect();
+        // Their analyses are what the order goes by: six ahead, the next one first.
+        let mut rig = radio(true, &unknown);
+        assert_eq!(rig.script().coming.last().unwrap(), &(ids(&["a"]), ids(&["b", "c", "d", "e", "f", "g"])));
+        // Without "Match Beats" nothing is put in order: two, as ever.
+        rig.cmd(Command::SetMatchBeats(false));
+        rig.run(0.1);
+        assert_eq!(rig.script().coming.last().unwrap(), &(ids(&["a"]), ids(&["b", "c"])));
     }
 }
