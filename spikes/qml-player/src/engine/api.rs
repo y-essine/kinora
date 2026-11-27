@@ -198,6 +198,9 @@ pub struct Shape {
     pub drop: Option<f64>,
     /// Where it last falls from full (its outro), on a four-bar line.
     pub exit: Option<f64>,
+    /// The bar start where its last build or breakdown ends and it goes on:
+    /// where a drop swap cuts to the next track's drop instead.
+    pub build_end: Option<f64>,
     /// How loud it is (LUFS).
     pub loudness: Option<f64>,
     /// Its key, and how sure (see [`crate::key::of`]).
