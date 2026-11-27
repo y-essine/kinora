@@ -198,6 +198,9 @@ pub struct Shape {
     pub drop: Option<f64>,
     /// Where it last falls from full (its outro), on a four-bar line.
     pub exit: Option<f64>,
+    /// The bar start where its last build or breakdown ends and it goes on:
+    /// where a drop swap cuts to the next track's drop instead.
+    pub build_end: Option<f64>,
     /// How loud it is (LUFS).
     pub loudness: Option<f64>,
     /// Its key, and how sure (see [`crate::key::of`]).
@@ -320,6 +323,9 @@ pub enum Command {
     PlayNext(String),
     /// Removes a queued track (by id).
     Remove(String),
+    /// What is known of a track (by id) changed, as when the user marks its
+    /// bar 1, drop or outro: its [`Shape`] is read again where it is in use.
+    Reshape(String),
     /// Moves a queued track (by id) to this index of the queue.
     MoveTo(String, usize),
     /// Adds a track from outside the session (a search result, a card) at

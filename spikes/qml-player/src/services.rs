@@ -30,6 +30,8 @@ pub struct CoreServices {
     decoder: Arc<dyn Decoder>,
     decoding: Arc<Semaphore>,
     tracks: Arc<Tracks>,
+    /// Where the user's marks are kept (see [`crate::marks`]).
+    marks: PathBuf,
     runtime: Option<Runtime>,
 }
 
@@ -47,6 +49,7 @@ impl CoreServices {
             .map_err(|e| e.to_string())?;
         let core = Arc::new(Core::new(Paths::new(cache_dir.clone())));
         let dirs = Dirs { beats: core.paths().beats_dir(), ..Dirs::under(&cache_dir) };
+        let marks = cache_dir.join("marks");
         let tracks = Tracks::new(runtime.handle().clone(), cache_dir, dirs, decoder.clone(), account.clone(), "kinora-prepare", crate::waveform::connection_is_metered);
         Ok(Self {
             core,
@@ -54,6 +57,7 @@ impl CoreServices {
             decoder,
             decoding: Arc::new(Semaphore::new(MAX_DECODING)),
             tracks,
+            marks,
             runtime: Some(runtime),
         })
     }
@@ -63,6 +67,11 @@ impl CoreServices {
     /// Reads a file on disk in full, as a downloaded track is read.
     pub fn analyse_file(&self, video_id: &str, path: &std::path::Path) {
         self.tracks.analyser.submit(video_id, path, None, true);
+    }
+
+    /// [`Self::analyse_file`] for a track that only comes later: after the others.
+    pub fn analyse_ahead(&self, video_id: &str, path: &std::path::Path) {
+        self.tracks.analyser.submit(video_id, path, None, false);
     }
 
     pub fn warm_up(&self) {
@@ -205,7 +214,8 @@ impl Services for CoreServices {
     }
 
     fn shape_of(&self, video_id: &str) -> Option<crate::engine::api::Shape> {
-        let found = self.tracks.analyser.structure(video_id)?;
+        // What the user marked by ear goes over what the analysis guessed.
+        let found = crate::marks::load(&self.marks, video_id).over(self.tracks.analyser.structure(video_id)?);
         // (Also with no tempo: its loudness still counts.)
         (found.bpm > 0.0 || found.loudness.is_some() || found.key.is_some()).then(|| crate::engine::api::Shape {
             bpm: found.bpm,
@@ -216,6 +226,7 @@ impl Services for CoreServices {
             outro: found.outro(),
             drop: found.drop,
             exit: found.exit,
+            build_end: found.build_end(),
             loudness: found.loudness,
             key: found.key,
         })
@@ -368,6 +379,44 @@ mod tests {
             .unwrap();
         assert!(with_entry.entry.is_some());
         assert_eq!(decoder.calls.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_shape_of_a_track_has_the_users_marks_over_its_analysis() {
+        use crate::marks::{self, Field, Marks};
+        let dir = scratch("marks");
+        let (services, _) = services(&dir, 120.0);
+        // An analysis that guessed: bars from 0.5 s, a drop at 32.5 s, no outro.
+        let mut guessed = crate::structure::Structure::none();
+        (guessed.bpm, guessed.downbeat, guessed.steady, guessed.drop) = (120.0, 0.5, 0.4, Some(32.5));
+        guessed.sections = vec![crate::structure::Section { start: 0.0, end: 200.0, kind: crate::structure::Kind::Groove }];
+        crate::structure::store(&dir.join("structure"), "abcdefghijm", &guessed).unwrap();
+        let shape = services.shape_of("abcdefghijm").expect("a shape");
+        assert_eq!((shape.downbeat, shape.bars_sure, shape.drop, shape.exit), (0.5, false, Some(32.5), None));
+
+        // Marked while listening: bar 1 a beat later, the drop and the outro elsewhere.
+        let mut marked = Marks::default();
+        marked.mark(Field::Bar1, 61.1, 120.0, 0.5);
+        marked.mark(Field::Drop, 49.2, 120.0, 0.5);
+        marked.mark(Field::Outro, 176.8, 120.0, 0.5);
+        marks::store(&dir.join("marks"), "abcdefghijm", &marked).unwrap();
+        let shape = services.shape_of("abcdefghijm").expect("a shape");
+        assert_eq!((shape.downbeat, shape.bars_sure), (61.0, true));
+        assert_eq!((shape.drop, shape.exit, shape.outro), (Some(49.0), Some(177.0), Some(177.0)));
+        assert_eq!((shape.bpm, shape.steady), (120.0, 0.4), "the rest is the analysis's");
+
+        // The track is analysed again (a new version of the analysis found
+        // other bars and another drop): the marks still win.
+        (guessed.downbeat, guessed.drop, guessed.exit) = (1.5, Some(16.5), Some(150.5));
+        crate::structure::store(&dir.join("structure"), "abcdefghijm", &guessed).unwrap();
+        let shape = services.shape_of("abcdefghijm").expect("a shape");
+        assert_eq!((shape.downbeat, shape.bars_sure, shape.drop, shape.exit), (61.0, true, Some(49.0), Some(177.0)));
+
+        // Marks taken away: the analysis again.
+        marks::store(&dir.join("marks"), "abcdefghijm", &Marks::default()).unwrap();
+        let shape = services.shape_of("abcdefghijm").expect("a shape");
+        assert_eq!((shape.downbeat, shape.bars_sure, shape.drop, shape.exit), (1.5, false, Some(16.5), Some(150.5)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

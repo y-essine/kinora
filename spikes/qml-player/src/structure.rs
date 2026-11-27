@@ -148,6 +148,13 @@ impl Structure {
     pub fn outro(&self) -> Option<f64> {
         self.sections.iter().rev().find(|section| section.kind == Kind::Outro).map(|section| section.start)
     }
+
+    /// Where the last build or breakdown ends and the track goes on (a bar
+    /// start): the tension a drop swap resolves with another track's drop.
+    pub fn build_end(&self) -> Option<f64> {
+        let (_, before) = self.sections.split_last()?;
+        before.iter().rev().find(|section| matches!(section.kind, Kind::Build | Kind::Break)).map(|section| section.end)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -950,6 +957,8 @@ mod tests {
         let first_drop = found.sections.iter().find(|section| section.kind == Kind::Drop).unwrap();
         let expected = start + 24.0 * 240.0 / bpm;
         assert!((first_drop.start - expected).abs() < 0.08, "drop at {} wanted {expected}", first_drop.start);
+        let last_drop = found.sections.iter().rev().find(|section| section.kind == Kind::Drop).unwrap();
+        assert_eq!(found.build_end(), Some(last_drop.start), "what leads to the last drop ends where it starts: {:?}", found.sections);
     }
 
     /// A loop that never changes: kicks on every beat, claps on two and

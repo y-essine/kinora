@@ -6,6 +6,10 @@
 //! waveform is decoded. Open, each frame moves the two playheads
 //! ([`Glide`]) and lays the lanes out ([`Lane`]); the words and numbers
 //! that change rarely go to QML as JSON a few times a second.
+//!
+//! It is also where the user marks a track's bar 1, drop and outro by ear
+//! ([`crate::marks`]): the marks go over the analysis here as they do for
+//! the engine, which is told to read the track's shape again.
 
 use std::pin::Pin;
 use std::sync::mpsc::{Receiver, channel};
@@ -18,8 +22,9 @@ use kinora_core::beats::{self, BeatGrid};
 use serde::Serialize;
 
 use crate::dj_bridge;
-use crate::engine::api::{self, BeatView, DeckRole, DeckState, DeckView, GridFrom, Phase, SyncView};
+use crate::engine::api::{self, BeatView, Command, DeckRole, DeckState, DeckView, GridFrom, Phase, SyncView};
 use crate::engine::decode::MpvDecoder;
+use crate::marks::{self, Field, Marks};
 use crate::structure::{self, Section, Structure};
 use crate::waveform::{self, Glide, Lane, Look, Progress, Resolver, Scale, Want, Waveforms};
 
@@ -93,6 +98,14 @@ pub mod qobject {
         /// the playhead at `playhead` and `per_second` pixels to a second.
         #[qinvokable]
         fn frame(self: Pin<&mut Self>, width: f64, playhead: f64, per_second: f64);
+        /// Marks `what` ("bar1", "drop" or "outro") of the track on `deck`
+        /// (0 or 1) where its playhead is, on its beat grid; marking the
+        /// same place again takes the mark away. Returns what to tell the user.
+        #[qinvokable]
+        fn mark(self: Pin<&mut Self>, deck: i32, what: &QString) -> QString;
+        /// Takes every mark of the track on `deck` away.
+        #[qinvokable]
+        fn clear_marks(self: Pin<&mut Self>, deck: i32) -> QString;
     }
 }
 
@@ -129,6 +142,14 @@ struct Info {
     sections: Vec<Section>,
     bars_sure: bool,
     phrase_bars: u32,
+    /// Where it first gets going in full and where its outro starts, as
+    /// marked, else as the analysis guessed.
+    drop: Option<f64>,
+    outro: Option<f64>,
+    /// The bar start the user marked.
+    bar1: Option<f64>,
+    /// Which of "bar1", "drop" and "outro" the user marked: the rest is a guess.
+    marked: Vec<&'static str>,
 }
 
 /// What stands between the lanes.
@@ -187,8 +208,16 @@ pub struct DecksControllerRust {
     ids: [String; 2],
     /// The beats this view read for a deck the engine has none for.
     read_here: [Option<BeatGrid>; 2],
-    /// Bars and sections of each deck's track, once its waveform is whole.
+    /// The grid each lane was last drawn with: what a mark snaps to when
+    /// the track has no analysis yet.
+    grids: [Option<BeatGrid>; 2],
+    /// What the user marked on each deck's track.
+    marks: [Marks; 2],
+    /// Bars and sections of each deck's track, once its waveform is whole,
+    /// as the analysis found them...
     structures: [Option<Structure>; 2],
+    /// ...and with the marks on top: what is drawn.
+    shaped: [Option<Structure>; 2],
     structure_asked: [bool; 2],
     structure_coming: [Option<Receiver<Option<Structure>>>; 2],
     last_frame: Option<Instant>,
@@ -250,7 +279,19 @@ fn read_structure(waveforms: &Waveforms, id: &str, grid: BeatGrid) -> Option<Rec
     Some(receive)
 }
 
-fn info_of(view: &DeckView, grid: Option<(BeatGrid, &'static str)>, look: &Look, structure: Option<&Structure>) -> Info {
+/// Where the marks are kept: beside the analyses, in the cache.
+fn marks_dir() -> std::path::PathBuf {
+    waveform::cache_dir().join("marks")
+}
+
+/// "1:01.5", for a place in a track.
+fn place(seconds: f64) -> String {
+    let tenths = (seconds.max(0.0) * 10.0).round() as u64;
+    format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
+}
+
+/// `structure` is the analysis with `marks` already on top.
+fn info_of(view: &DeckView, grid: Option<(BeatGrid, &'static str)>, look: &Look, structure: Option<&Structure>, marks: &Marks) -> Info {
     let track = view.track.as_ref();
     Info {
         id: track.map(|track| track.id.clone()).unwrap_or_default(),
@@ -276,6 +317,11 @@ fn info_of(view: &DeckView, grid: Option<(BeatGrid, &'static str)>, look: &Look,
         sections: structure.map(|found| found.sections.clone()).unwrap_or_default(),
         bars_sure: structure.is_some_and(|found| found.bars_sure),
         phrase_bars: structure.map_or(0, |found| found.phrase_bars),
+        // (Before its analysis is there, a mark is drawn where it was made.)
+        drop: structure.map_or(marks.drop, |found| found.drop),
+        outro: structure.map_or(marks.outro, |found| found.exit),
+        bar1: marks.bar1.map(|bar1| structure.filter(|found| found.bpm > 1.0).map_or(bar1, |found| marks::nearest(bar1, found.beat(), found.downbeat))),
+        marked: Field::ALL.into_iter().filter(|field| marks.get(*field).is_some()).map(Field::name).collect(),
     }
 }
 
@@ -353,7 +399,9 @@ impl qobject::DecksController {
                     rust.ids[index] = id.to_owned();
                     rust.glides[index] = Glide::default();
                     rust.read_here[index] = None;
+                    rust.marks[index] = if id.is_empty() { Marks::default() } else { marks::load(&marks_dir(), id) };
                     rust.structures[index] = None;
+                    rust.shaped[index] = None;
                     rust.structure_asked[index] = false;
                     rust.structure_coming[index] = None;
                 }
@@ -365,13 +413,14 @@ impl qobject::DecksController {
                     (Some(grid), _) => Some((grid, "intro")),
                     (None, _) => rust.read_here[index].map(|grid| (grid, "waveform")),
                 };
+                rust.grids[index] = grids[index].map(|(grid, _)| grid);
             }
         }
 
         for (index, view) in decks.iter().enumerate() {
             let lane = Lane { position: shown[index], rate: view.rate };
             let grid = grids[index];
-            let downbeat = self.structures[index].as_ref().filter(|found| found.bars_sure).map(|found| found.downbeat);
+            let downbeat = self.shaped[index].as_ref().filter(|found| found.bars_sure).map(|found| found.downbeat).or(self.marks[index].bar1);
             let uniforms = lane.uniforms_on_bars(&scale, grid.as_ref().map(|(grid, _)| grid), downbeat);
             // The engine's own, clear grid counts in full; one it would not
             // match by, or one only this view read, is drawn fainter.
@@ -431,6 +480,66 @@ impl qobject::DecksController {
         }
     }
 
+    pub fn mark(mut self: Pin<&mut Self>, deck: i32, what: &QString) -> QString {
+        let (Some(field), Some(index)) = (Field::named(&what.to_string()), usize::try_from(deck).ok().filter(|index| *index < 2)) else {
+            return QString::default();
+        };
+        let letter = if index == 0 { "A" } else { "B" };
+        let id = self.ids[index].clone();
+        if id.is_empty() {
+            return qs(&format!("Nothing on deck {letter} to mark"));
+        }
+        // The analysis's own beats when it has them (the whole track's),
+        // else the grid the lane is drawn with.
+        let grid = self.structures[index]
+            .as_ref()
+            .filter(|found| found.bpm.is_finite() && found.bpm > 1.0)
+            .map(|found| (found.bpm, found.downbeat))
+            .or(self.grids[index].filter(|grid| grid.bpm.is_finite() && grid.bpm > 1.0).map(|grid| (grid.bpm, grid.anchor)));
+        let Some((bpm, downbeat)) = grid else {
+            return qs(&format!("Deck {letter} has no beat grid yet: nothing to mark by"));
+        };
+        let position = if index == 0 { self.position_a } else { self.position_b };
+        let mut marked = self.marks[index];
+        let now = marked.mark(field, position, bpm, downbeat);
+        let said = match now {
+            Some(at) => format!("Deck {letter} · {} marked at {} · again to undo", field.label(), place(at)),
+            None => format!("Deck {letter} · {} mark removed", field.label()),
+        };
+        self.as_mut().keep_marks(index, &id, marked).map_or_else(|e| qs(&format!("The mark could not be kept: {e}")), |()| qs(&said))
+    }
+
+    pub fn clear_marks(mut self: Pin<&mut Self>, deck: i32) -> QString {
+        let Some(index) = usize::try_from(deck).ok().filter(|index| *index < 2) else {
+            return QString::default();
+        };
+        let id = self.ids[index].clone();
+        if id.is_empty() || self.marks[index].is_empty() {
+            return QString::default();
+        }
+        let said = format!("Deck {} · marks removed: the analysis's guesses again", if index == 0 { "A" } else { "B" });
+        self.as_mut().keep_marks(index, &id, Marks::default()).map_or_else(|e| qs(&format!("The marks could not be removed: {e}")), |()| qs(&said))
+    }
+
+    /// Keeps `marks` for the track on deck `index`, draws by them from the
+    /// next frame and has the engine mix by them.
+    fn keep_marks(mut self: Pin<&mut Self>, index: usize, id: &str, marks: Marks) -> std::io::Result<()> {
+        marks::store(&marks_dir(), id, &marks)?;
+        let mut rust = self.as_mut().rust_mut();
+        // (The same track may be on the other deck too.)
+        for deck in [index, 1 - index] {
+            if rust.ids[deck] == id {
+                rust.marks[deck] = marks;
+                rust.shaped[deck] = rust.structures[deck].clone().map(|found| marks.over(found));
+            }
+        }
+        rust.last_words = None;
+        if let Some(host) = dj_bridge::host() {
+            let _ = host.commands.send(Command::Reshape(id.to_owned()));
+        }
+        Ok(())
+    }
+
     /// The headers, the status and the waveforms: what does not need a frame.
     fn words(mut self: Pin<&mut Self>, decks: &[DeckView], grids: [Option<(BeatGrid, &'static str)>; 2], phase: Phase, beat: BeatView, now: Instant) {
         let Some(waveforms) = self.waveforms.clone() else {
@@ -476,11 +585,12 @@ impl qobject::DecksController {
                 }
                 let answer = rust.structure_coming[index].as_ref().and_then(|coming| coming.try_recv().ok());
                 if let Some(answer) = answer {
+                    rust.shaped[index] = answer.clone().map(|found| rust.marks[index].over(found));
                     rust.structures[index] = answer;
                     rust.structure_coming[index] = None;
                 }
             }
-            infos.push(info_of(view, grids[index], &look, self.structures[index].as_ref()));
+            infos.push(info_of(view, grids[index], &look, self.shaped[index].as_ref(), &self.marks[index]));
         }
         let status = status_of(decks, phase, beat);
         let until = status
@@ -578,16 +688,40 @@ mod tests {
         let mut view = deck("a", DeckRole::Next, Some(124.0));
         view.entry = Some(Entry { start: 8.0, grid: view.grid, found: EntryFound::Later { beats_in: Some(16) } });
         let look = Look { progress: Progress::Whole, known_seconds: 200.0, total: 10_000, ..Look::default() };
-        let info = info_of(&view, view.grid.map(|grid| (grid, "entry")), &look, None);
+        let info = info_of(&view, view.grid.map(|grid| (grid, "entry")), &look, None, &Marks::default());
         assert_eq!((info.bpm, info.usable, info.grid_from), (Some(124.0), true, "entry"));
         assert_eq!(info.entry, Some(8.0));
         assert_eq!(info.entry_found.as_deref(), Some("the beat comes in 16 beats in"));
         assert_eq!((info.wave, info.wave_bins), (Progress::Whole, 10_000));
         // No grid anywhere: none is shown.
-        let info = info_of(&deck("b", DeckRole::Live, None), None, &Look::default(), None);
+        let info = info_of(&deck("b", DeckRole::Live, None), None, &Look::default(), None, &Marks::default());
         assert_eq!((info.bpm, info.usable, info.grid_from), (None, false, "none"));
         let json = json(&info);
         assert!(json.contains("\"role\":\"live\"") && json.contains("\"wave\":\"waiting\""), "{json}");
+    }
+
+    #[test]
+    fn a_header_says_what_is_marked_and_what_is_guessed() {
+        let view = deck("a", DeckRole::Live, Some(120.0));
+        let look = Look::default();
+        let mut guessed = Structure::none();
+        (guessed.bpm, guessed.downbeat, guessed.drop, guessed.exit) = (120.0, 0.5, Some(32.5), Some(160.5));
+        // Nothing marked: the guesses, named as such.
+        let info = info_of(&view, None, &look, Some(&guessed), &Marks::default());
+        assert_eq!((info.drop, info.outro, info.bar1, info.marked.len()), (Some(32.5), Some(160.5), None, 0));
+        // Bar 1 and the drop marked: those two are the user's, the outro still a guess on the new bars.
+        let mut marks = Marks::default();
+        marks.mark(Field::Bar1, 61.1, 120.0, 0.5);
+        marks.mark(Field::Drop, 49.2, 120.0, 0.5);
+        let info = info_of(&view, None, &look, Some(&marks.over(guessed)), &marks);
+        assert_eq!((info.drop, info.outro, info.bar1), (Some(49.0), Some(161.0), Some(61.0)));
+        assert_eq!((info.marked.clone(), info.bars_sure), (vec!["bar1", "drop"], true));
+        assert!(json(&info).contains("\"marked\":[\"bar1\",\"drop\"]"));
+        // A track with no analysis yet shows its marks where they were made.
+        let info = info_of(&view, None, &look, None, &marks);
+        assert_eq!((info.drop, info.outro, info.bar1), (Some(49.0), None, Some(61.0)));
+        assert_eq!(place(61.04), "1:01.0");
+        assert_eq!(place(179.96), "3:00.0");
     }
 
     #[test]

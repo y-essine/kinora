@@ -18,6 +18,10 @@ Item {
     // Pixels per second heard, shared by both lanes.
     property real perSecond: 60
     signal zoomed(real by)
+    // The user marks "bar1", "drop" or "outro" at the playhead, or takes
+    // every mark of this track away.
+    signal marked(string what)
+    signal unmarked()
 
     readonly property bool loaded: (info.id || "") !== ""
     readonly property bool heard: info.role === "live" || info.role === "outgoing"
@@ -26,6 +30,14 @@ Item {
     readonly property vector4d marks: second ? decks.marksB : decks.marksA
     readonly property real duration: span.w
     readonly property real stripHeight: height < 120 ? 14 : 18
+    // What the user marked by ear; the rest is the analysis's guess.
+    readonly property var marksMade: info.marked || []
+    readonly property color dropInk: "#ff5a36"
+    readonly property color outroInk: "#b9c4d2"
+
+    function has(seconds) {
+        return typeof seconds === "number";
+    }
 
     readonly property real rate: {
         const value = second ? decks.rateB : decks.rateA;
@@ -110,6 +122,62 @@ Item {
             label: strip.info.role === "next" || strip.info.role === "incoming" ? "MIX IN" : "MIX OUT"
             color: strip.tint
             visible: strip.marks.y > -width && strip.marks.y < parent.width && strip.marks.y !== strip.marks.x
+        }
+
+        // The first drop and where the outro starts, and bar 1 when it was
+        // marked. Marked by ear: a full line and a filled tag. Guessed by
+        // the analysis: a faint line and a hollow tag with a question mark.
+        component Place: Item {
+            property var seconds
+            property string label
+            property color ink: Theme.text
+            property bool sure: false
+            // Bar 1 is often where the drop is: its tag goes a row further in.
+            property int row: 0
+            readonly property real at: strip.has(seconds) ? strip.playhead + (seconds - strip.position) / strip.rate * strip.perSecond : -1e6
+
+            x: Math.round(at)
+            width: 1
+            height: parent.height
+            visible: at > -90 && at < parent.width + 2
+
+            Rectangle {
+                x: parent.sure ? -1 : 0
+                width: parent.sure ? 2 : 1
+                height: parent.height
+                color: parent.ink
+                opacity: parent.sure ? 0.95 : 0.4
+            }
+            Rectangle {
+                x: 2
+                // On the lane's inner side: the outer one has the entry and the mix.
+                y: strip.second ? parent.row * 16 : parent.height - height - parent.row * 16
+                width: name.implicitWidth + 9
+                height: 14
+                radius: 3
+                color: parent.sure ? parent.ink : Qt.rgba(0.043, 0.047, 0.059, 0.82)
+                border.width: parent.sure ? 0 : 1
+                border.color: Theme.alpha(parent.ink, 0.7)
+
+                Text {
+                    id: name
+                    anchors.centerIn: parent
+                    text: parent.parent.sure ? parent.parent.label : parent.parent.label + "?"
+                    color: parent.parent.sure ? Theme.bg : parent.parent.ink
+                    font.pixelSize: 9
+                    font.weight: Font.Bold
+                    font.letterSpacing: 0.5
+                }
+            }
+        }
+
+        Item {
+            anchors.fill: parent
+            clip: true
+
+            Place { seconds: strip.info.bar1; label: "BAR 1"; ink: Theme.text; sure: true; row: 1 }
+            Place { seconds: strip.info.drop; label: "DROP"; ink: strip.dropInk; sure: strip.marksMade.indexOf("drop") >= 0 }
+            Place { seconds: strip.info.outro; label: "OUTRO"; ink: strip.outroInk; sure: strip.marksMade.indexOf("outro") >= 0 }
         }
 
         // The track's sections: a band and a name, where each one starts.
@@ -225,6 +293,69 @@ Item {
             acceptedButtons: Qt.NoButton
             onWheel: wheel => strip.zoomed(wheel.angleDelta.y > 0 ? 1.25 : 0.8)
         }
+
+        // Marking by ear: what is at the playhead now is this track's bar 1,
+        // its first drop or the start of its outro. Lit: marked.
+        component MarkKey: Rectangle {
+            id: key
+
+            property string label
+            // The key that does the same on the deck that is heard.
+            property string letter
+            property color ink: Theme.accent
+            property bool lit: false
+            signal activated()
+
+            width: words.implicitWidth + 14
+            height: 22
+            radius: 6
+            color: lit ? Theme.alpha(ink, press.containsMouse ? 0.3 : 0.2) : (press.containsMouse ? Qt.rgba(0.16, 0.17, 0.2, 0.92) : Qt.rgba(0.043, 0.047, 0.059, 0.82))
+            border.width: 1
+            border.color: lit ? Theme.alpha(ink, 0.65) : Theme.line
+
+            Accessible.role: Accessible.Button
+            Accessible.name: "Mark " + label + " at the playhead"
+
+            Row {
+                id: words
+                anchors.centerIn: parent
+                spacing: 6
+
+                Text {
+                    text: key.label
+                    color: key.lit ? key.ink : Theme.textDim
+                    font.pixelSize: 10
+                    font.weight: Font.Bold
+                    font.letterSpacing: 0.6
+                }
+                Text {
+                    visible: key.letter !== ""
+                    text: key.letter
+                    color: Theme.textFaint
+                    font.pixelSize: 10
+                    font.weight: Font.DemiBold
+                }
+            }
+            MouseArea {
+                id: press
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: key.activated()
+            }
+        }
+
+        Row {
+            anchors { right: parent.right; rightMargin: 8 }
+            y: strip.second ? 8 : parent.height - height - 8
+            spacing: 4
+            visible: strip.loaded && strip.width > 420
+
+            MarkKey { label: "BAR 1"; letter: "B"; ink: Theme.text; lit: strip.marksMade.indexOf("bar1") >= 0; onActivated: strip.marked("bar1") }
+            MarkKey { label: "DROP"; letter: "F"; ink: strip.dropInk; lit: strip.marksMade.indexOf("drop") >= 0; onActivated: strip.marked("drop") }
+            MarkKey { label: "OUTRO"; letter: "O"; ink: strip.outroInk; lit: strip.marksMade.indexOf("outro") >= 0; onActivated: strip.marked("outro") }
+            MarkKey { label: "CLEAR"; visible: strip.marksMade.length > 0; onActivated: strip.unmarked() }
+        }
     }
 
     // ----------------------------------------------------- the whole track
@@ -289,6 +420,22 @@ Item {
             width: 2
             height: parent.height
             color: "#5cccff"
+        }
+        // The drop and the outro: whole when marked, half when guessed.
+        Repeater {
+            model: [{ at: strip.info.drop, ink: strip.dropInk, sure: strip.marksMade.indexOf("drop") >= 0 },
+                    { at: strip.info.outro, ink: strip.outroInk, sure: strip.marksMade.indexOf("outro") >= 0 }]
+
+            Rectangle {
+                required property var modelData
+                visible: strip.has(modelData.at) && strip.duration > 0
+                x: whole.at(visible ? modelData.at : 0) - 1
+                y: modelData.sure ? 0 : (strip.second ? 0 : parent.height / 2)
+                width: 2
+                height: modelData.sure ? parent.height : parent.height / 2
+                color: modelData.ink
+                opacity: modelData.sure ? 1 : 0.7
+            }
         }
         Rectangle {
             x: whole.at(strip.position) - 1
