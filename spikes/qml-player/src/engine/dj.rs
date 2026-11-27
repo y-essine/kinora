@@ -14,7 +14,13 @@
 //! - a track that cannot be prepared or loaded is dropped while the music goes
 //!   on. Several in a row end the session in [`Phase::Error`], but only once
 //!   what is playing has ended;
-//! - the queue is topped up in the background.
+//! - the queue is topped up in the background;
+//! - with "Match Beats", two steady tracks are blended bar on bar: the
+//!   incoming one stretched to the outgoing tempo, or, for tempos 8 to 15 %
+//!   apart, both meeting in the middle after the outgoing track's tempo ramp
+//!   ([`RAMP_MOST`]). Tempos that cannot meet swap drops where the outgoing
+//!   track's last build ends ([`SWAP_SHARE`]), else the outgoing track is
+//!   echoed out.
 //!
 //! [`DjDriver::tick`] never blocks: everything slow is a [`Services`] call
 //! whose answer is polled. An answer belongs to the request that holds its
@@ -194,7 +200,9 @@ const RAMP_REST: f64 = 2.0;
 /// last build or breakdown ends, on that downbeat, and the incoming track's
 /// drop plays instead, at its own tempo) is only for a build that ends from
 /// this share of the track on: an earlier one has too much music after it.
-const SWAP_SHARE: f64 = 0.5;
+/// (The build before a last drop ends around two thirds of a track; what
+/// is skipped is that drop and the outro.)
+const SWAP_SHARE: f64 = 0.6;
 /// The swap is a crossfade this short, over just before the downbeat: the
 /// first hit of the drop is heard whole, and nothing of the outgoing
 /// track's own downbeat under it. (A tick is 20 ms.)
