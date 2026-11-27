@@ -157,6 +157,24 @@ const EXIT_SHARE: f64 = 0.7;
 /// sent into its echo, then only the echo, while the incoming track comes in
 /// over this many of the outgoing beats (the echo's tail).
 const ECHO_BEATS: f64 = 4.0;
+/// A matched mix is a DJ's EQ blend over its fade (0 to 1), not a plain
+/// crossfade: the incoming track comes in thin (its highs and mids down, its
+/// bass out until the swap halfway) at 0.8 by a quarter and full by half; the
+/// outgoing one stays full to halfway while its highs, then mids, go down,
+/// then fades. (ClubCraft's, OpenMixing's and Vande Veire's curves agree.)
+fn ramp(x: f64, from: f64, to: f64, start: f64, end: f64) -> f64 {
+    start + (end - start) * ((x - from) / (to - from)).clamp(0.0, 1.0)
+}
+
+fn blend_in(x: f64) -> (f64, f64, f64) {
+    let volume = if x < 0.25 { ramp(x, 0.0, 0.25, 0.0, 0.8) } else { ramp(x, 0.25, 0.5, 0.8, 1.0) };
+    (volume, ramp(x, 0.25, 0.6, -10.0, 0.0), ramp(x, 0.0, 0.5, -12.0, 0.0))
+}
+
+fn blend_out(x: f64) -> (f64, f64, f64) {
+    (ramp(x, 0.5, 1.0, 1.0, 0.0), ramp(x, 0.5, 0.9, 0.0, -10.0), ramp(x, 0.25, 0.75, 0.0, -15.0))
+}
+
 /// Every track is brought to this loudness (LUFS, about the quietest of club
 /// masters: measured -4 to -9 on a deep house session): a louder one is turned
 /// down, by this much at most; a quieter one is left (the decks cannot go over
@@ -696,6 +714,7 @@ impl<D: Deck> DjEngine<D> {
         for deck in 0..2 {
             self.decks[deck].set_filter(None);
             self.decks[deck].set_echo(0.0, 1.0);
+            self.decks[deck].set_eq(0.0, 0.0);
         }
     }
 
@@ -834,6 +853,21 @@ impl<D: Deck> DjEngine<D> {
         self.set_bass(live, BASS_CUT * done);
     }
 
+    /// A matched mix's mids and highs, on both decks (see [`blend_in`]).
+    fn step_eq(&mut self, now: f64) {
+        let Some(mix) = self.mix.as_ref().filter(|mix| mix.sync.is_some() && mix.echo_out.is_none()) else {
+            return;
+        };
+        let Stage::Running { began } = mix.stage else {
+            return;
+        };
+        let x = progress(now, began, mix.fade);
+        let ((_, in_mid, in_high), (_, out_mid, out_high)) = (blend_in(x), blend_out(x));
+        let (live, other) = (self.live, self.other());
+        self.decks[other].set_eq(in_mid, in_high);
+        self.decks[live].set_eq(out_mid, out_high);
+    }
+
     /// A track echoed out: its first beat from the fade on goes into its
     /// echo, then nothing more of it but the echo.
     fn step_echo(&mut self, now: f64) {
@@ -896,10 +930,15 @@ impl<D: Deck> DjEngine<D> {
             let (out, inc) = match mix.stage {
                 Stage::Running { began } => {
                     let at = self.paused_at.unwrap_or(now);
-                    let gains = equal_power(progress(at, began, mix.fade));
-                    // (Echoed out, the track's own level stays: its echo
-                    // fades by itself.)
-                    (if mix.echo_out.is_some() { 1.0 } else { gains.outgoing }, gains.incoming)
+                    let x = progress(at, began, mix.fade);
+                    let gains = equal_power(x);
+                    if mix.sync.is_some() && mix.echo_out.is_none() {
+                        (blend_out(x).0, blend_in(x).0)
+                    } else {
+                        // (Echoed out, the track's own level stays: its echo
+                        // fades by itself.)
+                        (if mix.echo_out.is_some() { 1.0 } else { gains.outgoing }, gains.incoming)
+                    }
                 }
                 _ => (1.0, 0.0),
             };
@@ -1766,6 +1805,7 @@ impl<D: Deck> DjEngine<D> {
                 self.step_bass(now);
                 self.step_filter(now);
                 self.step_echo(now);
+                self.step_eq(now);
                 self.follow(now);
             }
         }
@@ -2756,6 +2796,7 @@ mod tests {
         loop_done: bool,
         filter: Option<f64>,
         echo: (f64, f64),
+        eq: (f64, f64),
     }
 
     #[derive(Clone)]
@@ -2786,6 +2827,7 @@ mod tests {
                     loop_done: false,
                     filter: None,
                     echo: (0.0, 1.0),
+                    eq: (0.0, 0.0),
                 })),
                 world,
             }
@@ -2845,6 +2887,7 @@ mod tests {
             (d.looped, d.loop_from, d.loop_done) = (None, None, false);
             d.filter = None;
             d.echo = (0.0, 1.0);
+            d.eq = (0.0, 0.0);
         }
         fn play(&mut self) {
             let mut d = self.inner.lock().unwrap();
@@ -2881,6 +2924,9 @@ mod tests {
         }
         fn set_echo(&mut self, send: f64, dry: f64) {
             self.inner.lock().unwrap().echo = (send, dry);
+        }
+        fn set_eq(&mut self, mid_db: f64, high_db: f64) {
+            self.inner.lock().unwrap().eq = (mid_db, high_db);
         }
         fn set_loop(&mut self, seconds: Option<f64>) {
             let mut d = self.inner.lock().unwrap();
@@ -5274,10 +5320,9 @@ mod tests {
         assert!(close(outgoing.position, rig.position_of("a"), 1e-9));
         assert!(close(incoming.position, rig.position_of("b"), 1e-9));
         assert!(close(incoming.rate, rig.rate_of("b"), 1e-9));
-        // The gains are the ones on the decks: the curve times the master.
-        let gains = equal_power(snap.mix);
-        assert!(close(outgoing.gain, gains.outgoing * 0.8, 1e-6));
-        assert!(close(incoming.gain, gains.incoming * 0.8, 1e-6));
+        // The gains are the ones on the decks: the blend's curves times the master.
+        assert!(close(outgoing.gain, blend_out(snap.mix).0 * 0.8, 1e-6));
+        assert!(close(incoming.gain, blend_in(snap.mix).0 * 0.8, 1e-6));
         assert!(close(outgoing.gain, rig.gain_of("a"), 1e-9));
         // The fade's ends, in each track's own seconds.
         // (Up to its end: the wait for the beat came off its six seconds.)
