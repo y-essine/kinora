@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use kinora_core::beats::{BeatGrid, Entry, TrackBeats};
 use kinora_core::dj::{DjSeed, DjSession, RadioPage, RadioRequest, Track};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// What a deck is doing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -369,6 +369,8 @@ pub enum Command {
     SetFadeBars(u32),
     SetMatchBeats(bool),
     SetStartOnBeat(bool),
+    /// How the outgoing track leaves in a mix.
+    SetTransition(Transition),
     /// Moves a queued track (by id) to right after the current one.
     PlayNext(String),
     /// Removes a queued track (by id).
@@ -544,6 +546,40 @@ pub fn decks_watched() -> bool {
     DECKS_WATCHED.load(Ordering::Relaxed)
 }
 
+/// How the outgoing track leaves in a mix.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Transition {
+    /// The engine picks per mix: an EQ blend when the beats match, a filter
+    /// sweep on its exit, an echo when they cannot match, a drop swap when
+    /// the tempos are far apart and there is a build for it.
+    #[default]
+    Auto,
+    /// Always a plain EQ blend (bass swapped halfway): no filter, no echo, no swap.
+    Blend,
+    /// The outgoing track always leaves through a rising high-pass sweep.
+    Filter,
+    /// The outgoing track always echoes out on its own beat.
+    Echo,
+}
+
+impl Transition {
+    pub const ALL: [Transition; 4] = [Transition::Auto, Transition::Blend, Transition::Filter, Transition::Echo];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Transition::Auto => "auto",
+            Transition::Blend => "blend",
+            Transition::Filter => "filter",
+            Transition::Echo => "echo",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.name() == name)
+    }
+}
+
 /// Everything the UI shows; the engine makes one per tick.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Snapshot {
@@ -563,6 +599,7 @@ pub struct Snapshot {
     pub fade_bars: u32,
     pub match_beats: bool,
     pub start_on_beat: bool,
+    pub transition: Transition,
     pub beat: BeatView,
     pub can_go_back: bool,
     pub error: Option<String>,

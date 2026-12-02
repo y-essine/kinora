@@ -13,6 +13,8 @@ const QML: &[&str] = &[
     // The library: Home, search, and the bar that says what plays.
     "LibraryView", "LibraryHome", "LibrarySearch", "LibraryCard", "LibraryShelf", "LibraryRow", "LibraryTile",
     "LibraryIcon", "LibraryButton", "LibraryField", "LibraryChip", "LibraryNotice", "MiniPlayer",
+    // Settings: the account and how mixes go.
+    "SettingsPanel",
 ];
 const SHADERS: &[&str] = &["ambient", "art", "shadow", "vinyl", "wave", "waveform"];
 

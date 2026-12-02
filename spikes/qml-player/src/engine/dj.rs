@@ -53,7 +53,7 @@ use kinora_core::dj::{
 
 use super::api::{
     self, BeatView, Command, Deck, DeckEvent, DeckRole, DeckState, DeckView, DjDriver, FADE_BAR_CHOICES,
-    GridFrom, MIX_IN_BARS, Phase, Services, Shape, Snapshot, SyncView, TrackView, bars_for_plain, plain_fade_for,
+    GridFrom, MIX_IN_BARS, Phase, Services, Shape, Snapshot, SyncView, TrackView, Transition, bars_for_plain, plain_fade_for,
 };
 use super::order::{self, Arranger};
 
@@ -807,6 +807,7 @@ pub struct DjEngine<D: Deck> {
     fade_bars: Option<u32>,
     match_beats: bool,
     start_on_beat: bool,
+    transition: Transition,
     failures: u32,
     /// Too many tracks failed while one still plays: what to say when it ends.
     gave_up: Option<String>,
@@ -861,6 +862,7 @@ impl<D: Deck> DjEngine<D> {
             fade_bars: None,
             match_beats: false,
             start_on_beat: false,
+            transition: Transition::Auto,
             failures: 0,
             gave_up: None,
             error: None,
@@ -2083,6 +2085,11 @@ impl<D: Deck> DjEngine<D> {
             },
         };
         let plain = sync.is_none();
+        let filter_out = match self.transition {
+            Transition::Auto => filter_out,
+            Transition::Blend | Transition::Echo => false,
+            Transition::Filter => swap_at.is_none(),
+        };
         self.mix = Some(Mix {
             track: cue.track,
             uri,
@@ -2112,7 +2119,7 @@ impl<D: Deck> DjEngine<D> {
     /// outlasts the outgoing track.
     fn run_incoming(&mut self, now: f64) {
         let other = self.other();
-        let match_beats = self.match_beats;
+        let (match_beats, transition) = (self.match_beats, self.transition);
         // (The outgoing beat, for an echo out: its own, else a guess.)
         let (beat_out, rate_out) = self.heard.as_ref().map_or((0.5, 1.0), |heard| {
             (heard.shape.filter(|shape| shape.bpm > 1.0).map_or(0.5, |shape| shape.beat()), heard.rate.max(0.01))
@@ -2146,7 +2153,12 @@ impl<D: Deck> DjEngine<D> {
         mix.fade = (mix.fade - in_cue).max(0.0);
         // Beats that cannot be matched are not blended: the outgoing track
         // is echoed out on its own beat while the incoming one comes in.
-        if match_beats && mix.sync.is_none() && !mix.out_gone && mix.fade > 0.0 {
+        let echo = match transition {
+            Transition::Auto => match_beats && mix.sync.is_none(),
+            Transition::Echo => true,
+            Transition::Blend | Transition::Filter => false,
+        };
+        if echo && !mix.cut && !mix.out_gone && mix.fade > 0.0 {
             let beat = beat_out / rate_out;
             mix.echo_out = Some(beat);
             mix.fade = ECHO_BEATS * beat;
@@ -2763,7 +2775,7 @@ impl<D: Deck> DjEngine<D> {
         }
         // Tempos that cannot meet: a drop swap, where the outgoing track has
         // the build for one.
-        if let Some((at, drop)) = self.swap_plan() {
+        if let Some((at, drop)) = self.swap_plan().filter(|_| self.transition == Transition::Auto) {
             let rate = self.heard.as_ref().map_or(1.0, |heard| heard.rate);
             let waits = self.cue.as_ref().filter(|cue| (cue.start - drop).abs() < 0.05).map(|cue| cue.preroll);
             if let Some(preroll) = waits
@@ -3195,6 +3207,7 @@ impl<D: Deck> DjDriver for DjEngine<D> {
             }
             Command::SetMatchBeats(on) => self.match_beats = on,
             Command::SetStartOnBeat(on) => self.start_on_beat = on,
+            Command::SetTransition(transition) => self.transition = transition,
             Command::PlayNext(id) => {
                 if let Some(session) = self.session.as_mut() {
                     session.move_to(&id, 0);
@@ -3315,6 +3328,7 @@ impl<D: Deck> DjDriver for DjEngine<D> {
             fade_bars: self.fade_bars.unwrap_or_else(|| bars_for_plain(self.crossfade)),
             match_beats: self.match_beats,
             start_on_beat: self.start_on_beat,
+            transition: self.transition,
             beat: self.beat,
             can_go_back: session.is_some_and(DjSession::can_go_back),
             error: self.error.clone(),

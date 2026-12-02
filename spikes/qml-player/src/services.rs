@@ -8,10 +8,13 @@ use std::time::Duration;
 
 use kinora_core::beats::{self, BeatGrid, TrackBeats};
 use kinora_core::dj::{DjSeed, DjSession, RadioPage, RadioRequest};
-use kinora_core::{AccountConfig, Core, Paths};
+use kinora_core::{Core, Paths};
+#[cfg(test)]
+use kinora_core::AccountConfig;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::Semaphore;
 
+use crate::account::Account;
 use crate::analysis::{Dirs, Phase};
 use crate::engine::api::{Decoder, Pcm, Services};
 use crate::resolver::Prio;
@@ -26,7 +29,7 @@ const MAX_DECODING: usize = 2;
 
 pub struct CoreServices {
     core: Arc<Core>,
-    account: AccountConfig,
+    account: Account,
     decoder: Arc<dyn Decoder>,
     decoding: Arc<Semaphore>,
     tracks: Arc<Tracks>,
@@ -38,9 +41,10 @@ pub struct CoreServices {
 impl CoreServices {
     pub fn new(
         cache_dir: PathBuf,
-        account: AccountConfig,
+        account: impl Into<Account>,
         decoder: Arc<dyn Decoder>,
     ) -> Result<Self, String> {
+        let account: Account = account.into();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(MAX_DECODING + 2)
@@ -78,7 +82,7 @@ impl CoreServices {
         self.tracks.warm_up();
         // The account's cookies take a couple of seconds to read from the
         // browser: read them now, not when the first song is clicked.
-        let account = self.account.clone();
+        let account = self.account.get();
         self.handle().spawn(async move {
             let _ = account.cookies().await;
             crate::timing::app("cookies_ready");
@@ -136,7 +140,7 @@ impl Drop for CoreServices {
 
 impl Services for CoreServices {
     fn start(&self, seed: DjSeed) -> Receiver<Result<DjSession, String>> {
-        let (core, account) = (self.core.clone(), self.account.clone());
+        let (core, account) = (self.core.clone(), self.account.get());
         self.answer(async move {
             let session = core.dj_start(&account, seed).await.map_err(|e| e.to_string());
             crate::timing::app("session_ready");
@@ -145,7 +149,7 @@ impl Services for CoreServices {
     }
 
     fn refill(&self, request: RadioRequest) -> Receiver<Result<RadioPage, String>> {
-        let (core, account) = (self.core.clone(), self.account.clone());
+        let (core, account) = (self.core.clone(), self.account.get());
         self.answer(async move {
             core.dj_more(&account, &request).await.map_err(|e| e.to_string())
         })

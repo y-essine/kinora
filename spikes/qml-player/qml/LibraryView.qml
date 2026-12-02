@@ -12,6 +12,9 @@ Item {
     property bool active: true
 
     readonly property bool typing: field.typing
+    // The library's controller, for Settings (the account lives there).
+    readonly property alias controller: library
+    signal settingsRequested()
     readonly property real gutter: width < 720 ? 16 : 24
     readonly property real gap: width < 720 ? 12 : 16
     // Cards are at least 184 wide (216 on a large screen); a wider window
@@ -180,14 +183,31 @@ Item {
             id: side
             anchors { right: parent.right; rightMargin: view.gutter; verticalCenter: parent.verticalCenter }
             spacing: 8
-            visible: library.signedIn
 
             LibraryButton {
+                visible: library.signedIn
                 icon: "refresh"
                 hint: "Refresh Home"
                 size: 38
                 enabled: !library.refreshing
                 onActivated: library.refresh()
+            }
+            LibraryButton {
+                icon: "settings"
+                hint: library.signInLost ? "Settings: YouTube signed you out" : "Settings (Ctrl+,)"
+                size: 38
+                iconSize: 19
+                onActivated: view.settingsRequested()
+
+                // YouTube ended the session: a dot says where to fix it.
+                Rectangle {
+                    visible: library.signInLost
+                    anchors { right: parent.right; top: parent.top; margins: 3 }
+                    width: 9
+                    height: 9
+                    radius: 5
+                    color: Theme.accent
+                }
             }
         }
     }

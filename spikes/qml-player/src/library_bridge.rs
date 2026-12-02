@@ -13,6 +13,7 @@ use std::sync::Arc;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 
+use crate::account;
 use crate::library::{self, Chip, FeedPage, Found, Home, Item, Library, SearchMemory, Tickets};
 
 /// The feed stops growing here: more is rarely scrolled to, and it bounds memory.
@@ -53,6 +54,14 @@ pub mod qobject {
         #[qproperty(QString, search_error)]
         #[qproperty(QString, search_json)]
         #[qproperty(QString, search_query)]
+        /// The account in use ("hellyeah · Chromium"; "" without one).
+        #[qproperty(QString, account_name)]
+        /// YouTube no longer takes the account's sign-in.
+        #[qproperty(bool, sign_in_lost)]
+        /// The browser profiles to switch to: `idle`, `loading`, `ready`, `error`.
+        #[qproperty(QString, accounts_state)]
+        #[qproperty(QString, accounts_json)]
+        #[qproperty(QString, accounts_error)]
         type LibraryController = super::LibraryControllerRust;
 
         /// More of the feed arrived: a JSON list to add at its end.
@@ -90,6 +99,17 @@ pub mod qobject {
         /// Whether a text is a link to play rather than words to search for.
         #[qinvokable]
         fn is_link(self: &LibraryController, text: &QString) -> bool;
+        /// Looks for browser profiles signed in to YouTube (`accountsJson`).
+        #[qinvokable]
+        fn list_accounts(self: Pin<&mut LibraryController>);
+        /// Signs in with the listed profile at `index`, and loads its Home.
+        #[qinvokable]
+        fn use_account(self: Pin<&mut LibraryController>, index: i32);
+        #[qinvokable]
+        fn sign_out(self: Pin<&mut LibraryController>);
+        /// Opens YouTube in the account's browser profile, to sign in there again.
+        #[qinvokable]
+        fn sign_in_again(self: Pin<&mut LibraryController>);
     }
 
     unsafe extern "C++" {
@@ -121,6 +141,11 @@ pub struct LibraryControllerRust {
     search_error: QString,
     search_json: QString,
     search_query: QString,
+    account_name: QString,
+    sign_in_lost: bool,
+    accounts_state: QString,
+    accounts_json: QString,
+    accounts_error: QString,
 
     library: Option<Arc<Library>>,
     opened: bool,
@@ -142,6 +167,8 @@ pub struct LibraryControllerRust {
     search_tickets: Tickets,
     album_tickets: Tickets,
     memory: SearchMemory,
+    profiles: Vec<account::Profile>,
+    account_tickets: Tickets,
 }
 
 fn qs(text: &str) -> QString {
@@ -164,6 +191,11 @@ impl cxx_qt::Initialize for qobject::LibraryController {
             empty(self.as_mut(), qs("[]"));
         }
         self.as_mut().set_search_json(qs("{}"));
+        self.as_mut().set_accounts_state(qs("idle"));
+        self.as_mut().set_accounts_json(qs("[]"));
+        if !library.is_demo() {
+            self.as_mut().set_account_name(qs(&account::label()));
+        }
         self.as_mut().rust_mut().library = Some(library);
     }
 }
@@ -297,6 +329,7 @@ impl qobject::LibraryController {
         let page = match page {
             Ok(page) => page,
             Err(e) => {
+                self.as_mut().set_sign_in_lost(e == library::SIGN_IN_LOST);
                 if self.saved == 0 {
                     self.as_mut().set_home_error(qs(&e));
                     self.as_mut().set_home_state(qs("error"));
@@ -308,6 +341,7 @@ impl qobject::LibraryController {
                 return;
             }
         };
+        self.as_mut().set_sign_in_lost(false);
         // The chip that was open stays open; a first Home opens on music.
         let wanted = self.chips.get(self.chip.max(0) as usize).map_or(library::DEFAULT_CHIP.to_owned(), |c| c.title.clone());
         let index = page.chips.iter().position(|c| c.title == wanted).unwrap_or(0);
@@ -535,5 +569,110 @@ impl qobject::LibraryController {
 
     pub fn is_link(&self, text: &QString) -> bool {
         library::is_link(&text.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The account
+// ---------------------------------------------------------------------------
+
+impl qobject::LibraryController {
+    pub fn list_accounts(mut self: Pin<&mut Self>) {
+        let ticket = self.as_mut().rust_mut().account_tickets.issue();
+        self.as_mut().set_accounts_state(qs("loading"));
+        let thread = self.qt_thread();
+        let looked = std::thread::Builder::new().name("kq-accounts".into()).spawn(move || {
+            let found = account::profiles();
+            let _ = thread.queue(move |controller| controller.take_accounts(ticket, found));
+        });
+        if looked.is_err() {
+            self.as_mut().set_accounts_error(qs("Could not look for browsers."));
+            self.set_accounts_state(qs("error"));
+        }
+    }
+
+    fn take_accounts(mut self: Pin<&mut Self>, ticket: u64, found: Result<Vec<account::Profile>, String>) {
+        if !self.account_tickets.is_current(ticket) {
+            return;
+        }
+        match found {
+            Ok(list) => {
+                self.as_mut().set_accounts_json(json(&list));
+                self.as_mut().rust_mut().profiles = list;
+                self.set_accounts_state(qs("ready"));
+            }
+            Err(e) => {
+                self.as_mut().set_accounts_error(qs(&e));
+                self.set_accounts_state(qs("error"));
+            }
+        }
+    }
+
+    pub fn use_account(mut self: Pin<&mut Self>, index: i32) {
+        let Some(profile) = self.profiles.get(index.max(0) as usize).cloned() else { return };
+        if profile.current && !self.sign_in_lost {
+            return;
+        }
+        self.as_mut().switch_to(profile.command.clone(), profile.label());
+        self.notice(qs(&format!("Signed in as {}", profile.name)));
+    }
+
+    pub fn sign_out(mut self: Pin<&mut Self>) {
+        if self.account_name.is_empty() {
+            return;
+        }
+        self.as_mut().switch_to(String::new(), String::new());
+        self.notice(qs("Signed out. Home is YouTube's own now."));
+    }
+
+    pub fn sign_in_again(mut self: Pin<&mut Self>) {
+        match account::open_in_browser() {
+            Ok(()) => self.notice(qs("Sign in to YouTube there, then come back and refresh.")),
+            Err(e) => self.as_mut().notice(qs(&e)),
+        }
+    }
+
+    /// Signs in with `command` from now on, then shows that account's Home.
+    fn switch_to(mut self: Pin<&mut Self>, command: String, label: String) {
+        account::choose(&command, &label);
+        let marked: Vec<account::Profile> =
+            self.profiles.iter().cloned().map(|p| account::Profile { current: p.command == command, ..p }).collect();
+        self.as_mut().set_accounts_json(json(&marked));
+        self.as_mut().rust_mut().profiles = marked;
+        self.as_mut().set_account_name(qs(&label));
+        self.as_mut().set_sign_in_lost(false);
+
+        // Nothing of the old account's Home stays, on screen or on disk.
+        let library = self.library();
+        library.forget_home();
+        {
+            let mut rust = self.as_mut().rust_mut();
+            rust.home_tickets.cancel();
+            rust.feed_tickets.cancel();
+            rust.more_tickets.cancel();
+            rust.mixes.clear();
+            rust.playlists.clear();
+            rust.chips.clear();
+            rust.feed.clear();
+            rust.all = None;
+            rust.next = None;
+            rust.saved = 0;
+            rust.parts = 0;
+        }
+        self.as_mut().set_refreshing(false);
+        self.as_mut().set_chips_json(qs("[]"));
+        self.as_mut().set_chip(0);
+        self.as_mut().set_feed_json(qs("[]"));
+        self.as_mut().set_home_error(qs(""));
+        let signed_in = library.signed_in();
+        self.as_mut().set_signed_in(signed_in);
+        self.as_mut().show_shelves();
+        if signed_in {
+            self.refresh();
+        } else {
+            self.as_mut().set_feed_state(qs("empty"));
+            self.as_mut().set_feed_more(qs("end"));
+            self.set_home_state(qs("ready"));
+        }
     }
 }

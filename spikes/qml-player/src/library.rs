@@ -15,7 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kinora_core::dj::{Track, TrackKind};
 use kinora_core::search::{AlbumCard, SearchPage, SearchSource, cover_at};
-use kinora_core::{AccountConfig, Core, HomePage, Paths, PlaylistCard, PlaylistKind};
+use crate::account::Account;
+use kinora_core::{Core, HomePage, Paths, PlaylistCard, PlaylistKind};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 
@@ -332,6 +333,9 @@ pub fn is_link(text: &str) -> bool {
         && (text.starts_with("http://") || text.starts_with("https://") || text.contains("youtu.be/") || text.contains("youtube.com/"))
 }
 
+/// What [`friendly`] says when YouTube no longer takes the account's sign-in.
+pub const SIGN_IN_LOST: &str = "Signing in to YouTube did not work. The saved sign-in may have run out.";
+
 /// An error as a person reads it: one short sentence, nothing technical.
 pub fn friendly(error: &str) -> String {
     let lower = error.to_lowercase();
@@ -342,7 +346,7 @@ pub fn friendly(error: &str) -> String {
     } else if lower.contains("no youtube account") {
         "No YouTube account is connected.".to_owned()
     } else if lower.contains("signing in") || lower.contains("cookie") {
-        "Signing in to YouTube did not work. The saved sign-in may have run out.".to_owned()
+        SIGN_IN_LOST.to_owned()
     } else {
         "YouTube did not answer as expected. Try again in a moment.".to_owned()
     }
@@ -372,12 +376,13 @@ pub trait Backend: Send + Sync + 'static {
 
 pub struct CoreBackend {
     core: Arc<Core>,
-    account: AccountConfig,
+    account: Account,
     runtime: Option<Runtime>,
 }
 
 impl CoreBackend {
-    pub fn new(cache_dir: PathBuf, account: AccountConfig) -> Result<Self, String> {
+    pub fn new(cache_dir: PathBuf, account: impl Into<Account>) -> Result<Self, String> {
+        let account = account.into();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("kq-library-io")
@@ -406,19 +411,19 @@ impl Drop for CoreBackend {
 
 impl Backend for CoreBackend {
     fn signed_in(&self) -> bool {
-        self.core.account_active(&self.account)
+        self.core.account_active(&self.account.get())
     }
 
     fn home(&self, chip: Option<&str>) -> Result<FeedPage, String> {
-        self.wait(self.core.home_with_playlists(&self.account, chip)).map(|page| FeedPage::from_home(&page))
+        self.wait(self.core.home_with_playlists(&self.account.get(), chip)).map(|page| FeedPage::from_home(&page))
     }
 
     fn more(&self, token: &str) -> Result<FeedPage, String> {
-        self.wait(self.core.home_more_with_playlists(&self.account, token)).map(|page| FeedPage::from_home(&page))
+        self.wait(self.core.home_more_with_playlists(&self.account.get(), token)).map(|page| FeedPage::from_home(&page))
     }
 
     fn playlists(&self) -> Result<Vec<Item>, String> {
-        self.wait(self.core.account_playlists(&self.account))
+        self.wait(self.core.account_playlists(&self.account.get()))
             .map(|cards| cards.iter().map(|card| Item::from_playlist(card, true)).collect())
     }
 
@@ -472,8 +477,7 @@ impl Library {
                 demo: true,
             };
         }
-        let account = AccountConfig::new(std::env::var("KQ_ACCOUNT_CMD").unwrap_or_default());
-        let backend: Arc<dyn Backend> = match CoreBackend::new(cache.clone(), account) {
+        let backend: Arc<dyn Backend> = match CoreBackend::new(cache.clone(), Account::shared()) {
             Ok(backend) => Arc::new(backend),
             Err(e) => {
                 eprintln!("Library: {e}");
@@ -538,6 +542,13 @@ impl Library {
 
     pub fn keep_home(&self, home: &Home) {
         self.write("home.json", home);
+    }
+
+    /// Drops the kept Home (another account's is not this one's).
+    pub fn forget_home(&self) {
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_file(dir.join("home.json"));
+        }
     }
 
     pub fn recent(&self) -> Vec<Item> {

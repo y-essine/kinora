@@ -311,11 +311,11 @@ Rectangle {
     Flow {
         id: controls
 
-        readonly property bool oneLine: transport.width + fade.width + ways.width + spacing * 2 <= board.laneWidth
+        readonly property bool oneLine: transport.width + ways.width + spacing <= board.laneWidth
 
         x: board.pad + Math.round((board.laneWidth - width) / 2)
         y: board.height - height - (board.compact ? 8 : 16)
-        width: oneLine ? transport.width + fade.width + ways.width + spacing * 2 : Math.max(transport.width, fade.width + ways.width + spacing)
+        width: oneLine ? transport.width + ways.width + spacing : Math.max(transport.width, ways.width)
         spacing: board.compact ? 12 : 26
 
         Item {
@@ -354,37 +354,6 @@ Rectangle {
                     enabled: board.dj.queueCount > 0
                     onActivated: board.dj.next()
                 }
-            }
-        }
-
-        Row {
-            id: fade
-            height: 46
-            spacing: 8
-
-            Text {
-                anchors.verticalCenter: parent.verticalCenter
-                text: "Mix"
-                color: Theme.textDim
-                font.pixelSize: 13
-            }
-            TinySlider {
-                anchors.verticalCenter: parent.verticalCenter
-                width: board.compact ? 84 : 110
-                // Cut, 4, 8 or 16 bars.
-                steps: 3
-                value: [0, 4, 8, 16].indexOf(board.dj.fadeBars) / 3
-                Accessible.name: "Mix length in bars"
-                onMoved: value => board.dj.setFadeBarsTo([0, 4, 8, 16][Math.round(value * 3)])
-            }
-            Text {
-                anchors.verticalCenter: parent.verticalCenter
-                width: 52
-                text: board.dj.fadeBars === 0 ? "Cut" : board.dj.fadeBars + " bars"
-                color: Theme.text
-                font.pixelSize: 13
-                font.weight: Font.DemiBold
-                font.features: { "tnum": 1 }
             }
         }
 

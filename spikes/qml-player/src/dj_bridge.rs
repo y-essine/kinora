@@ -234,6 +234,8 @@ pub mod qobject {
         #[qproperty(i32, fade_bars)]
         #[qproperty(bool, match_beats)]
         #[qproperty(bool, start_on_beat)]
+        /// How the outgoing track leaves: `auto`, `blend`, `filter`, `echo`.
+        #[qproperty(QString, transition)]
         #[qproperty(bool, can_go_back)]
         #[qproperty(QString, error)]
         #[qproperty(bool, has_beat)]
@@ -282,6 +284,9 @@ pub mod qobject {
         fn set_match(self: &Self, on: bool);
         #[qinvokable]
         fn set_on_beat(self: &Self, on: bool);
+        /// `auto`, `blend`, `filter` or `echo`; anything else is ignored.
+        #[qinvokable]
+        fn set_transition_to(self: &Self, name: &QString);
         #[qinvokable]
         fn play_next(self: &Self, id: &QString);
         /// Mixes into a queued track now.
@@ -365,6 +370,7 @@ pub struct DjControllerRust {
     fade_bars: i32,
     match_beats: bool,
     start_on_beat: bool,
+    transition: QString,
     can_go_back: bool,
     error: QString,
     has_beat: bool,
@@ -516,6 +522,9 @@ impl qobject::DjController {
         self.as_mut().set_fade_bars(i32::try_from(snapshot.fade_bars).unwrap_or(0));
         self.as_mut().set_match_beats(snapshot.match_beats);
         self.as_mut().set_start_on_beat(snapshot.start_on_beat);
+        if self.transition.to_string() != snapshot.transition.name() {
+            self.as_mut().set_transition(qs(snapshot.transition.name()));
+        }
         self.as_mut().set_can_go_back(snapshot.can_go_back);
         self.as_mut().set_error(qs(snapshot.error.as_deref().unwrap_or("")));
 
@@ -644,6 +653,12 @@ impl qobject::DjController {
 
     pub fn set_on_beat(&self, on: bool) {
         self.send(Command::SetStartOnBeat(on));
+    }
+
+    pub fn set_transition_to(&self, name: &QString) {
+        if let Some(transition) = crate::engine::api::Transition::from_name(&name.to_string()) {
+            self.send(Command::SetTransition(transition));
+        }
     }
 
     pub fn play_next(&self, id: &QString) {
@@ -1063,6 +1078,7 @@ impl DjDriver for DemoDriver {
             }
             Command::SetMatchBeats(on) => self.snapshot.match_beats = on,
             Command::SetStartOnBeat(on) => self.snapshot.start_on_beat = on,
+            Command::SetTransition(transition) => self.snapshot.transition = transition,
             Command::PlayNext(id) => {
                 if let Some(index) = Self::index_of(&id) {
                     if let Some(at) = self.queue.iter().position(|i| *i == index) {

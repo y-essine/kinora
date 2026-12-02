@@ -99,6 +99,7 @@ Window {
     Shortcut { sequence: "Down"; enabled: root.keys; onActivated: dj.setVolume(Math.pow(Math.max(0, Math.cbrt(dj.master) - 0.05), 3)) }
     Shortcut { sequence: "/"; enabled: !root.typing && dj.connected; onActivated: root.browse(true) }
     Shortcut { sequence: "Ctrl+K"; enabled: dj.connected; onActivated: root.browse(true) }
+    Shortcut { sequence: "Ctrl+,"; onActivated: settings.open = !settings.open }
     // Escape leaves the player for the library; in the library, with music
     // on and nothing being typed, it goes back to the player.
     Shortcut {
@@ -115,7 +116,7 @@ Window {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: !root.typing && !root.decks && dj.connected && dj.phase !== "idle"
+        enabled: !root.typing && !root.decks && !settings.open && dj.connected && dj.phase !== "idle"
         onActivated: root.page = root.page === "library" ? "player" : "library"
     }
 
@@ -193,7 +194,17 @@ Window {
             }
 
             LibraryButton {
+                id: gear
                 anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                icon: "settings"
+                hint: "Settings (Ctrl+,)"
+                size: 36
+                iconSize: 19
+                onActivated: settings.open = true
+            }
+
+            LibraryButton {
+                anchors { right: gear.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
                 icon: "search"
                 label: bar.width > 420 ? "Search" : ""
                 hint: "Search"
@@ -257,6 +268,7 @@ Window {
         id: library
         anchors { fill: parent; bottomMargin: mini.shown ? mini.height : 0 }
         dj: dj
+        onSettingsRequested: settings.open = true
         active: root.view === "library"
         opacity: root.view === "library" ? 1 : 0
         visible: opacity > 0
@@ -307,5 +319,13 @@ Window {
             onSecondaryActivated: root.browse(false)
             Component.onCompleted: if (now !== "player" && now !== "library") last = now
         }
+    }
+
+    // ------------------------------------------------------------- settings
+    SettingsPanel {
+        id: settings
+        anchors.fill: parent
+        dj: dj
+        library: library.controller
     }
 }

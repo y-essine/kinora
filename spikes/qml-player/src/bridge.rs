@@ -64,12 +64,7 @@ async fn resolve(video: String) -> Result<String, String> {
     // The account is only used by kinora-prepare after a YouTube bot check.
     let cookies = match std::env::var_os("KINORA_COOKIES") {
         Some(path) => Some(PathBuf::from(path)),
-        None => match std::env::var("KQ_ACCOUNT_CMD") {
-            Ok(command) if !command.is_empty() => {
-                kinora_core::account::cookies_file(&command).await.ok().flatten()
-            }
-            _ => None,
-        },
+        None => crate::account::Account::shared().get().cookies().await.ok().flatten(),
     };
     if audio_mode() {
         streams::prepare_audio_with_ytdlp(cache, video.clone(), cookies)

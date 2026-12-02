@@ -1,7 +1,7 @@
 import QtQuick
 
-// Previous, play/pause, next; under them the volume, the crossfade's length
-// and the two ways of mixing.
+// Previous, play/pause, next; under them the volume and the two ways of
+// mixing (how long and how a mix goes are in Settings).
 Column {
     id: controls
 
@@ -47,7 +47,7 @@ Column {
         id: options
         anchors.horizontalCenter: parent.horizontalCenter
         // One line when it fits; otherwise the groups wrap.
-        width: Math.min(volumeGroup.width + fadeGroup.width + waysGroup.width + spacing * 2, controls.width)
+        width: Math.min(volumeGroup.width + waysGroup.width + spacing, controls.width)
         spacing: controls.compact ? 12 : 22
 
         Row {
@@ -86,36 +86,6 @@ Column {
                 value: Math.cbrt(controls.dj.master)
                 Accessible.name: "Volume"
                 onMoved: value => controls.dj.setVolume(value * value * value)
-            }
-        }
-
-        Row {
-            id: fadeGroup
-            height: 34
-            spacing: 8
-
-            Text {
-                anchors.verticalCenter: parent.verticalCenter
-                text: "Crossfade"
-                color: Theme.textDim
-                font.pixelSize: controls.compact ? 12 : 13
-            }
-            TinySlider {
-                anchors.verticalCenter: parent.verticalCenter
-                width: controls.compact ? 76 : 104
-                steps: 12
-                value: controls.dj.crossfade / 12
-                Accessible.name: "Crossfade length"
-                onMoved: value => controls.dj.setCrossfadeSeconds(Math.round(value * 12))
-            }
-            Text {
-                anchors.verticalCenter: parent.verticalCenter
-                width: controls.compact ? 26 : 30
-                text: controls.dj.crossfade < 0.5 ? "Cut" : Math.round(controls.dj.crossfade) + " s"
-                color: Theme.text
-                font.pixelSize: controls.compact ? 12 : 13
-                font.weight: Font.DemiBold
-                font.features: { "tnum": 1 }
             }
         }
 

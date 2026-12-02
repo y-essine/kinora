@@ -1,0 +1,387 @@
+import QtQuick
+
+// Settings, kept out of the way: a sheet from the right, over everything.
+// The YouTube account (switch to another browser profile, sign out, sign in
+// again when YouTube has ended the session) and how mixes go (their style
+// and length). Opened from the gear in the library and the player, or Ctrl+,.
+Item {
+    id: panel
+
+    required property var dj
+    required property var library
+    property bool open: false
+
+    // The four styles, as the engine names them.
+    readonly property var styles: [
+        { key: "auto", label: "Auto", about: "Picks per mix: a blend when the beats match, a filter on the way out, an echo when they cannot match, a swap on the drop." },
+        { key: "blend", label: "Blend", about: "Always a smooth EQ blend, the bass lines swapped halfway." },
+        { key: "filter", label: "Filter", about: "The outgoing track always leaves through a rising high-pass sweep." },
+        { key: "echo", label: "Echo", about: "The outgoing track always echoes out on its own beat." }
+    ]
+    readonly property var lengths: [0, 4, 8, 16]
+
+    function close() {
+        open = false;
+    }
+
+    onOpenChanged: {
+        if (open) {
+            sheet.forceActiveFocus();
+            if (library.accountsState !== "loading")
+                library.listAccounts();
+        }
+    }
+
+    visible: scrim.opacity > 0
+    enabled: open
+
+    // ------------------------------------------------------------ the scrim
+    Rectangle {
+        id: scrim
+        anchors.fill: parent
+        color: Qt.rgba(0, 0, 0, 0.45)
+        opacity: panel.open ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: Theme.normal } }
+        MouseArea { anchors.fill: parent; onClicked: panel.close() }
+    }
+
+    // ------------------------------------------------------------ the sheet
+    Rectangle {
+        id: sheet
+        width: Math.min(420, panel.width - 24)
+        height: panel.height
+        x: panel.open ? panel.width - width : panel.width + 12
+        color: Theme.surface1
+        border.width: 1
+        border.color: Theme.line
+        focus: panel.open
+
+        Behavior on x { NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
+
+        Keys.onEscapePressed: panel.close()
+        // Clicks on the sheet stay on it.
+        MouseArea { anchors.fill: parent }
+
+        Item {
+            id: head
+            width: parent.width
+            height: 64
+            Text {
+                anchors { left: parent.left; leftMargin: 24; verticalCenter: parent.verticalCenter }
+                text: "Settings"
+                color: Theme.text
+                font.pixelSize: 20
+                font.weight: Font.ExtraBold
+                font.letterSpacing: -0.3
+            }
+            LibraryButton {
+                anchors { right: parent.right; rightMargin: 16; verticalCenter: parent.verticalCenter }
+                icon: "close"
+                hint: "Close (Esc)"
+                size: 34
+                quiet: true
+                onActivated: panel.close()
+            }
+        }
+
+        Flickable {
+            anchors { top: head.bottom; left: parent.left; right: parent.right; bottom: parent.bottom }
+            contentHeight: body.height + 32
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            Column {
+                id: body
+                x: 24
+                width: parent.width - 48
+                spacing: 0
+
+                // ------------------------------------------------- account
+                Heading { text: "YouTube account" }
+
+                Rectangle {
+                    width: parent.width
+                    height: who.height + 28
+                    radius: 14
+                    color: Theme.surface2
+                    border.width: 1
+                    border.color: panel.library.signInLost ? Theme.alpha(Theme.accent, 0.45) : Theme.line
+
+                    Column {
+                        id: who
+                        x: 14
+                        y: 14
+                        width: parent.width - 28
+                        spacing: 12
+
+                        Row {
+                            spacing: 12
+                            Rectangle {
+                                width: 38
+                                height: 38
+                                radius: 19
+                                color: panel.library.accountName.length > 0 ? Theme.alpha(Theme.accent, 0.2) : Theme.glass
+                                Text {
+                                    anchors.centerIn: parent
+                                    visible: panel.library.accountName.length > 0
+                                    text: panel.library.accountName.charAt(0).toUpperCase()
+                                    color: Theme.accent
+                                    font.pixelSize: 17
+                                    font.weight: Font.Bold
+                                }
+                                LibraryIcon {
+                                    anchors.centerIn: parent
+                                    visible: panel.library.accountName.length === 0
+                                    name: "person"
+                                    size: 20
+                                    color: Theme.textFaint
+                                }
+                            }
+                            Column {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: who.width - 50
+                                spacing: 2
+                                Text {
+                                    width: parent.width
+                                    elide: Text.ElideRight
+                                    text: panel.library.accountName.length > 0 ? panel.library.accountName.split(" · ")[0] : "Not signed in"
+                                    color: Theme.text
+                                    font.pixelSize: 15
+                                    font.weight: Font.DemiBold
+                                }
+                                Text {
+                                    width: parent.width
+                                    elide: Text.ElideRight
+                                    text: panel.library.signInLost ? "YouTube signed this account out"
+                                        : panel.library.accountName.length > 0 ? "From " + panel.library.accountName.split(" · ").slice(1).join(" · ")
+                                        : "Home shows YouTube's own picks"
+                                    color: panel.library.signInLost ? Theme.accent : Theme.textFaint
+                                    font.pixelSize: 12
+                                }
+                            }
+                        }
+
+                        Row {
+                            spacing: 8
+                            visible: panel.library.accountName.length > 0
+                            LibraryButton {
+                                visible: panel.library.signInLost
+                                icon: "refresh"
+                                label: "Sign in again"
+                                size: 32
+                                iconSize: 16
+                                primary: true
+                                onActivated: panel.library.signInAgain()
+                            }
+                            LibraryButton {
+                                visible: panel.library.signInLost
+                                icon: "check"
+                                label: "Done, reload"
+                                size: 32
+                                iconSize: 16
+                                onActivated: panel.library.refresh()
+                            }
+                            LibraryButton {
+                                visible: !panel.library.signInLost
+                                icon: "close"
+                                label: "Sign out"
+                                size: 32
+                                iconSize: 15
+                                onActivated: panel.library.signOut()
+                            }
+                        }
+                        Text {
+                            width: parent.width
+                            visible: panel.library.signInLost
+                            wrapMode: Text.WordWrap
+                            text: "Opens YouTube in that browser profile. Sign in there, then press Done."
+                            color: Theme.textFaint
+                            font.pixelSize: 12
+                        }
+                    }
+                }
+
+                Sub { text: "Switch to" }
+
+                Text {
+                    width: parent.width
+                    visible: panel.library.accountsState === "loading" && profiles.count === 0
+                    height: 36
+                    verticalAlignment: Text.AlignVCenter
+                    text: "Looking in your browsers…"
+                    color: Theme.textFaint
+                    font.pixelSize: 13
+                }
+                Text {
+                    width: parent.width
+                    visible: panel.library.accountsState === "error"
+                    wrapMode: Text.WordWrap
+                    text: panel.library.accountsError
+                    color: Theme.danger
+                    font.pixelSize: 13
+                }
+                Text {
+                    width: parent.width
+                    visible: panel.library.accountsState === "ready" && profiles.count === 0
+                    wrapMode: Text.WordWrap
+                    text: "No browser profile is signed in to YouTube. Sign in to YouTube in Chromium, Chrome, Brave or Firefox, then open Settings again."
+                    color: Theme.textFaint
+                    font.pixelSize: 13
+                }
+
+                Column {
+                    width: parent.width
+                    spacing: 6
+                    Repeater {
+                        id: profiles
+                        model: panel.open ? JSON.parse(panel.library.accountsJson) : []
+                        delegate: Rectangle {
+                            id: row
+                            required property var modelData
+                            required property int index
+                            width: parent.width
+                            height: 52
+                            radius: 12
+                            color: rowArea.containsMouse ? Theme.glassHover : (modelData.current ? Theme.alpha(Theme.accent, 0.1) : Theme.glass)
+                            border.width: modelData.current ? 1 : 0
+                            border.color: Theme.alpha(Theme.accent, 0.35)
+                            Behavior on color { ColorAnimation { duration: Theme.fast } }
+
+                            Column {
+                                anchors { left: parent.left; leftMargin: 14; right: mark.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
+                                spacing: 2
+                                Text { width: parent.width; elide: Text.ElideRight; text: row.modelData.name; color: Theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+                                Text { width: parent.width; elide: Text.ElideRight; text: row.modelData.browser_name + " · " + row.modelData.profile; color: Theme.textFaint; font.pixelSize: 12 }
+                            }
+                            LibraryIcon {
+                                id: mark
+                                anchors { right: parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter }
+                                name: "check"
+                                size: 18
+                                color: Theme.accent
+                                visible: row.modelData.current
+                            }
+                            MouseArea {
+                                id: rowArea
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: panel.library.useAccount(row.index)
+                            }
+                        }
+                    }
+                }
+
+                // -------------------------------------------------- mixing
+                Item { width: 1; height: 14 }
+                Heading { text: "Mixing" }
+
+                Sub { text: "Transition" }
+                Segmented {
+                    width: parent.width
+                    options: panel.styles.map(s => s.label)
+                    current: Math.max(0, panel.styles.findIndex(s => s.key === panel.dj.transition))
+                    onPicked: index => panel.dj.setTransitionTo(panel.styles[index].key)
+                }
+                Text {
+                    width: parent.width
+                    topPadding: 8
+                    wrapMode: Text.WordWrap
+                    text: (panel.styles.find(s => s.key === panel.dj.transition) || panel.styles[0]).about
+                    color: Theme.textFaint
+                    font.pixelSize: 12
+                    lineHeight: 1.15
+                }
+
+                Sub { text: "Mix length" }
+                Segmented {
+                    width: parent.width
+                    options: ["Cut", "4 bars", "8 bars", "16 bars"]
+                    current: Math.max(0, panel.lengths.indexOf(panel.dj.fadeBars))
+                    onPicked: index => panel.dj.setFadeBarsTo(panel.lengths[index])
+                }
+                Text {
+                    width: parent.width
+                    topPadding: 8
+                    wrapMode: Text.WordWrap
+                    text: panel.dj.fadeBars === 0 ? "Tracks change at once, no overlap."
+                        : "Matched tracks overlap " + panel.dj.fadeBars + " bars; others fade for about " + Math.round(Math.min(12, panel.dj.fadeBars * 2)) + " s."
+                    color: Theme.textFaint
+                    font.pixelSize: 12
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- pieces
+    component Heading: Text {
+        topPadding: 6
+        bottomPadding: 12
+        color: Theme.textDim
+        font.pixelSize: 11
+        font.weight: Font.Bold
+        font.letterSpacing: 1.3
+        font.capitalization: Font.AllUppercase
+    }
+
+    component Sub: Text {
+        topPadding: 18
+        bottomPadding: 8
+        color: Theme.text
+        font.pixelSize: 13
+        font.weight: Font.DemiBold
+    }
+
+    // One of a few, side by side.
+    component Segmented: Rectangle {
+        id: seg
+        property var options: []
+        property int current: 0
+        signal picked(int index)
+
+        height: 38
+        radius: 12
+        color: Theme.glass
+
+        Rectangle {
+            id: knob
+            readonly property real cell: (seg.width - 6) / Math.max(1, seg.options.length)
+            x: 3 + seg.current * cell
+            y: 3
+            width: cell
+            height: seg.height - 6
+            radius: 9
+            color: Theme.alpha(Theme.accent, 0.2)
+            border.width: 1
+            border.color: Theme.alpha(Theme.accent, 0.45)
+            Behavior on x { NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
+        }
+        Row {
+            x: 3
+            y: 3
+            Repeater {
+                model: seg.options
+                delegate: Item {
+                    required property string modelData
+                    required property int index
+                    width: knob.cell
+                    height: seg.height - 6
+                    Text {
+                        anchors.centerIn: parent
+                        text: parent.modelData
+                        color: parent.index === seg.current ? Theme.accent : (cellArea.containsMouse ? Theme.text : Theme.textDim)
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold
+                    }
+                    MouseArea {
+                        id: cellArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: seg.picked(parent.index)
+                    }
+                }
+            }
+        }
+    }
+}

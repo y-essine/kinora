@@ -340,10 +340,14 @@ Item {
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
                             width: Math.min(implicitWidth, home.width - home.view.gutter * 2 - 30)
-                            text: "With a YouTube account connected in Kinora, your mixes, playlists and Home appear here."
+                            text: "With a YouTube account, your mixes, playlists and Home appear here. <a href=\"#\">Sign in</a>"
+                            textFormat: Text.StyledText
+                            linkColor: Theme.accent
                             color: Theme.textFaint
                             wrapMode: Text.WordWrap
                             font.pixelSize: 13
+                            onLinkActivated: home.view.settingsRequested()
+                            HoverHandler { cursorShape: parent.hoveredLink.length > 0 ? Qt.PointingHandCursor : Qt.ArrowCursor }
                         }
                     }
                     Item { width: 1; height: 20 }
@@ -360,8 +364,8 @@ Item {
                         icon: "alert"
                         title: "Home did not load"
                         message: home.library.homeError
-                        action: "Try Again"
-                        onActivated: home.library.refresh()
+                        action: home.library.signInLost ? "Fix the Sign-in" : "Try Again"
+                        onActivated: home.library.signInLost ? home.view.settingsRequested() : home.library.refresh()
                     }
                 }
 

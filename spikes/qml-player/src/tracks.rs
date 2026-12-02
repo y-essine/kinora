@@ -21,7 +21,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use kinora_core::AccountConfig;
+
+use crate::account::Account;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
@@ -78,7 +81,7 @@ pub struct Tracks {
     pub cache: Arc<AudioCache>,
     pub analyser: Analyser,
     metered: Arc<Metered>,
-    account: AccountConfig,
+    account: Account,
     /// The stream each video was last handed out as.
     uris: Mutex<HashMap<String, String>>,
     /// Videos a download is being watched for.
@@ -100,7 +103,7 @@ impl Tracks {
         cache_dir: PathBuf,
         dirs: crate::analysis::Dirs,
         decoder: Arc<dyn crate::engine::api::Decoder>,
-        account: AccountConfig,
+        account: Account,
         program: &str,
         metered: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Arc<Self> {
@@ -229,13 +232,13 @@ impl Tracks {
 
     /// The stream of a video; after a bot check, with the account.
     async fn resolve(&self, id: &str, prio: Prio, hls: bool) -> Result<Resolved, String> {
-        let mut cookies = if self.resolver.bot_check_held() { self.account.cookies().await.ok().flatten() } else { None };
+        let mut cookies = if self.resolver.bot_check_held() { self.account.get().cookies().await.ok().flatten() } else { None };
         loop {
             let request = Request { video: id.to_owned(), prio, hls, cookies: cookies.clone() };
             match self.resolver.resolve(request).await {
                 Ok(resolved) => return Ok(resolved),
                 Err(resolver::Error::BotCheck) if cookies.is_none() => {
-                    cookies = self.account.cookies().await.ok().flatten();
+                    cookies = self.account.get().cookies().await.ok().flatten();
                     if cookies.is_none() {
                         return Err(resolver::Error::BotCheck.to_string());
                     }
@@ -433,7 +436,7 @@ done
                 self.dir.clone(),
                 dirs,
                 Arc::new(MpvDecoder),
-                AccountConfig::anonymous(),
+                AccountConfig::anonymous().into(),
                 &self.helper(),
                 move || metered,
             )

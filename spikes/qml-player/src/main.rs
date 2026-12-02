@@ -5,6 +5,7 @@
 //! `KQ_TWO_DECK` opens the earlier two-deck test screen; `KQ_QML_DIR` loads the
 //! QML from that folder instead of the binary.
 
+mod account;
 mod analysis;
 mod audio_cache;
 mod bridge;
@@ -48,7 +49,6 @@ use engine::api::{Command, DjDriver};
 use engine::decode::MpvDecoder;
 use engine::dj::DjEngine;
 use engine::mpv_deck::MpvDeck;
-use kinora_core::AccountConfig;
 use media_session::MediaSession;
 use services::CoreServices;
 
@@ -79,8 +79,7 @@ fn real_engine() -> Result<Box<dyn DjDriver>, String> {
     if let Some(engine) = fixture_dj::from_env() {
         return engine;
     }
-    let account = AccountConfig::new(std::env::var("KQ_ACCOUNT_CMD").unwrap_or_default());
-    let services = CoreServices::new(cache_dir(), account, Arc::new(MpvDecoder))?;
+    let services = CoreServices::new(cache_dir(), account::Account::shared(), Arc::new(MpvDecoder))?;
     let services: Arc<dyn engine::api::Services> = match std::env::var_os("KQ_LOCAL_TRACKS") {
         Some(folder) => Arc::new(local_services::LocalServices { folder: folder.into(), real: services }),
         None => {
@@ -106,6 +105,9 @@ fn real_engine() -> Result<Box<dyn DjDriver>, String> {
     }
     if let Some(on) = saved.start_on_beat {
         engine.command(Command::SetStartOnBeat(on));
+    }
+    if let Some(transition) = saved.transition {
+        engine.command(Command::SetTransition(transition));
     }
     // From here on, only what differs from this is written.
     dj_bridge::keep_settings_with(settings::Saver::spawn(path, settings::Settings::of(&engine.snapshot())));
