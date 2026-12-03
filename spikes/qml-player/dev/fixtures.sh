@@ -13,6 +13,8 @@ make_track() { # bpm note file seconds-before-the-drums
 make_track 120 220 a-120bpm.opus 0
 make_track 124 277 b-124bpm-8s-intro.opus 8
 make_track 96 330 c-96bpm.opus 0
+# A plain 440 Hz tone: a stretched deck must keep its pitch.
+[ -s "$out/tone-440.opus" ] || ffmpeg -v error -y -f lavfi -i "sine=f=440:r=48000:d=8" -ac 2 -c:a libopus -b:a 128k "$out/tone-440.opus" || exit 1
 # A song with an intro, two drops, a break and an outro, at 128 BPM.
 if [ ! -s "$out/song-128bpm.opus" ]; then
     on='(between(t,15,44.99)+between(t,60,89.99))'

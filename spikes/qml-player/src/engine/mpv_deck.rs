@@ -601,10 +601,8 @@ pub struct MpvDeck {
     eq: (f64, f64),
 }
 
-/// Each deck's filter chain. scaletempo2 with a 10 ms window: with its
-/// default (20 ms, searching 30) a stretched track's beats wander by ±8 ms
-/// from one to the next; this keeps them within about 1 ms (measured on a
-/// click track at 124 to 120 BPM: deviation 0.3 ms, worst 1.2 ms). Then the
+/// Each deck's filter chain. First scaletempo2, which keeps a stretched
+/// track's pitch, at its own defaults (see [`STRETCH_SETTINGS`]). Then the
 /// bass control, an isolator: a 4th-order Linkwitz-Riley split at 250 Hz
 /// whose low band's volume a mix moves (`af-command`). The bands add back to
 /// exactly the input (measured flat to 0.01 dB on noise); muted, it takes 47 dB
@@ -616,11 +614,28 @@ pub struct MpvDeck {
 fn chain(echo: f64) -> String {
     let beat = (echo.clamp(0.2, 2.0) * 1000.0).round();
     format!(
-        "scaletempo2=window-size=10:search-interval=15,@kqbass:lavfi=[acrossover=split=250 2500:order=4th[lo][mid][hi];[lo]volume@kqlow=1[low];[mid]volume@kqmid=1[mids];[hi]volume@kqhigh=1[highs];[low][mids][highs]amix=inputs=3:normalize=0,highpass@kqhp=f=20:mix=0,asplit[dry][send];[send]volume@kqsend=0,aecho=1:1:{beat}|{}|{}:0.5|0.25|0.12[echo];[dry]volume@kqdry=1[kept];[kept][echo]amix=inputs=2:normalize=0]",
+        "scaletempo2={},@kqbass:lavfi=[acrossover=split=250 2500:order=4th[lo][mid][hi];[lo]volume@kqlow=1[low];[mid]volume@kqmid=1[mids];[hi]volume@kqhigh=1[highs];[low][mids][highs]amix=inputs=3:normalize=0,highpass@kqhp=f=20:mix=0,asplit[dry][send];[send]volume@kqsend=0,aecho=1:1:{beat}|{}|{}:0.5|0.25|0.12[echo];[dry]volume@kqdry=1[kept];[kept][echo]amix=inputs=2:normalize=0]",
+        stretch(),
         beat * 2.0,
         beat * 3.0
     )
 }
+
+/// scaletempo2's settings (`KQ_STRETCH` overrides them, to measure others).
+fn stretch() -> &'static str {
+    static STRETCH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STRETCH.get_or_init(|| std::env::var("KQ_STRETCH").unwrap_or_else(|_| STRETCH_SETTINGS.to_owned()))
+}
+
+/// scaletempo2's window and search interval (ms): its defaults. A search
+/// interval under 30 ms stretches nothing (mpv then changes the speed by
+/// resampling, pitch and all: a 440 Hz tone 4 % faster sounds at 457.7 Hz,
+/// as a 10 ms window searching 15 did here for a while, and why its beats
+/// looked so tight). A shorter window keeps the pitch but scatters the
+/// beats: 5 ms put a mix's beats -7 to +12 ms apart, 20 ms holds them a
+/// steady 5 ms off, which [`STRETCH_LAG`] takes out (`dev/phase.sh`, 120
+/// against 124 BPM).
+const STRETCH_SETTINGS: &str = "window-size=20:search-interval=30";
 
 /// The echo's beat until a track's own is known.
 const ECHO_BEAT: f64 = 0.5;
@@ -638,11 +653,12 @@ const LOOP_RATE: u32 = 48_000;
 const BASS_KILL: f64 = -48.0;
 
 /// With that window, `audio-pts` runs this far ahead of what is heard while
-/// the speed is not 1. Measured through the null-sink harness (`dev/phase.sh`,
-/// 120 against 124 BPM): the stretched deck's beats are heard 3.6 to 3.9 ms
-/// after its clock says, and the harness reads 0.5 ms early. (An earlier
-/// 43 ms came from reading a held deck as if it were stretched.)
-const STRETCH_LAG: f64 = 0.004;
+/// the speed is not 1 (behind, as it is: the stretched deck is heard early).
+/// Measured through the null-sink harness (`dev/phase.sh`, 120 against 124
+/// BPM): with the 4 ms that the resampling chain had needed, the stretched
+/// deck's beats came 5.3 ms before the other's, steadily. (An earlier 43 ms
+/// came from reading a held deck as if it were stretched.)
+const STRETCH_LAG: f64 = -0.0013;
 
 impl MpvDeck {
     pub fn new() -> Result<Self, String> {
@@ -1777,6 +1793,51 @@ pub(super) mod tests {
         let position = deck.position();
         assert!((44.3..44.7).contains(&position), "{position}");
         assert!(deck.poll_events().is_empty());
+    }
+
+    /// The decks' own chain keeps a stretched track's pitch: a 440 Hz tone
+    /// played 4 % faster is still 440 Hz, not 457.6. (scaletempo2 with a
+    /// search interval under 30 ms stretches nothing, and mpv then changes
+    /// the speed by resampling, pitch and all: so it did for a while.)
+    #[test]
+    fn a_stretched_track_keeps_its_pitch() {
+        let Some(tone) = fixture("tone-440.opus") else {
+            return;
+        };
+        let out = std::env::current_dir().unwrap().join("target").join("dev").join(format!("pitch-{}.wav", std::process::id()));
+        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+        let mpv = Mpv::create().unwrap();
+        let chain = chain(ECHO_BEAT);
+        let out_path = out.to_string_lossy().into_owned();
+        for (name, value) in [("vid", "no"), ("terminal", "no"), ("o", out_path.as_str()), ("of", "wav"), ("oac", "pcm_s16le"), ("af", &chain), ("speed", "1.04")] {
+            mpv.option(name, value).unwrap();
+        }
+        mpv.initialize().unwrap();
+        let uri = CString::new(tone).unwrap();
+        mpv.load_entry(&[c"loadfile", &uri]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while mpv.wait(0.2).id != ffi::EVENT_END_FILE {
+            assert!(Instant::now() < deadline, "the tone never ended");
+        }
+        drop(mpv);
+        let wav = std::fs::read(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        // The first channel (16-bit or float samples).
+        let find = |tag: &[u8]| wav.windows(4).position(|w| w == tag).unwrap();
+        let fmt = find(b"fmt ");
+        let word = |at: usize| u16::from_le_bytes([wav[fmt + at], wav[fmt + at + 1]]);
+        let (channels, bits) = (usize::from(word(10)), usize::from(word(22)));
+        let rate = f64::from(u32::from_le_bytes(wav[fmt + 12..fmt + 16].try_into().unwrap()));
+        let frame = channels * bits / 8;
+        let left: Vec<f64> = wav[find(b"data") + 8..]
+            .chunks_exact(frame)
+            .map(|f| if bits == 32 { f64::from(f32::from_le_bytes([f[0], f[1], f[2], f[3]])) } else { f64::from(i16::from_le_bytes([f[0], f[1]])) })
+            .collect();
+        // (Seconds 1 to 6 of the 7.7 the tone lasts: the echo's silence follows it.)
+        let part = &left[rate as usize..6 * rate as usize];
+        let crossings = part.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        let hz = crossings as f64 / (part.len() as f64 / rate);
+        assert!((hz - 440.0).abs() < 2.0, "a 440 Hz tone 4 % faster sounds at {hz:.1} Hz");
     }
 
     /// How long a rate takes to be heard, from mpv's own settled readings (the
