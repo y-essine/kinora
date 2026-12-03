@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::api::{Snapshot, Transition};
+use crate::engine::api::{Energy, Snapshot, Transition};
 
 /// How long the values have to stay as they are before they are written.
 const QUIET: Duration = Duration::from_millis(600);
@@ -37,6 +37,7 @@ pub struct Settings {
     pub start_on_beat: Option<bool>,
     /// How the outgoing track leaves a mix.
     pub transition: Option<Transition>,
+    pub energy: Option<Energy>,
 }
 
 impl Settings {
@@ -49,6 +50,7 @@ impl Settings {
             match_beats: Some(snapshot.match_beats),
             start_on_beat: Some(snapshot.start_on_beat),
             transition: Some(snapshot.transition),
+            energy: Some(snapshot.energy),
         }
         .sane()
     }
@@ -77,6 +79,7 @@ impl Settings {
             match_beats: map.get("match_beats").and_then(|v| v.as_bool()),
             start_on_beat: map.get("start_on_beat").and_then(|v| v.as_bool()),
             transition: map.get("transition").and_then(|v| v.as_str()).and_then(Transition::from_name),
+            energy: map.get("energy").and_then(|v| v.as_str()).and_then(Energy::from_name),
         }
         .sane()
     }
@@ -224,7 +227,7 @@ mod tests {
     }
 
     fn all(volume: f64) -> Settings {
-        Settings { volume: Some(volume), crossfade: Some(8.0), fade_bars: Some(4), match_beats: Some(false), start_on_beat: Some(true), transition: Some(Transition::Echo) }
+        Settings { volume: Some(volume), crossfade: Some(8.0), fade_bars: Some(4), match_beats: Some(false), start_on_beat: Some(true), transition: Some(Transition::Echo), energy: Some(Energy::Punchy) }
     }
 
     #[test]
@@ -252,9 +255,10 @@ mod tests {
 
     #[test]
     fn one_bad_value_costs_only_itself() {
-        let got = Settings::parse(r#"{"volume": 0.4, "crossfade": 99, "match_beats": "yes", "start_on_beat": false, "transition": "swirl", "extra": 1}"#);
-        assert_eq!(got, Settings { volume: Some(0.4), crossfade: None, fade_bars: None, match_beats: None, start_on_beat: Some(false), transition: None });
+        let got = Settings::parse(r#"{"volume": 0.4, "crossfade": 99, "match_beats": "yes", "start_on_beat": false, "transition": "swirl", "energy": "loud", "extra": 1}"#);
+        assert_eq!(got, Settings { volume: Some(0.4), crossfade: None, fade_bars: None, match_beats: None, start_on_beat: Some(false), transition: None, energy: None });
         assert_eq!(Settings::parse(r#"{"transition": "filter"}"#).transition, Some(Transition::Filter));
+        assert_eq!(Settings::parse(r#"{"energy": "punchy"}"#).energy, Some(Energy::Punchy));
         assert_eq!(Settings::parse(r#"{"volume": -1}"#).volume, None);
         assert_eq!(Settings::parse(r#"{"volume": 1e999}"#).volume, None);
         assert_eq!(Settings::parse(r#"{"volume": 0}"#).volume, Some(0.0), "silence is a setting");

@@ -3,7 +3,8 @@ import glob, json, os, re, shutil, signal, subprocess, sys, time
 
 BIN, FOLDER, SINK = sys.argv[1:4]
 NAME = "kqmixes"
-OUT = FOLDER + "/mixes"
+ENERGY = os.environ.get("KQ_ENERGY", "smooth")
+OUT = FOLDER + "/" + os.environ.get("KQ_MIXES", "mixes")
 RT = f"/run/user/{os.getuid()}/kqm{os.getpid()}"
 REAL_RT = f"/run/user/{os.getuid()}"
 ids = [line.strip()[:11] for line in open(FOLDER + "/order.txt") if line.strip()]
@@ -26,7 +27,7 @@ def wait(condition, seconds):
 shutil.rmtree(OUT, ignore_errors=True)
 os.makedirs(OUT + "/config/kinora-qml")
 os.makedirs(RT, mode=0o700)
-json.dump({"volume": 0.8, "match_beats": True, "start_on_beat": True, "fade_bars": 8},
+json.dump({"volume": 0.8, "match_beats": True, "start_on_beat": True, "fade_bars": 8, "energy": ENERGY},
           open(OUT + "/config/kinora-qml/settings.json", "w"))
 config = OUT + "/sway.cfg"
 open(config, "w").write("output HEADLESS-1 resolution 1280x800 position 0 0\n")

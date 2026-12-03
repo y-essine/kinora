@@ -109,6 +109,9 @@ fn real_engine() -> Result<Box<dyn DjDriver>, String> {
     if let Some(transition) = saved.transition {
         engine.command(Command::SetTransition(transition));
     }
+    if let Some(energy) = saved.energy {
+        engine.command(Command::SetEnergy(energy));
+    }
     // From here on, only what differs from this is written.
     dj_bridge::keep_settings_with(settings::Saver::spawn(path, settings::Settings::of(&engine.snapshot())));
     Ok(Box::new(engine))

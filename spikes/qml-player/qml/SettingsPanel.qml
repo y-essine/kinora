@@ -13,12 +13,16 @@ Item {
 
     // The four styles, as the engine names them.
     readonly property var styles: [
-        { key: "auto", label: "Auto", about: "Picks per mix: a blend when the beats match, a filter on the way out, an echo when they cannot match, a swap on the drop." },
+        { key: "auto", label: "Auto", about: "Picks per mix: a blend when the beats match, a filter on the way out, an echo when they cannot match (a drop swap instead, when Punchy)." },
         { key: "blend", label: "Blend", about: "Always a smooth EQ blend, the bass lines swapped halfway." },
         { key: "filter", label: "Filter", about: "The outgoing track always leaves through a rising high-pass sweep." },
         { key: "echo", label: "Echo", about: "The outgoing track always echoes out on its own beat." }
     ]
     readonly property var lengths: [0, 4, 8, 16]
+    readonly property var energies: [
+        { key: "smooth", label: "Smooth", about: "Mixes through the quiet parts: the next intro comes in under the outro, and the next drop lands once the last track is gone. Never before 70% of a track, never more than 30% into the next." },
+        { key: "punchy", label: "Punchy", about: "Drop on drop: the next drop lands where the last track falls into its outro, which is skipped. Tempos too far apart swap on a drop." }
+    ]
 
     function close() {
         open = false;
@@ -275,6 +279,23 @@ Item {
                 // -------------------------------------------------- mixing
                 Item { width: 1; height: 14 }
                 Heading { text: "Mixing" }
+
+                Sub { text: "Energy"; topPadding: 0 }
+                Segmented {
+                    width: parent.width
+                    options: panel.energies.map(e => e.label)
+                    current: Math.max(0, panel.energies.findIndex(e => e.key === panel.dj.energy))
+                    onPicked: index => panel.dj.setEnergyTo(panel.energies[index].key)
+                }
+                Text {
+                    width: parent.width
+                    topPadding: 8
+                    wrapMode: Text.WordWrap
+                    text: (panel.energies.find(e => e.key === panel.dj.energy) || panel.energies[0]).about
+                    color: Theme.textFaint
+                    font.pixelSize: 12
+                    lineHeight: 1.15
+                }
 
                 Sub { text: "Transition" }
                 Segmented {

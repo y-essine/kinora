@@ -53,7 +53,7 @@ use kinora_core::dj::{
 
 use super::api::{
     self, BeatView, Command, Deck, DeckEvent, DeckRole, DeckState, DeckView, DjDriver, FADE_BAR_CHOICES,
-    GridFrom, MIX_IN_BARS, Phase, Services, Shape, Snapshot, SyncView, TrackView, Transition, bars_for_plain, plain_fade_for,
+    GridFrom, MIX_IN_BARS, Phase, Services, Shape, Snapshot, SyncView, TrackView, Transition, Energy, bars_for_plain, plain_fade_for,
 };
 use super::order::{self, Arranger};
 
@@ -169,9 +169,14 @@ const BASS_RAMP: f64 = 0.25;
 /// high-pass rising from here to here over the second half of the fade.
 const FILTER_FROM: f64 = 30.0;
 const FILTER_TO: f64 = 1500.0;
-/// A track's last fall (its outro) is where a mix ends only from this share
-/// of the track on: an earlier one is a breakdown with more to come.
+/// A track's last fall (its outro) is where a mix goes only from this share
+/// of the track on: an earlier one is a breakdown with more to come. Nor
+/// does a mix by bars start before it: whatever the analysis says, a track
+/// plays most of itself.
 const EXIT_SHARE: f64 = 0.7;
+/// A mix never brings the next track in past this share of it: a drop found
+/// later than that comes in from its intro instead (not reached on the fade).
+const ENTRY_SHARE: f64 = 0.3;
 /// A mix that cannot match the beats echoes the outgoing track out: a beat
 /// sent into its echo, then only the echo, while the incoming track comes in
 /// over this many of the outgoing beats (the echo's tail).
@@ -289,13 +294,52 @@ fn both_sing(out: &Shape, at: f64, inn: &Shape, start: f64, looped: Option<f64>,
     })
 }
 
+/// Where a blend of `fade` seconds (of `out`, `length` seconds long) can
+/// go in it, the first choice first: where it starts, how long it takes
+/// there, and whether the track is filtered out. Never from before
+/// [`EXIT_SHARE`] of the track.
+///
+/// Smooth: over its outro, when it has one (from where it last falls
+/// from full), ending on its last phrase: the incoming intro under the
+/// outgoing outro, the outgoing track gone before the incoming drop. An
+/// outro shorter than the fade takes a shorter one (four bars at least):
+/// the incoming build then plays its last bars alone. Punchy: ending
+/// where it falls into its outro (the incoming drop takes over there).
+/// Either way, else: ending on its last phrase (or four-bar line) before
+/// its end, filtered out.
+fn blend_places(out: &Shape, length: f64, fade: f64, energy: Energy) -> [Option<(f64, f64, bool)>; 2] {
+    let bar = out.bar();
+    let latest = length - END_MARGIN;
+    let earliest = length * EXIT_SHARE;
+    let exit = out.exit.filter(|exit| *exit <= latest && *exit >= earliest);
+    let last = {
+        let four = out.bars_before(latest, 4);
+        if out.phrase_bars >= 4 {
+            let phrase = out.bars_before(latest, out.phrase_bars);
+            if latest - phrase <= PHRASE_REACH * bar { phrase } else { four }
+        } else {
+            four
+        }
+    };
+    let first = match energy {
+        Energy::Punchy => exit.map(|exit| (exit - fade, fade, false)),
+        Energy::Smooth => exit.and_then(|exit| {
+            let room = (((last - exit) / bar + 0.05) / 4.0).floor() * 4.0 * bar;
+            let fade = fade.min(room);
+            (fade >= 4.0 * bar - 0.01).then_some((last - fade, fade, false))
+        }),
+    };
+    [first, Some((last - fade, fade, true))].map(|place| place.filter(|(at, _, _)| *at >= earliest - 0.01))
+}
+
 /// What keeping two voices apart needs to know of the outgoing track while
 /// the next one is got ready.
 #[derive(Clone, Copy)]
 struct VoiceRoom {
     out: Shape,
-    /// Where its blend could end (see `DjEngine::blend_ends`), the first choice first.
-    ends: [Option<(f64, bool)>; 2],
+    /// How long it is, and where a blend goes in it (see [`blend_places`]).
+    length: f64,
+    energy: Energy,
     /// A blend can still start after this place of it.
     ahead: f64,
     /// The bars a fade is set to.
@@ -310,8 +354,11 @@ impl VoiceRoom {
         let (start, looped, lead) = inn.mix_in(entry, bars);
         let fade = lead.unwrap_or(if cap { self.set.min(bars) } else { self.set });
         let bar = self.out.bar();
-        let at = self.ends.iter().flatten().map(|(end, _)| end - fade * bar).find(|at| *at > self.ahead && *at > 0.0);
-        at.is_some_and(|at| both_sing(&self.out, at, inn, start, looped, fade))
+        let place = blend_places(&self.out, self.length, fade * bar, self.energy)
+            .into_iter()
+            .flatten()
+            .find(|(at, _, _)| *at > self.ahead && *at > 0.0);
+        place.is_some_and(|(at, fade, _)| both_sing(&self.out, at, inn, start, looped, fade / bar))
     }
 
     /// How many bars before its drop `inn` comes in: `want`, or the first
@@ -808,6 +855,8 @@ pub struct DjEngine<D: Deck> {
     match_beats: bool,
     start_on_beat: bool,
     transition: Transition,
+    /// Where in both tracks a matched mix goes.
+    energy: Energy,
     failures: u32,
     /// Too many tracks failed while one still plays: what to say when it ends.
     gave_up: Option<String>,
@@ -863,6 +912,7 @@ impl<D: Deck> DjEngine<D> {
             match_beats: false,
             start_on_beat: false,
             transition: Transition::Auto,
+            energy: Energy::Smooth,
             failures: 0,
             gave_up: None,
             error: None,
@@ -1057,26 +1107,6 @@ impl<D: Deck> DjEngine<D> {
         Some(cue.and_then(|cue| cue.lead).map_or(set, |lead| lead * bar))
     }
 
-    /// Where a blend out of `out` (`length` seconds long) can end, the first
-    /// choice first, and whether it is filtered out there: where it falls
-    /// into its outro (the incoming drop takes over there), else on its last
-    /// phrase (or four-bar line) before its end.
-    fn blend_ends(out: &Shape, length: f64) -> [Option<(f64, bool)>; 2] {
-        let bar = out.bar();
-        let latest = length - END_MARGIN;
-        let exit = out.exit.filter(|exit| *exit <= latest && *exit >= length * EXIT_SHARE);
-        let last = {
-            let four = out.bars_before(latest, 4);
-            if out.phrase_bars >= 4 {
-                let phrase = out.bars_before(latest, out.phrase_bars);
-                if latest - phrase <= PHRASE_REACH * bar { phrase } else { four }
-            } else {
-                four
-            }
-        };
-        [exit.map(|exit| (exit, false)), Some((last, true))]
-    }
-
     /// What the next track's blend is checked against for two voices (see
     /// [`VoiceRoom`]): only for a mix that is planned by phrases.
     fn voice_room(&self) -> Option<VoiceRoom> {
@@ -1087,7 +1117,8 @@ impl<D: Deck> DjEngine<D> {
         let bar = out.bar();
         Some(VoiceRoom {
             out,
-            ends: Self::blend_ends(&out, length),
+            length,
+            energy: self.energy,
             ahead: deck.position() + 0.1 * heard.rate + self.preroll_out(),
             set: self.fade_by_bars(bar, heard.rate)? / bar,
         })
@@ -1121,14 +1152,14 @@ impl<D: Deck> DjEngine<D> {
         };
         let bar = out.bar();
         let fade = self.lead_fade(bar, rate)?;
-        // The fade ends where the outgoing track falls into its outro, else
-        // on its last phrase, filtered out (see [`Self::blend_ends`]).
-        // (Still ahead, with the time to get ready.)
+        // Over the outgoing outro (smooth) or ending where it starts
+        // (punchy), else on its last phrase, filtered out (see
+        // [`blend_places`]). (Still ahead, with the time to get ready.)
         let ahead = position + 0.1 * heard.rate + self.preroll_out();
-        Self::blend_ends(&out, length)
+        blend_places(&out, length, fade, self.energy)
             .into_iter()
             .flatten()
-            .map(|(end, filter_out)| Plan { at: end - fade, fade: fade / rate, filter_out, ramp: None })
+            .map(|(at, fade, filter_out)| Plan { at, fade: fade / rate, filter_out, ramp: None })
             .filter(|plan| plan.at > ahead && plan.at > 0.0)
             .find_map(|plan| match ramp_to {
                 None => Some(plan),
@@ -1193,8 +1224,10 @@ impl<D: Deck> DjEngine<D> {
     /// in it and still ahead, and the incoming one has a drop. Better than
     /// an echo out: the build's tension is answered, on its downbeat, and no
     /// two tempos are ever heard together.
+    ///
+    /// Only for Auto mixes that are punchy: a swap is drop on drop.
     fn swap_plan(&self) -> Option<(f64, f64)> {
-        if !self.match_beats || self.crossfade <= 0.0 {
+        if !self.match_beats || self.crossfade <= 0.0 || self.transition != Transition::Auto || self.energy != Energy::Punchy {
             return None;
         }
         let heard = self.heard.as_ref()?;
@@ -1628,6 +1661,12 @@ impl<D: Deck> DjEngine<D> {
         let want_bars = key_bars(set_bars, heard_key, cue_key);
         let swap_on = self.swap_plan().map(|(_, drop)| drop);
         let voices = self.voice_room();
+        // (No further in than [`ENTRY_SHARE`] of it.)
+        let entry_cap = self
+            .cue
+            .as_ref()
+            .and_then(|cue| cue.loaded_at.and_then(|_| self.decks[other].duration()).or_else(|| length_of(&cue.track)))
+            .map(|length| length * ENTRY_SHARE);
         let Some(cue) = self.cue.as_mut() else {
             return Ok(());
         };
@@ -1744,11 +1783,22 @@ impl<D: Deck> DjEngine<D> {
                         let (bars, shorter) = voices.filter(|_| !cue.now).map_or((want_bars, None), |room| room.bars(&shape, entry, want_bars, cue.cap));
                         cap = shorter;
                         let (at, looped, lead) = shape.mix_in(entry, bars);
-                        (Some(at), looped, lead)
+                        match entry_cap {
+                            // A drop that late: from its intro (where its
+                            // drums come in), or the last four-bar line
+                            // within the share; its drop is not reached on
+                            // the fade.
+                            Some(most) if at > most => {
+                                let from = shape.bar_from(entry);
+                                let from = if from <= most { from } else { shape.bars_before(most, 4).max(shape.bar_from(0.0)) };
+                                (Some(from), None, None)
+                            }
+                            _ => (Some(at), looped, lead),
+                        }
                     }
                     None => (None, None, None),
                 },
-                _ => (wanted, None, None),
+                _ => (wanted.map(|at| entry_cap.map_or(at, |most| at.min(most))), None, None),
             };
             cue.lead = lead;
             if cap != cue.cap {
@@ -2775,7 +2825,7 @@ impl<D: Deck> DjEngine<D> {
         }
         // Tempos that cannot meet: a drop swap, where the outgoing track has
         // the build for one.
-        if let Some((at, drop)) = self.swap_plan().filter(|_| self.transition == Transition::Auto) {
+        if let Some((at, drop)) = self.swap_plan() {
             let rate = self.heard.as_ref().map_or(1.0, |heard| heard.rate);
             let waits = self.cue.as_ref().filter(|cue| (cue.start - drop).abs() < 0.05).map(|cue| cue.preroll);
             if let Some(preroll) = waits
@@ -3208,6 +3258,7 @@ impl<D: Deck> DjDriver for DjEngine<D> {
             Command::SetMatchBeats(on) => self.match_beats = on,
             Command::SetStartOnBeat(on) => self.start_on_beat = on,
             Command::SetTransition(transition) => self.transition = transition,
+            Command::SetEnergy(energy) => self.energy = energy,
             Command::PlayNext(id) => {
                 if let Some(session) = self.session.as_mut() {
                     session.move_to(&id, 0);
@@ -3329,6 +3380,7 @@ impl<D: Deck> DjDriver for DjEngine<D> {
             match_beats: self.match_beats,
             start_on_beat: self.start_on_beat,
             transition: self.transition,
+            energy: self.energy,
             beat: self.beat,
             can_go_back: session.is_some_and(DjSession::can_go_back),
             error: self.error.clone(),
@@ -5079,6 +5131,7 @@ mod tests {
     #[test]
     fn a_track_marked_while_it_plays_is_mixed_out_of_by_its_marks() {
         let mut rig = phrase_rig(0.3);
+        rig.cmd(Command::SetEnergy(Energy::Punchy));
         rig.cmd(Command::SetStartOnBeat(true));
         let drop = 0.3 + 12.0 * 4.0 * 60.0 / 124.0;
         rig.script().shapes.insert("b".to_owned(), Shape { drop: Some(drop), ..shape(124.0, 0.3, 0.3) });
@@ -5244,8 +5297,9 @@ mod tests {
     }
 
     #[test]
-    fn the_incoming_drop_lands_where_the_outgoing_track_falls_into_its_outro() {
+    fn punchy_the_incoming_drop_lands_where_the_outgoing_track_falls_into_its_outro() {
         let mut rig = phrase_rig(0.3);
+        rig.cmd(Command::SetEnergy(Energy::Punchy));
         rig.cmd(Command::SetStartOnBeat(true));
         // a falls into its outro at 160.5 (of 200 s); b drops at 0.3 + 12 bars.
         let bar_in: f64 = 4.0 * 60.0 / 124.0;
@@ -5271,6 +5325,103 @@ mod tests {
         assert!(rig.run_until(1.0, |s| s.phase == Phase::Playing), "the fade over there");
     }
 
+    /// a (bars of 2 s from 0.5, phrases of 16 bars) falls into its outro at
+    /// `exit`; b drops twelve bars in. Mixed smooth (as set by default), a
+    /// sought to `from`. Also gives b's drop.
+    fn smooth_rig(exit: f64, from: f64) -> (Rig, f64) {
+        let mut rig = phrase_rig(0.3);
+        rig.cmd(Command::SetStartOnBeat(true));
+        let drop = 0.3 + 12.0 * 4.0 * 60.0 / 124.0;
+        {
+            let mut script = rig.script();
+            script.shapes.insert("a".to_owned(), Shape { exit: Some(exit), ..shape(120.0, 0.5, 0.3) });
+            script.shapes.insert("b".to_owned(), Shape { drop: Some(drop), ..shape(124.0, 0.3, 0.3) });
+        }
+        rig.warm_and_seek(from);
+        (rig, drop)
+    }
+
+    /// Whether a is filtered at some point until it is at `to`.
+    fn filtered_until(rig: &mut Rig, to: f64) -> bool {
+        let mut filtered = false;
+        while rig.position_of("a") < to {
+            filtered |= rig.deck_of("a").unwrap().inner.lock().unwrap().filter.is_some();
+            rig.step(TICK);
+        }
+        filtered
+    }
+
+    #[test]
+    fn smooth_the_incoming_intro_goes_under_the_outro_and_its_drop_lands_once_the_outgoing_track_is_gone() {
+        assert_eq!(Rig::new().snap().energy, Energy::Smooth, "smooth by default");
+        let (mut rig, drop) = smooth_rig(160.5, 130.0);
+        let at = until_b_plays(&mut rig, 60.0);
+        // The outro (160.5 to the last phrase, 192.5) is sixteen bars: the
+        // eight-bar blend is its last eight, from 176.5, and a bar unheard.
+        assert!(close(at, 174.5, 0.03), "started at {at}");
+        assert!(!filtered_until(&mut rig, 192.4), "an outro: no filter");
+        let b_then = rig.position_of("b") + (192.5 - rig.position_of("a")) * 120.0 / 124.0;
+        assert!(close(b_then, drop, 0.03), "b at its drop as a is gone: {b_then}");
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Playing), "the fade over there");
+    }
+
+    #[test]
+    fn smooth_an_outro_shorter_than_the_blend_takes_a_shorter_one_and_the_build_plays_on_alone() {
+        // Four bars of outro: 184.5 to the last phrase, 192.5.
+        let (mut rig, drop) = smooth_rig(184.5, 150.0);
+        let at = until_b_plays(&mut rig, 60.0);
+        // A four-bar blend over them, and a bar unheard.
+        assert!(close(at, 182.5, 0.03), "started at {at}");
+        assert!(!filtered_until(&mut rig, 192.4), "an outro: no filter");
+        assert!(rig.run_until(1.0, |s| s.phase == Phase::Playing), "the fade over as a's outro ends");
+        // b came in eight bars before its drop: four of them are still to come, alone.
+        let bar_in: f64 = 4.0 * 60.0 / 124.0;
+        assert!(close(rig.position_of("b"), drop - 4.0 * bar_in, 0.1), "b four bars before its drop: {}", rig.position_of("b"));
+    }
+
+    #[test]
+    fn no_mix_by_bars_starts_before_seventy_percent_of_the_track() {
+        // An "outro" at 60 %: a breakdown with more to come. Smooth or
+        // punchy, a goes on to its last phrase and leaves filtered.
+        for energy in Energy::ALL {
+            let (mut rig, _) = smooth_rig(120.5, 110.0);
+            rig.cmd(Command::SetEnergy(energy));
+            let at = until_b_plays(&mut rig, 90.0);
+            assert!(close(at, 174.5, 0.03), "{energy:?}: started at {at}");
+            assert!(filtered_until(&mut rig, 192.4), "{energy:?}: no outro: filtered out");
+        }
+        // Punchy, an exit at 72 %: eight bars before it would start at 64 %.
+        let (mut rig, _) = smooth_rig(144.5, 110.0);
+        rig.cmd(Command::SetEnergy(Energy::Punchy));
+        let at = until_b_plays(&mut rig, 90.0);
+        assert!(at >= 140.0, "started at {at}");
+    }
+
+    #[test]
+    fn a_drop_late_in_the_next_track_is_not_reached_it_comes_in_from_its_intro() {
+        let mut rig = phrase_rig(0.3);
+        rig.cmd(Command::SetStartOnBeat(true));
+        // b drops forty bars in (77.7 s of 200): eight bars before that is
+        // past its first 30 %.
+        let drop = 0.3 + 40.0 * 4.0 * 60.0 / 124.0;
+        rig.script().shapes.insert("b".to_owned(), Shape { drop: Some(drop), ..shape(124.0, 0.3, 0.3) });
+        rig.warm_and_seek(150.0);
+        rig.run(2.0);
+        assert!(close(rig.position_of("b"), 0.3, 1e-6), "b held at its first bar: {}", rig.position_of("b"));
+    }
+
+    #[test]
+    fn smooth_tempos_that_cannot_meet_echo_out_and_never_swap_drops() {
+        // (The build and the drop a punchy mix swaps on.)
+        let (mut rig, drop) = swap_rig();
+        rig.cmd(Command::SetEnergy(Energy::Smooth));
+        rig.warm_and_seek(130.0);
+        let started = until_b_plays(&mut rig, 80.0);
+        assert!(started > 190.0, "at the end: {started}");
+        assert!(rig.position_of("b") < drop - 5.0, "over its intro, not on its drop");
+        assert!(echoed_out(&mut rig));
+    }
+
     // ---- Two voices ----
 
     /// a (bars of 2 s from 0.5) falls into its outro at 160.5 and is sung in
@@ -5280,6 +5431,7 @@ mod tests {
     fn voices_rig(a_sung: &[(f64, f64)], b_sung: &[(f64, f64)], fade_bars: Option<u32>, drop_bars: f64, from: f64) -> (Rig, f64) {
         use super::super::api::Sung;
         let mut rig = phrase_rig(0.3);
+        rig.cmd(Command::SetEnergy(Energy::Punchy));
         rig.cmd(Command::SetStartOnBeat(true));
         if let Some(bars) = fade_bars {
             rig.cmd(Command::SetFadeBars(bars));
@@ -5344,15 +5496,13 @@ mod tests {
         assert!(rig.run_until(1.0, |s| s.phase == Phase::Playing), "the fade over there");
 
         // Sixteen bars set, b dropping twenty bars in: a sings until 144.5,
-        // b in the first four bars of its sixteen. Eight bars keep them apart.
-        let (mut rig, drop) = voices_rig(&[(100.5, 144.5)], &[(4.0, 8.0)], Some(16), 20.0, 100.0);
-        let at = until_b_plays(&mut rig, 60.0);
-        assert!(close(at, 142.5, 0.03), "eight bars before the fall, and a bar unheard: {at}");
-        while rig.position_of("a") < 160.4 {
-            rig.step(TICK);
-        }
-        let b_then = rig.position_of("b") + (160.5 - rig.position_of("a")) * 120.0 / 124.0;
-        assert!(close(b_then, drop, 0.03), "b's drop still lands as a falls: {b_then}");
+        // b in the first four bars of its sixteen. Sixteen bars ending on the
+        // fall would start at 128.5, before 70 % of a: never mind the voices,
+        // the blend goes on to a's last phrase (192.5), where no one sings,
+        // filtered out.
+        let (mut rig, _) = voices_rig(&[(100.5, 144.5)], &[(4.0, 8.0)], Some(16), 20.0, 100.0);
+        let at = until_b_plays(&mut rig, 90.0);
+        assert!(close(at, 158.5, 0.03), "sixteen bars before the last phrase, and a bar unheard: {at}");
     }
 
     #[test]
@@ -6435,6 +6585,7 @@ mod tests {
     #[test]
     fn the_incoming_drop_still_lands_on_the_exit_after_a_ramp() {
         let mut rig = far_rig(132.0);
+        rig.cmd(Command::SetEnergy(Energy::Punchy));
         rig.cmd(Command::SetStartOnBeat(true));
         let to = (132.0f64 / 120.0).sqrt();
         let bar_in: f64 = 4.0 * 60.0 / 132.0;
@@ -6511,7 +6662,8 @@ mod tests {
     /// a (120 BPM) with a build that ends at 160.5, b at 150 BPM with its
     /// drop sixteen bars in.
     fn swap_rig() -> (Rig, f64) {
-        let rig = far_rig(150.0);
+        let mut rig = far_rig(150.0);
+        rig.cmd(Command::SetEnergy(Energy::Punchy));
         let drop = 0.3 + 16.0 * 1.6;
         {
             let mut script = rig.script();

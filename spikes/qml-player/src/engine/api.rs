@@ -371,6 +371,7 @@ pub enum Command {
     SetStartOnBeat(bool),
     /// How the outgoing track leaves in a mix.
     SetTransition(Transition),
+    SetEnergy(Energy),
     /// Moves a queued track (by id) to right after the current one.
     PlayNext(String),
     /// Removes a queued track (by id).
@@ -580,6 +581,36 @@ impl Transition {
     }
 }
 
+/// Where in the two tracks a matched mix goes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Energy {
+    /// Through the quiet parts, as club DJs mix: the outgoing track's outro
+    /// under the incoming one's intro; the outgoing track is gone before the
+    /// incoming drop, which lands alone. No drop swaps.
+    #[default]
+    Smooth,
+    /// Drop on drop: the incoming drop lands where the outgoing track falls
+    /// into its outro (the outro is skipped), drop swaps when the tempos are
+    /// far apart.
+    Punchy,
+}
+
+impl Energy {
+    pub const ALL: [Energy; 2] = [Energy::Smooth, Energy::Punchy];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Energy::Smooth => "smooth",
+            Energy::Punchy => "punchy",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.name() == name)
+    }
+}
+
 /// Everything the UI shows; the engine makes one per tick.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Snapshot {
@@ -600,6 +631,7 @@ pub struct Snapshot {
     pub match_beats: bool,
     pub start_on_beat: bool,
     pub transition: Transition,
+    pub energy: Energy,
     pub beat: BeatView,
     pub can_go_back: bool,
     pub error: Option<String>,
