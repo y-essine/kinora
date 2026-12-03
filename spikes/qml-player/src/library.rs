@@ -401,6 +401,32 @@ impl CoreBackend {
     }
 }
 
+impl CoreBackend {
+    /// [`Self::wait`] for work done signed in: when YouTube says it is not,
+    /// once more with cookies read from the browser again (it rotates them,
+    /// and the ones saved at start stop working).
+    fn signed<T, F: Future<Output = Result<T, kinora_core::Error>>>(&self, work: impl Fn() -> F) -> Result<T, String> {
+        let runtime = self.runtime.as_ref().expect("the runtime lives until drop");
+        match runtime.block_on(work()) {
+            Err(e) if signed_out(&e.to_string()) => {
+                eprintln!("Library: {e}; reading the account's cookies again");
+                runtime.block_on(kinora_core::account::forget_cookies());
+                self.wait(work())
+            }
+            done => done.map_err(|e| {
+                eprintln!("Library: {e}");
+                friendly(&e.to_string())
+            }),
+        }
+    }
+}
+
+/// YouTube took the session for a signed-out one.
+fn signed_out(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("not logged in") || error.contains("signing in to youtube failed")
+}
+
 impl Drop for CoreBackend {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
@@ -415,15 +441,18 @@ impl Backend for CoreBackend {
     }
 
     fn home(&self, chip: Option<&str>) -> Result<FeedPage, String> {
-        self.wait(self.core.home_with_playlists(&self.account.get(), chip)).map(|page| FeedPage::from_home(&page))
+        let account = self.account.get();
+        self.signed(|| self.core.home_with_playlists(&account, chip)).map(|page| FeedPage::from_home(&page))
     }
 
     fn more(&self, token: &str) -> Result<FeedPage, String> {
-        self.wait(self.core.home_more_with_playlists(&self.account.get(), token)).map(|page| FeedPage::from_home(&page))
+        let account = self.account.get();
+        self.signed(|| self.core.home_more_with_playlists(&account, token)).map(|page| FeedPage::from_home(&page))
     }
 
     fn playlists(&self) -> Result<Vec<Item>, String> {
-        self.wait(self.core.account_playlists(&self.account.get()))
+        let account = self.account.get();
+        self.signed(|| self.core.account_playlists(&account))
             .map(|cards| cards.iter().map(|card| Item::from_playlist(card, true)).collect())
     }
 

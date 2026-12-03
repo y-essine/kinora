@@ -122,9 +122,26 @@ def out_path(*parts):
     return os.path.join(CACHE, f"cookies-{safe}.txt")
 
 
+# Only these sites' cookies are kept: the browser's whole jar (every site
+# the profile ever signed in to) has no business in Kinora's cache.
+KEPT_SITES = ("youtube.com", "google.com")
+
+
+def kept(domain):
+    domain = domain.lstrip(".").lower()
+    return any(domain == site or domain.endswith("." + site) for site in KEPT_SITES)
+
+
 def save(jar, out):
+    from http.cookiejar import MozillaCookieJar
+
     if not any(c.name == "LOGIN_INFO" and "youtube.com" in c.domain for c in jar):
         sys.exit("kinora-account: this profile is not signed in to YouTube")
+    ours = MozillaCookieJar()
+    for cookie in jar:
+        if kept(cookie.domain):
+            ours.set_cookie(cookie)
+    jar = ours
     OUT = out
     os.makedirs(os.path.dirname(OUT), mode=0o700, exist_ok=True)
     old = os.umask(0o077)

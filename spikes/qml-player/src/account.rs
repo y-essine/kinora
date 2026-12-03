@@ -104,6 +104,7 @@ fn quote(text: &str) -> String {
 /// Signs in with `command` (empty: signs out) from now on, here and in
 /// Kinora's settings.
 pub fn choose(command: &str, label: &str) {
+    forget_other_cookies(command);
     Account::shared().set(command);
     if std::env::var_os("KQ_NO_GSETTINGS").is_none() {
         for (key, value) in [("account-cookies-command", command), ("account-label", label)] {
@@ -113,6 +114,40 @@ pub fn choose(command: &str, label: &str) {
             }
         }
     }
+}
+
+/// Deletes the cookies `kinora-account` saved for any other account than
+/// `command`'s (all of them when signing out): an account left is not kept
+/// signed in on disk.
+fn forget_other_cookies(command: &str) {
+    let Some(dir) = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".cache")))
+        .map(|cache| cache.join("kinora"))
+    else {
+        return;
+    };
+    let keep = browser_of(command).map(|(browser, profile)| cookies_name(&browser, &profile));
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ours = name.starts_with("cookies-") && name.ends_with(".txt");
+        if ours && keep.as_deref() != Some(name.as_str()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The file `kinora-account` saves a browser profile's cookies in (its
+/// `out_path`).
+fn cookies_name(browser: &str, profile: &str) -> String {
+    let safe = |part: &str| -> String {
+        let base = part.trim_end_matches('/').rsplit('/').next().unwrap_or(part);
+        base.chars().map(|ch| if ch.is_alphanumeric() { ch } else { '_' }).collect()
+    };
+    format!("cookies-{}-{}.txt", safe(browser), safe(profile))
 }
 
 /// The name of the account in use ("" when there is none).
@@ -187,6 +222,13 @@ fn shell_words(command: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cookies_file_is_named_as_kinora_account_names_it() {
+        assert_eq!(cookies_name("chrome", "Default"), "cookies-chrome-Default.txt");
+        assert_eq!(cookies_name("chromium", "Profile 3"), "cookies-chromium-Profile_3.txt");
+        assert_eq!(cookies_name("firefox", "/home/x/.mozilla/firefox/ab.default-release"), "cookies-firefox-ab_default_release.txt");
+    }
 
     #[test]
     fn the_listed_profiles_get_kinoras_command_and_the_current_one_is_marked() {

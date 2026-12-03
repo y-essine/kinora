@@ -25,6 +25,16 @@ use crate::youtube::{PLATFORM, channel, last_line, rusty_pipe, watch_url};
 /// Reuse the cookies file this long before asking the command for a fresh one.
 const COOKIES_TTL: Duration = Duration::from_secs(10 * 60);
 
+/// The cookies file last made, by which command and when.
+static COOKIES: Mutex<Option<(String, Instant, PathBuf)>> = Mutex::const_new(None);
+
+/// The next [`cookies_file`] asks the command again: YouTube said the
+/// session was not signed in, and the browser has likely rotated its
+/// cookies since they were saved.
+pub async fn forget_cookies() {
+    *COOKIES.lock().await = None;
+}
+
 /// Path to the account's cookies.txt, or `None` if no account is set up.
 pub async fn cookies_file(command: &str) -> Result<Option<PathBuf>, Error> {
     let command = command.trim();
@@ -32,8 +42,7 @@ pub async fn cookies_file(command: &str) -> Result<Option<PathBuf>, Error> {
         return Ok(None);
     }
 
-    static CACHE: Mutex<Option<(String, Instant, PathBuf)>> = Mutex::const_new(None);
-    let mut cache = CACHE.lock().await;
+    let mut cache = COOKIES.lock().await;
     if let Some((cmd, at, path)) = cache.as_ref() {
         if cmd == command && at.elapsed() < COOKIES_TTL && path.exists() {
             return Ok(Some(path.clone()));
