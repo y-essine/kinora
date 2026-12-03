@@ -161,6 +161,14 @@ const PHRASE_REACH: f64 = 8.0;
 /// During a fade, the incoming track's bass is gone (below the isolator's
 /// 250 Hz split) until the swap.
 const BASS_CUT: f64 = -48.0;
+
+/// How far under its line what is heard may fall in a blend (dB; see
+/// [`DjEngine::step_level`]): a mix with a hole in it is not smooth.
+const LEVEL_DIP: f64 = 4.0;
+
+/// How far over its line a Smooth blend may rise (dB): the incoming track
+/// does not come in with a loud part.
+const LEVEL_OVER: f64 = 3.0;
 /// Fades shorter than this keep both bass lines.
 const BASS_SWAP_SHORTEST: f64 = 4.0;
 /// The swap takes this long at most (a beat, when the beat is known).
@@ -299,14 +307,15 @@ fn both_sing(out: &Shape, at: f64, inn: &Shape, start: f64, looped: Option<f64>,
 /// there, and whether the track is filtered out. Never from before
 /// [`EXIT_SHARE`] of the track.
 ///
-/// Smooth: over its outro, when it has one (from where it last falls
-/// from full), ending on its last phrase: the incoming intro under the
-/// outgoing outro, the outgoing track gone before the incoming drop. An
-/// outro shorter than the fade takes a shorter one (four bars at least):
-/// the incoming build then plays its last bars alone. Punchy: ending
-/// where it falls into its outro (the incoming drop takes over there).
-/// Either way, else: ending on its last phrase (or four-bar line) before
-/// its end, filtered out.
+/// Smooth: ending on its last phrase, so that the incoming drop lands
+/// as it leaves, over its outro when it has one (four bars at least, from
+/// where it last falls from full): the incoming intro under the outgoing
+/// outro. An outro shorter than the fade does not shorten it: the blend
+/// starts before the outro, under the outgoing track's last full bars
+/// (a short blend is sudden, and the outgoing track gone before the
+/// incoming drop leaves a hole). Punchy: ending where it falls into its
+/// outro (the incoming drop takes over there). Either way, else: ending
+/// on its last phrase (or four-bar line) before its end, filtered out.
 fn blend_places(out: &Shape, length: f64, fade: f64, energy: Energy) -> [Option<(f64, f64, bool)>; 2] {
     let bar = out.bar();
     let latest = length - END_MARGIN;
@@ -323,11 +332,7 @@ fn blend_places(out: &Shape, length: f64, fade: f64, energy: Energy) -> [Option<
     };
     let first = match energy {
         Energy::Punchy => exit.map(|exit| (exit - fade, fade, false)),
-        Energy::Smooth => exit.and_then(|exit| {
-            let room = (((last - exit) / bar + 0.05) / 4.0).floor() * 4.0 * bar;
-            let fade = fade.min(room);
-            (fade >= 4.0 * bar - 0.01).then_some((last - fade, fade, false))
-        }),
+        Energy::Smooth => exit.and_then(|exit| (last - exit >= 4.0 * bar - 0.01).then_some((last - fade, fade, false))),
     };
     [first, Some((last - fade, fade, true))].map(|place| place.filter(|(at, _, _)| *at >= earliest - 0.01))
 }
@@ -390,21 +395,22 @@ pub(super) const KEY_SURE: f64 = 0.02;
 
 /// How many bars a mix may overlap two keys: as set when they go together
 /// (the same, relative, a step round the Camelot wheel), at most eight for a
-/// looser match (an energy lift, a diagonal step), four for a clash. Either
-/// key unsure: as set.
+/// looser match (an energy lift, a diagonal step) and for a clash: a clash
+/// keeps the incoming mids down instead (see [`keys_clash`]): four bars
+/// were sudden. Either key unsure: as set.
 fn key_bars(set: f64, out: Option<(Key, f64)>, inn: Option<(Key, f64)>) -> f64 {
     match (out.filter(|key| key.1 >= KEY_SURE), inn.filter(|key| key.1 >= KEY_SURE)) {
-        (Some((out, _)), Some((inn, _))) => {
-            let fit = out.compatibility(inn);
-            if fit >= 0.9 {
-                set
-            } else if fit >= 0.4 {
-                set.min(MIX_IN_BARS)
-            } else {
-                4.0
-            }
-        }
+        (Some((out, _)), Some((inn, _))) if out.compatibility(inn) < 0.9 => set.min(MIX_IN_BARS),
         _ => set,
+    }
+}
+
+/// Two sure keys that do not go together: their harmonies (the mids) are
+/// kept apart in a blend.
+fn keys_clash(out: Option<(Key, f64)>, inn: Option<(Key, f64)>) -> bool {
+    match (out.filter(|key| key.1 >= KEY_SURE), inn.filter(|key| key.1 >= KEY_SURE)) {
+        (Some((out, _)), Some((inn, _))) => out.compatibility(inn) < 0.4,
+        _ => false,
     }
 }
 
@@ -799,6 +805,18 @@ struct Mix {
     /// Both tracks sing in the blend: the outgoing track's mids go early
     /// (see [`VOCAL_MIDS`]).
     mids_early: bool,
+    /// The outgoing and incoming gains last set (before trims and master):
+    /// a mix cut short or called off goes on from them, not from a jump.
+    gains: (f64, f64),
+    /// Where the outgoing curves are (0 to 1): the blend's progress, or
+    /// behind it while the incoming track is still too quiet (see
+    /// [`DjEngine::step_level`]).
+    out_x: f64,
+    /// The most of its curve the incoming volume may be (see
+    /// [`DjEngine::step_level`]).
+    in_most: f64,
+    /// The outgoing curves are waiting (behind the blend's progress).
+    waiting: bool,
 }
 
 /// A deck fading out quickly before it is stopped.
@@ -807,6 +825,8 @@ struct Tail {
     deck: usize,
     from: f64,
     at: f64,
+    /// How long it takes (seconds).
+    over: f64,
 }
 
 struct Refill {
@@ -1252,9 +1272,12 @@ impl<D: Deck> DjEngine<D> {
         let Some(mix) = self.mix.as_ref() else {
             return;
         };
-        let (Stage::Running { .. }, Some((swap, ramp))) = (mix.stage, mix.swap) else {
+        let (Stage::Running { began }, Some((swap, ramp))) = (mix.stage, mix.swap) else {
             return;
         };
+        // (On the outgoing curves' time: the bass lines swap as the
+        // outgoing track leaves, see [`Self::step_level`].)
+        let now = now.min(began + mix.out_x * mix.fade);
         let done = ((now - (swap - ramp)) / ramp).clamp(0.0, 1.0);
         let (live, other) = (self.live, self.other());
         self.set_bass(other, BASS_CUT * (1.0 - done));
@@ -1270,8 +1293,9 @@ impl<D: Deck> DjEngine<D> {
             return;
         };
         let x = progress(now, began, mix.fade);
-        let ((_, in_mid, in_high), (_, out_mid, out_high)) = (blend_in(x), blend_out(x));
-        let out_mid = if mix.mids_early { out_mid.min(mids_out_early(x)) } else { out_mid };
+        let x_out = mix.out_x.min(x);
+        let ((_, in_mid, in_high), (_, out_mid, out_high)) = (blend_in(x), blend_out(x_out));
+        let out_mid = if mix.mids_early { out_mid.min(mids_out_early(x_out)) } else { out_mid };
         let (live, other) = (self.live, self.other());
         self.decks[other].set_eq(in_mid, in_high);
         self.decks[live].set_eq(out_mid, out_high);
@@ -1331,6 +1355,91 @@ impl<D: Deck> DjEngine<D> {
     }
 
     /// Send both decks the volume they should be at now.
+    /// Rule zero of a blend: what is heard stays about as loud all through
+    /// it, along a line (in dB) from the outgoing track's level as the
+    /// blend began to the incoming track's level as it ends (from both
+    /// tracks' bar levels, see [`Levels`], and what the EQ takes out).
+    /// - Under the line by more than [`LEVEL_DIP`]: the outgoing track's
+    ///   curves (volume, mids, highs, bass) wait, so that it leaves only as
+    ///   fast as the incoming one builds. It never comes back up; what is
+    ///   left of it at the end leaves over a bar, on the incoming drop
+    ///   (see [`Self::finish_mix`]).
+    /// - Over it by more than [`LEVEL_OVER`] (Smooth only): the incoming
+    ///   track is held down, so that it never slams in with a loud part.
+    ///
+    /// Either track's levels not known: the curves as they are.
+    fn step_level(&mut self, now: f64) {
+        let at = self.paused_at.unwrap_or(now);
+        let Some(mix) = self.mix.as_ref() else {
+            return;
+        };
+        let Stage::Running { began } = mix.stage else {
+            return;
+        };
+        let x = progress(at, began, mix.fade);
+        let kept = self.level_kept(mix, began, at, x);
+        if let Some(mix) = self.mix.as_mut() {
+            (mix.out_x, mix.in_most) = match kept {
+                Some((out_x, in_most)) => (out_x.max(mix.out_x).min(x), in_most),
+                None => (x, 1.0),
+            };
+            mix.waiting = mix.out_x < x - 0.01;
+        }
+    }
+
+    /// See [`Self::step_level`]: where the outgoing curves are, and the
+    /// most the incoming volume may be.
+    fn level_kept(&self, mix: &Mix, began: f64, at: f64, x: f64) -> Option<(f64, f64)> {
+        if mix.sync.is_none() || mix.echo_out.is_some() || mix.cut {
+            return None;
+        }
+        let (live, other) = (self.live, self.other());
+        let heard = self.heard.as_ref()?;
+        let (a, b) = (heard.shape?, mix.shape?);
+        if !a.levels.any() || !b.levels.any() {
+            return None;
+        }
+        let (a_at, b_at) = (self.decks[live].position(), self.decks[other].position());
+        let (a_rate, b_rate) = (heard.rate.max(0.1), mix.rate.max(0.1));
+        let a_began = a_at - (at - began) * a_rate;
+        let b_ends = b_at + (began + mix.fade - at).max(0.0) * b_rate;
+        let from = a.level_over(a_began - 4.0 * a.bar(), a_began)?;
+        let to = b.level_over(b_ends, b_ends + 2.0 * b.bar())?;
+        let (a_level, b_level) = (a.level_near(a_at)?, b.level_near(b_at)?);
+        let power = |db: f64| 10f64.powf(db / 10.0);
+        let bands = |bass: f64, mid: f64, high: f64| 10.0 * ((power(bass) + power(mid) + power(high)) / 3.0).log10();
+        let (in_volume, in_mid, in_high) = blend_in(x);
+        let b_power = power(b_level + bands(self.basses[other], in_mid, in_high));
+        let a_power = |x_out: f64| {
+            let (volume, mid, high) = blend_out(x_out);
+            let mid = if mix.mids_early { mid.min(mids_out_early(x_out)) } else { mid };
+            volume * volume * power(a_level + bands(self.bass_out(mix, began + x_out * mix.fade), mid, high))
+        };
+        let line = from + (to - from) * x;
+        // The outgoing curves wait while what is heard would fall under the floor.
+        let floor = power(line - LEVEL_DIP);
+        let earliest = mix.out_x;
+        let mut out_x = x;
+        while out_x > earliest && a_power(out_x) + in_volume * in_volume * b_power < floor {
+            out_x = (out_x - 0.01).max(earliest);
+        }
+        let mut in_most = 1.0;
+        let ceiling = power(line + LEVEL_OVER);
+        if self.energy == Energy::Smooth && a_power(out_x) + in_volume * in_volume * b_power > ceiling {
+            let room = (ceiling - a_power(out_x)).max(0.0);
+            in_most = ((room / b_power).sqrt() / in_volume.max(1e-3)).clamp(0.3, 1.0);
+        }
+        Some((out_x, in_most))
+    }
+
+    /// The outgoing bass (dB) at `t` on the swap ([`Mix::swap`]).
+    fn bass_out(&self, mix: &Mix, t: f64) -> f64 {
+        match mix.swap {
+            Some((swap, ramp)) => BASS_CUT * ((t - (swap - ramp)) / ramp).clamp(0.0, 1.0),
+            None => self.basses[self.live],
+        }
+    }
+
     fn push_gains(&mut self, now: f64) {
         self.step_trims(now);
         let master = self.master;
@@ -1342,7 +1451,7 @@ impl<D: Deck> DjEngine<D> {
                     let x = progress(at, began, mix.fade);
                     let gains = equal_power(x);
                     if mix.sync.is_some() && mix.echo_out.is_none() && !mix.cut {
-                        (blend_out(x).0, blend_in(x).0)
+                        (blend_out(mix.out_x.min(x)).0, blend_in(x).0 * mix.in_most)
                     } else {
                         // (Echoed out, the track's own level stays: its echo
                         // fades by itself.)
@@ -1351,6 +1460,9 @@ impl<D: Deck> DjEngine<D> {
                 }
                 _ => (1.0, 0.0),
             };
+            if let Some(mix) = self.mix.as_mut() {
+                mix.gains = (out, inc);
+            }
             self.set_gain(live, out * master);
             self.set_gain(other, inc * master);
         } else if self.heard.is_some() {
@@ -1374,7 +1486,7 @@ impl<D: Deck> DjEngine<D> {
         let Some(tail) = self.tail else {
             return;
         };
-        let done = (now - tail.at) / CUT_SHORT;
+        let done = (now - tail.at) / tail.over;
         if done >= 1.0 {
             self.clear(tail.deck);
             self.tail = None;
@@ -2066,7 +2178,12 @@ impl<D: Deck> DjEngine<D> {
     /// `at`: where in the outgoing track its blend starts, when that was
     /// planned (else it starts where the track is).
     fn begin_mix(&mut self, fade: f64, filter_out: bool, at: Option<f64>, now: f64) {
-        let mids_early = self.voices_meet(fade, at);
+        // (Keys that clash: their harmonies kept apart the same way.)
+        let keys = keys_clash(
+            self.heard.as_ref().and_then(|heard| heard.shape).and_then(|shape| shape.key),
+            self.cue.as_ref().and_then(|cue| cue.shape).and_then(|shape| shape.key),
+        );
+        let mids_early = keys || self.voices_meet(fade, at);
         self.begin(fade, filter_out, None, now);
         if let Some(mix) = self.mix.as_mut().filter(|_| mids_early) {
             mix.mids_early = true;
@@ -2159,6 +2276,10 @@ impl<D: Deck> DjEngine<D> {
             shape: cue.shape,
             swap: None,
             mids_early: false,
+            gains: (1.0, 0.0),
+            out_x: 0.0,
+            in_most: 1.0,
+            waiting: false,
         });
         if plain {
             self.run_incoming(now);
@@ -2375,6 +2496,7 @@ impl<D: Deck> DjEngine<D> {
                 if progress(now, began, mix.fade) >= 1.0 {
                     return self.finish_mix(now);
                 }
+                self.step_level(now);
                 self.step_bass(now);
                 self.step_filter(now);
                 self.step_echo(now);
@@ -2475,7 +2597,18 @@ impl<D: Deck> DjEngine<D> {
             return;
         };
         self.show_beats_of(&mix);
-        self.clear(self.live);
+        let old = self.live;
+        // The outgoing track waited for the incoming one to build (see
+        // [`Self::step_level`]): it leaves on the incoming drop, its bass
+        // out at once, the rest over a bar.
+        let waited = mix.waiting && mix.gains.0 > 0.01 && !mix.out_gone && !self.paused;
+        if waited {
+            let bar = self.heard.as_ref().and_then(|heard| Some(heard.shape?.bar() / heard.rate.max(0.1))).filter(|bar| bar.is_finite() && *bar > 0.0);
+            self.set_bass(old, BASS_CUT);
+            self.tail = Some(Tail { deck: old, from: mix.gains.0, at: now, over: bar.unwrap_or(HOME_BAR) });
+        } else {
+            self.clear(old);
+        }
         self.live = self.other();
         self.set_bass(self.live, 0.0);
         self.install_mixed(mix, now);
@@ -2538,12 +2671,8 @@ impl<D: Deck> DjEngine<D> {
         };
         self.show_beats_of(&mix);
         let (old, new) = (self.live, self.other());
-        let at = self.paused_at.unwrap_or(now);
         let (from_out, from_in) = match mix.stage {
-            Stage::Running { began } => {
-                let gains = equal_power(progress(at, began, mix.fade));
-                (gains.outgoing, gains.incoming)
-            }
+            Stage::Running { .. } => mix.gains,
             // Cut short before the beat came: it just plays.
             _ => {
                 self.decks[new].set_rate(1.0);
@@ -2566,10 +2695,15 @@ impl<D: Deck> DjEngine<D> {
                 deck: old,
                 from: from_out,
                 at: now,
+                over: CUT_SHORT,
             });
         }
         self.live = new;
         self.set_bass(new, 0.0);
+        // (Its mids and highs too: a blend cut short left them down.)
+        self.decks[new].set_eq(0.0, 0.0);
+        self.decks[new].set_filter(None);
+        self.decks[new].set_echo(0.0, 1.0);
         self.install_mixed(mix, now);
         self.recover = Some((from_in, now));
     }
@@ -2606,9 +2740,8 @@ impl<D: Deck> DjEngine<D> {
             return;
         };
         let other = self.other();
-        let at = self.paused_at.unwrap_or(now);
         let from = match mix.stage {
-            Stage::Running { began } => equal_power(progress(at, began, mix.fade)).outgoing,
+            Stage::Running { .. } => mix.gains.0,
             _ => 1.0,
         };
         self.decks[other].pause();
@@ -2655,9 +2788,8 @@ impl<D: Deck> DjEngine<D> {
         let Some(mix) = self.mix.take() else {
             return;
         };
-        let at = self.paused_at.unwrap_or(now);
         let from = match mix.stage {
-            Stage::Running { began } => equal_power(progress(at, began, mix.fade)).outgoing,
+            Stage::Running { .. } => mix.gains.0,
             _ => 1.0,
         };
         self.clear(self.other());
@@ -3403,6 +3535,7 @@ mod tests {
     use kinora_core::dj::{Artist, DjOptions, RadioSource, TrackKind};
 
     use super::*;
+    use crate::engine::api::Levels;
 
     // ---- A deck on virtual time ----
 
@@ -5113,7 +5246,7 @@ mod tests {
     // ---- Mixes by bars and phrases ----
 
     fn shape(bpm: f64, downbeat: f64, steady: f64) -> Shape {
-        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, phrase_from: downbeat, steady, outro: None, drop: None, exit: None, build_end: None, loudness: None, key: None, sung: Default::default() }
+        Shape { bpm, downbeat, bars_sure: true, phrase_bars: 16, phrase_from: downbeat, steady, outro: None, drop: None, exit: None, build_end: None, loudness: None, key: None, sung: Default::default(), levels: Default::default() }
     }
 
     /// `matched_rig`, with whole analyses of a (120 BPM, bars from 0.5 s) and
@@ -5329,16 +5462,26 @@ mod tests {
     /// `exit`; b drops twelve bars in. Mixed smooth (as set by default), a
     /// sought to `from`. Also gives b's drop.
     fn smooth_rig(exit: f64, from: f64) -> (Rig, f64) {
+        let drop = 0.3 + 12.0 * 4.0 * 60.0 / 124.0;
+        let rig = smooth_rig_of(
+            Shape { exit: Some(exit), ..shape(120.0, 0.5, 0.3) },
+            Shape { drop: Some(drop), ..shape(124.0, 0.3, 0.3) },
+            from,
+        );
+        (rig, drop)
+    }
+
+    /// `smooth_rig` with these analyses of a and b, a played from `from`.
+    fn smooth_rig_of(a: Shape, b: Shape, from: f64) -> Rig {
         let mut rig = phrase_rig(0.3);
         rig.cmd(Command::SetStartOnBeat(true));
-        let drop = 0.3 + 12.0 * 4.0 * 60.0 / 124.0;
         {
             let mut script = rig.script();
-            script.shapes.insert("a".to_owned(), Shape { exit: Some(exit), ..shape(120.0, 0.5, 0.3) });
-            script.shapes.insert("b".to_owned(), Shape { drop: Some(drop), ..shape(124.0, 0.3, 0.3) });
+            script.shapes.insert("a".to_owned(), a);
+            script.shapes.insert("b".to_owned(), b);
         }
         rig.warm_and_seek(from);
-        (rig, drop)
+        rig
     }
 
     /// Whether a is filtered at some point until it is at `to`.
@@ -5366,17 +5509,111 @@ mod tests {
     }
 
     #[test]
-    fn smooth_an_outro_shorter_than_the_blend_takes_a_shorter_one_and_the_build_plays_on_alone() {
+    fn smooth_an_outro_shorter_than_the_blend_keeps_the_whole_blend_and_the_drop_lands_as_it_ends() {
         // Four bars of outro: 184.5 to the last phrase, 192.5.
         let (mut rig, drop) = smooth_rig(184.5, 150.0);
         let at = until_b_plays(&mut rig, 60.0);
-        // A four-bar blend over them, and a bar unheard.
-        assert!(close(at, 182.5, 0.03), "started at {at}");
+        // Still eight bars (four of them under a's last full bars), and a bar unheard.
+        assert!(close(at, 174.5, 0.03), "started at {at}");
         assert!(!filtered_until(&mut rig, 192.4), "an outro: no filter");
+        let b_then = rig.position_of("b") + (192.5 - rig.position_of("a")) * 120.0 / 124.0;
+        assert!(close(b_then, drop, 0.03), "b at its drop as a is gone: {b_then}");
         assert!(rig.run_until(1.0, |s| s.phase == Phase::Playing), "the fade over as a's outro ends");
-        // b came in eight bars before its drop: four of them are still to come, alone.
-        let bar_in: f64 = 4.0 * 60.0 / 124.0;
-        assert!(close(rig.position_of("b"), drop - 4.0 * bar_in, 0.1), "b four bars before its drop: {}", rig.position_of("b"));
+    }
+
+    /// Bar levels (dB) for a track with bars from `downbeat`, `bar` long:
+    /// `quiet` dB before `from`, `loud` dB from it on.
+    fn levels_from(downbeat: f64, bar: f64, from: f64, quiet: f32, loud: f32) -> Levels {
+        let first = downbeat.rem_euclid(bar);
+        Levels::of(&(0..200).map(|index| if first + f64::from(index) * bar < from - 0.01 { quiet } else { loud }).collect::<Vec<_>>())
+    }
+
+    /// How loud the two decks are together (dB from a loud bar), by their
+    /// gain, EQ and bass, and the tracks' bar levels.
+    fn heard_db(rig: &Rig, shapes: &[(&str, Shape)]) -> f64 {
+        let power = |db: f64| 10f64.powf(db / 10.0);
+        let total: f64 = shapes
+            .iter()
+            .filter_map(|(id, shape)| {
+                let deck = rig.deck_of(id)?;
+                let at = deck.position();
+                let inner = deck.inner.lock().unwrap();
+                if inner.state != DeckState::Playing {
+                    return None;
+                }
+                let bands = (power(inner.bass) + power(inner.eq.0) + power(inner.eq.1)) / 3.0;
+                Some(inner.gain * inner.gain * bands * power(shape.level_near(at)?))
+            })
+            .sum();
+        10.0 * total.max(1e-12).log10()
+    }
+
+    /// Plays the mix from `a` into `b` through, the loudness heard every tick.
+    fn heard_through(rig: &mut Rig, a: Shape, b: Shape) -> Vec<(f64, f64)> {
+        let mut heard = Vec::new();
+        let mut t = 0.0;
+        until_b_plays(rig, 60.0);
+        while rig.snap().phase != Phase::Playing || t < 1.0 {
+            heard.push((t, heard_db(rig, &[("a", a), ("b", b)])));
+            rig.step(TICK);
+            t += TICK;
+            assert!(t < 60.0, "the mix ends");
+        }
+        heard
+    }
+
+    /// The biggest rise over any two seconds, and the lowest level, of the
+    /// loudness over the last second (as a meter shows it).
+    fn rise_and_dip(heard: &[(f64, f64)]) -> (f64, f64) {
+        let heard: Vec<(f64, f64)> = heard
+            .iter()
+            .map(|(t, _)| {
+                let last: Vec<f64> = heard.iter().filter(|(u, _)| *u > t - 1.0 && *u <= *t).map(|(_, db)| 10f64.powf(db / 10.0)).collect();
+                (*t, 10.0 * (last.iter().sum::<f64>() / last.len() as f64).log10())
+            })
+            .collect();
+        let rise = heard
+            .iter()
+            .map(|(t, db)| heard.iter().filter(|(u, _)| *u >= *t && *u <= t + 2.0).map(|(_, other)| other - db).fold(0.0, f64::max))
+            .fold(0.0, f64::max);
+        (rise, heard.iter().map(|(_, db)| *db).fold(f64::INFINITY, f64::min))
+    }
+
+    #[test]
+    fn smooth_a_quiet_intro_does_not_leave_a_hole_the_outgoing_track_waits_for_the_drop() {
+        // a's outro from 160.5 at -6 dB; b whispers (-22 dB) until its drop.
+        let drop = 0.3 + 12.0 * 4.0 * 60.0 / 124.0;
+        let a = Shape { exit: Some(160.5), levels: levels_from(0.5, 2.0, 160.5, 0.0, -6.0), ..shape(120.0, 0.5, 0.3) };
+        let b = Shape { drop: Some(drop), levels: levels_from(0.3, 240.0 / 124.0, drop, -22.0, 0.0), ..shape(124.0, 0.3, 0.3) };
+        let mut rig = smooth_rig_of(a, b, 130.0);
+        let heard = heard_through(&mut rig, a, b);
+        let (rise, dip) = rise_and_dip(&heard);
+        // From a's outro (-6) to b's drop (0): never far under, and no
+        // jump but the drop itself.
+        assert!(dip > -6.0 - LEVEL_DIP - 1.5, "a hole: down to {dip:.1} dB");
+        assert!(rise < 6.0 + 3.0, "a jump of {rise:.1} dB in two seconds");
+    }
+
+    #[test]
+    fn smooth_an_intro_that_starts_loud_is_held_down_under_a_quiet_outro() {
+        // a's outro at -12 dB; b in full (0 dB) from its first bar.
+        let drop = 0.3 + 12.0 * 4.0 * 60.0 / 124.0;
+        let a = Shape { exit: Some(160.5), levels: levels_from(0.5, 2.0, 160.5, 0.0, -12.0), ..shape(120.0, 0.5, 0.3) };
+        let b = Shape { drop: Some(drop), levels: levels_from(0.3, 240.0 / 124.0, 0.0, 0.0, 0.0), ..shape(124.0, 0.3, 0.3) };
+        let mut rig = smooth_rig_of(a, b, 130.0);
+        let heard = heard_through(&mut rig, a, b);
+        let (rise, _) = rise_and_dip(&heard);
+        assert!(rise < 7.0, "a jump of {rise:.1} dB in two seconds");
+    }
+
+    #[test]
+    fn without_bar_levels_a_blend_follows_its_curves() {
+        let (mut rig, _) = smooth_rig(160.5, 130.0);
+        until_b_plays(&mut rig, 60.0);
+        rig.run_until(4.0, |s| s.mix > 0.6);
+        let x = rig.snap().mix;
+        let a = rig.deck_of("a").unwrap().inner.lock().unwrap().gain;
+        assert!(close(a, blend_out(x).0, 0.03), "a at {a}, the curve {}", blend_out(x).0);
     }
 
     #[test]
@@ -5812,7 +6049,8 @@ mod tests {
         let sure = |key: Key| Some((key, 0.1));
         assert_eq!(key_bars(16.0, sure(a_minor), sure(e_minor)), 16.0, "a step round the wheel");
         assert_eq!(key_bars(16.0, sure(a_minor), sure(Key::new(0, false))), 16.0, "relative");
-        assert_eq!(key_bars(16.0, sure(a_minor), sure(f_sharp_major)), 4.0, "a clash");
+        assert_eq!(key_bars(16.0, sure(a_minor), sure(f_sharp_major)), 8.0, "a clash: eight, the mids kept apart");
+        assert!(keys_clash(sure(a_minor), sure(f_sharp_major)) && !keys_clash(sure(a_minor), sure(e_minor)));
         assert_eq!(key_bars(16.0, sure(a_minor), Some((f_sharp_major, 0.005))), 16.0, "unsure: as set");
         assert_eq!(key_bars(16.0, sure(a_minor), sure(Key::new(11, true))), 8.0, "two steps up (an energy lift)");
     }

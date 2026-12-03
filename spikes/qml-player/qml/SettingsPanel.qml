@@ -20,7 +20,7 @@ Item {
     ]
     readonly property var lengths: [0, 4, 8, 16]
     readonly property var energies: [
-        { key: "smooth", label: "Smooth", about: "Mixes through the quiet parts: the next intro comes in under the outro, and the next drop lands once the last track is gone. Never before 70% of a track, never more than 30% into the next." },
+        { key: "smooth", label: "Smooth", about: "Mixes through the quiet parts, at an even loudness: the next intro comes in under the outro, the last track waits for it to build, and the next drop lands as the last track leaves. Never before 70% of a track, never more than 30% into the next." },
         { key: "punchy", label: "Punchy", about: "Drop on drop: the next drop lands where the last track falls into its outro, which is skipped. Tempos too far apart swap on a drop." }
     ]
 

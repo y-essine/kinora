@@ -1,0 +1,184 @@
+# Kinora Spike: what to fix, improve and add (2026-12-03)
+
+From four audits (analysis, mixing engine, app/UX/platform, outside research), with the
+key claims checked by hand. [checked] = verified in code or data; [likely] = read in code, not run.
+
+## Progress (2026-12-03, uncommitted until the VPS tests pass)
+
+- **Found:** the saved settings had `fade_bars: 4`, which forced every blend to 4 bars. Smooth now
+  takes at least 8 bars (`SMOOTH_BARS`) and plain crossfades at least 12 s (`SMOOTH_PLAIN`).
+- **Rule zero, first cut:**
+  - The analysis stores per-bar loudness (`Structure::levels`, VERSION 10, so every song is re-analysed).
+  - The mixer gets them as `Shape::levels`.
+  - `step_level`: the outgoing curves (volume, EQ, bass swap) wait while the mix would fall more
+    than 4 dB under its line, and catch up by the end. In Smooth the incoming volume is held when it
+    would go 3 dB over.
+  - Smooth no longer shortens the blend for a short outro; the drop lands as A leaves.
+  - Key clash: 8 bars with the outgoing mids out early (was 4 bars).
+- **Fixed:**
+  - Cut/cancel/fail go on from the gains actually heard.
+  - A cut resets the new deck's EQ, filter and echo.
+  - `amix duration=first`.
+- **Cookies:**
+  - The export keeps youtube.com/google.com only.
+  - Other accounts' files are deleted on switch or sign-out.
+  - Library calls retry once with freshly read cookies on "not logged in".
+- **Not a bug:** echo beat vs live rate. A deck always eases home to rate 1 before it is the outgoing one.
+
+## Rule zero: no holes, no slams (user, 2026-12-03)
+
+"Sometimes transitions are so sudden and go into loud parts of the next song... avoid this as much as
+possible."
+
+**Measured on the 2026-12-03 renders** (EBU R128 momentary loudness, from 2 s before the mix starts
+to 30 s after):
+- In 8 of 15 transitions, loudness falls 10-20 dB below A, then rises 11-25 dB within 2 s.
+- Worst: 14 Smooth, -20.9 → -34.5 → -9.8 LUFS. Also 01, 03, 06, 08, 09, 15 and 02, in both modes.
+
+**Cause:**
+- A leaves (fades out, is filtered out, or its outro thins) before B has any energy.
+- B's thin intro (EQ'd down too) can't fill the gap, so it drops into a hole.
+- Then B's drop lands right at the fade's end.
+- Fades of 4 bars make it worse. Smooth's "A gone before the drop" makes it worse still.
+
+**Rules:**
+1. **Loudness stays continuous through a mix.** Short-term loudness never more than ~4-6 dB under
+   A's level, and never rising more than ~6 dB in 2 s.
+   - Gains follow the two songs' per-bar loudness (already analysed): A leaves only as fast as B's level builds.
+   - A's last part leaves *on* B's drop downbeat (bass swapped there), not before it.
+2. **B never enters in a loud part.** Its entry is its quietest proper intro region in the first
+   30 %. A song that starts in full is brought in with a filter (high-pass sweeping down) and lower
+   gain over at least 8 bars.
+3. **B's drop never follows a hole.** If B's intro is much quieter than its drop (more than ~8 dB),
+   A stays under (filtered) until the drop, or B comes in earlier so its build plays over A.
+4. **The fallback (no plan or no beat match)** is a long equal-loudness crossfade (at least 12 s) with
+   B filtered in from its first quiet bars. Never a 6 s fade into a full part.
+5. **It's measured:** the render score's first numbers are the biggest 2 s rise and the deepest dip
+   against A. A golden set of transitions must pass it on every change.
+
+## Must-do
+
+1. **Sign-in saves every site's cookies** [checked]. `extras/kinora-account` `save()` writes the
+   whole browser jar: `~/.cache/kinora/cookies-chrome-Default.txt` holds 130 sites,
+   `cookies-chromium-Profile_3.txt` 102. Keep only google/youtube domains; delete the file on
+   sign-out and on account switch (`src/account.rs` `choose`).
+2. **Most mixes are 4 bars, not 8** [checked: the "7.5 s" fades at ~127 BPM are 4 bars].
+   - `key_bars` (dj.rs ~395) gives 4 for any key pair under 0.4 fit, which is most random pairs.
+   - When B has no drop, `lead_fade` falls back to `fade_by_bars`, which picks the bars nearest the
+     6 s crossfade: 4.
+   - `advance_cue` reasons in `MIX_IN_BARS` = 8 while the fade doesn't.
+3. **Next during a mix leaves the new track's EQ stuck** [checked].
+   - `cut_mix_short` resets only the bass, so mids stay at -10 dB and highs at -12 until the next load.
+   - Gains also jump at a cut or cancel: these use `equal_power` but the mix ran on `blend_in`/`blend_out`.
+4. **End of track is reported ~1.5 s late** [likely, fits the numbers exactly]. The echo branch
+   (`aecho` up to 3 beats) and `amix` default `duration=longest` keep the chain going after EOF.
+   This is the failing mpv test, and a gap on hard cuts. Fix: `amix=...:duration=first`.
+5. **Echo beat ignores the live rate** (set once at cue time): taps are off by the stretch, ~25 ms at 5 %.
+6. **Metered rules** [likely]:
+   - `services.rs` `track_beats`/`grid_of` decode from the remote URL without the metered check.
+   - The check fails open when `nmcli` is missing (always on Windows/macOS).
+   - The launcher hard-codes `KQ_METERED=no`; make it a visible toggle instead.
+7. **No headroom when two tracks overlap**: both near 1.0 at mid-fade, no limiter. Add `alimiter`
+   at the end of the chain or -3 dB during overlap.
+8. **Analysis bugs** [likely, partly ported to Python on cached waveforms and reproduced]:
+   - A bass line that alternates 100/57 % bar to bar fails the drop test (0513J4UejOQ: no drop, while the sections say Drop at 92 s).
+   - `last_fall` never tests the last 4 bars (PoQ9rlm2bpM).
+   - `first_drop` accepts the drums entry as a drop (ElzG6wIH24g: drop 17 s, real one 128 s).
+   - `exit` and `outro` are two detectors that disagree; `Shape.outro` is unused.
+   - Even when found, exits sit at 89-96 % of the track, leaving 4-6 bars.
+9. **A plan can be lost**: the trigger window is ~0.9 s. If the cue is re-sought (its shape arrived late)
+   inside it, the mix falls to the plain last-6 s crossfade. Log a fallback reason per transition.
+10. **UI**:
+    - If the engine fails to start, the UI says "No DJ here yet, run with KQ_DJ_DEMO" instead of the error.
+    - `gsettings` runs on the UI thread (startup and account switch hitch).
+11. **Test gaps**:
+    - The Transition modes (Blend/Filter/Echo) have zero tests.
+    - Untested: Next/seek during a matched fade, half-time pairs, 30-60 s tracks, a late shape inside the trigger window.
+
+## Improvements (mixing quality)
+
+- **Mixable regions, not points.**
+  - Analysis gives A's outro as start..end and B's intro as start..end: drums on, no vocals, energy down.
+  - Smooth then fills it: 8/16/32 bars (DJs' blends peak at 32-beat multiples, Kim et al. 2020), with B starting at its intro start.
+  - This also removes A's outro playing alone for up to 16 bars.
+- **Exit rule**: keep the 70 % floor as the default, but allow long outros with at least 16 bars before the end.
+  - A 9-min track with a 3-min outro starts it at 67 %.
+- **Bass swap on a phrase line** (B's bar 1 of a phrase) instead of at x = 0.5. Use monotonic EQ curves
+  (outgoing only falls, incoming only rises: Kim, Yang, Nam, DAFx 2022, from 5,040 real mixes).
+- **Tempo ramps**: cap near 5 % (86 % of real DJ tempo changes are under 5 %) and spread the ramp over
+  the blend instead of 25-30 s of A alone. Past that, echo out.
+- **Order by energy arc**, not loudness (loudness is trimmed to -9 LUFS anyway): low-band energy +
+  onset density, small tempo drift, a target curve over the set.
+- **Better analysis**:
+  - Smooth bass over 2 bars in the drop/exit tests, and search drops to 60 %.
+  - Use a novelty curve (checkerboard kernel on per-bar self-similarity) instead of greedy thresholds.
+  - Pick the cue phase by the Zehren et al. rule (cue on a 4-bar-period downbeat at high novelty, and the next 4 bars stand on their own).
+- **Beat This!** (MIT; a Rust crate `beat-this` exists with an rten backend, the runtime we already use):
+  downbeats as a second opinion on unsure tracks (`steady` < 0.15 or bars unsure).
+- **Time-stretch**: try Rubber Band (in mpv here, v4.0, R3 "finer" engine, GPL like Kinora).
+  Plain resample under 2 % (34 cents, inaudible), Rubber Band above. Measure latency per setting.
+- **Performance while playing (11 % → 6 % of a core)**:
+  - Render the Ambient shader at ~5 fps and cap the render loop to 30 fps.
+  - Stop cloning the queue into a snapshot every 20 ms; have MPRIS wait for changes instead of polling every 200 ms.
+  - Release profile: thin LTO, `codegen-units=1`, strip.
+  - Spawn `kinora-prepare --serve` lazily.
+- **Ground truth**: zero hand marks exist (`~/.cache/kinora-qml/marks/` is empty). 30-40 marked songs
+  (bar 1, drop, outro start: three keys in Decks) would turn tuning from guesswork into numbers.
+
+## Cool to have (wow per effort)
+
+1. **Double drop**: B's drop on A's drop, the bass on one deck only. Gate it on key and vocals.
+2. **Record the set** to a file with a cue sheet (track list with times).
+3. **"Mix this into that now" / jump to the drop**: the nearest good cue pair, chosen by rule.
+4. **Energy arc**: plan the set's rise and fall over the next 8-16 tracks.
+5. **Key shift ±1 semitone** via Rubber Band `pitch-scale` to rescue key clashes. DJs transpose rarely
+   (2.5 %), almost always by one semitone.
+6. **Loop rolls and build-ups** (halving loops plus a filter sweep into the drop), and a **riser** transition.
+7. **Stem transitions** (djay's Neural Mix idea):
+   - HT-Demucs ONNX, ~21 s of CPU per minute of audio, run only on the transition windows (~20-40 s in the background per track).
+   - Uses: vocal-free blends, a drums-only intro under A's outro, the bass swap by stem.
+   - The biggest wow and the biggest effort.
+8. **Editable transitions remembered per pair** (Spotify Mix idea).
+9. **Small extras**:
+   - Lyrics via LRCLIB; Discord presence.
+   - A phone remote (local HTTP/WebSocket); an OBS now-playing text file.
+   - Beat-synced visuals.
+
+## Platform (Windows/macOS blockers)
+
+- `decode.rs` uses memfd and `/proc`; `std::os::unix` in `resolver.rs` and `audio_cache.rs`.
+- `/proc/<pid>` liveness check in `waveform.rs`; `setpriority` in `analysis.rs`.
+- No MPRIS equivalent (use `souvlaki` for SMTC and MPNowPlaying).
+- Accounts:
+  - `gsettings` is used directly.
+  - `kinora-account` is run without the helper wrapper, and its quoting is POSIX-only.
+  - Browser names are Linux-only.
+  - Chrome/Edge app-bound encryption on Windows.
+- `HOME`/`XDG` paths only; a hand-built `file://` URL.
+- The whole window is forced onto OpenGL.
+
+## VPS jobs (CPU-heavy, in order)
+
+0. Upload the audio (on wi-fi, not the hotspot): the 16-song session (112 MB), then the cache (1.2 GB, 256 songs).
+1. **Analysis census**: the current detectors (structure VERSION 9) over all 256 songs.
+   - Shares with exit/drop/steady/bars sure; exit position %; outro length; phrase histogram; time per song.
+   - This is the baseline for everything else.
+2. **Beat This! census**: downbeats and tempo for all 256; agreement with ours; seconds per song.
+3. **Time-stretch shootout**: the same 3 % and 8 % ramps through scaletempo2, Rubber Band R2/R3/R3-short
+   and plain resample.
+   - Measure CPU, latency, kick smearing, pitch.
+   - Produce listening files for each.
+4. **Stems speed**: HT-Demucs ONNX (4 stems and vocals-only) on 64-bar windows; seconds per window;
+   listening files.
+5. **Offline mix renderer + score** (the big one).
+   - The engine on a virtual clock (it already takes `with_clock`), so renders run faster than real time.
+   - Scores per transition:
+     - beat error;
+     - 3 s loudness dips and peaks, and true peak;
+     - per-band clash (bass/mids/highs);
+     - bars where both sing;
+     - seconds of A or B alone;
+     - fallback reason.
+   - Then sweep blend length / swap position / exit rule / ramp cap over ~200 pairs, and keep a
+     30-pair golden set as a regression gate per commit.
+6. **Flaky test loop**: the full suite 20 times.

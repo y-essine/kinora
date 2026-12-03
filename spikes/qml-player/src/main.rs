@@ -54,6 +54,8 @@ use services::CoreServices;
 
 /// Linear amplitude: 40 % on the loudness slider.
 const START_VOLUME: f64 = 0.064;
+/// The mix length (bars) until one is set.
+const START_FADE_BARS: u32 = 8;
 
 unsafe extern "C" {
     /// Selects OpenGL for Qt Quick; must run before the application exists.
@@ -99,6 +101,9 @@ fn real_engine() -> Result<Box<dyn DjDriver>, String> {
         engine.command(Command::SetFadeBars(bars));
     } else if let Some(seconds) = saved.crossfade {
         engine.command(Command::SetCrossfade(seconds));
+    } else {
+        // (Eight bars unless set otherwise: four were heard as sudden.)
+        engine.command(Command::SetFadeBars(START_FADE_BARS));
     }
     if let Some(on) = saved.match_beats {
         engine.command(Command::SetMatchBeats(on));

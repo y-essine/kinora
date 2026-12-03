@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::waveform::{Bin, PER_SECOND};
 
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 const BEATS_PER_BAR: usize = 4;
 /// Less than this share of the track known: it is not analysed.
 const KNOWN_SHARE: f64 = 0.9;
@@ -156,13 +156,18 @@ pub struct Structure {
     /// analysis found them (marking bar 1 by ear moves `downbeat`, not this).
     #[serde(default)]
     pub vocal_from: f64,
+    /// How loud each bar is, in dB from the track's loud bars (its 90th
+    /// percentile is 0), the first bar starting at `downbeat` modulo a bar:
+    /// what a mix keeps level by (see `engine::api::Levels`). Empty: not known.
+    #[serde(default)]
+    pub levels: Vec<f32>,
 }
 
 impl Structure {
     /// Kept for a track that has no structure to find, so that it is not
     /// read again: no tempo, nothing steady.
     pub fn none() -> Self {
-        Self { version: VERSION, bpm: 0.0, downbeat: 0.0, bars_sure: false, phrase_bars: 0, phrase_from: 0.0, sections: Vec::new(), steady: 0.0, drop: None, exit: None, loudness: None, key: None, vocal: Vec::new(), vocal_from: 0.0 }
+        Self { version: VERSION, bpm: 0.0, downbeat: 0.0, bars_sure: false, phrase_bars: 0, phrase_from: 0.0, sections: Vec::new(), steady: 0.0, drop: None, exit: None, loudness: None, key: None, vocal: Vec::new(), vocal_from: 0.0, levels: Vec::new() }
     }
 
     /// Seconds from one beat to the next.
@@ -428,6 +433,37 @@ struct Bar {
     level: Level,
 }
 
+/// How loud each bar is (see [`Structure::levels`]), from the bins: their
+/// three bands back to RMS (see `waveform::Reader`), weighted roughly as the
+/// ear hears them (bass less, highs more, as K-weighting does), per bar
+/// from the first bar start in the track, in dB from the 90th percentile.
+fn bar_levels(bins: &[Bin], downbeat: f64, bar: f64) -> Vec<f32> {
+    if !(bar.is_finite() && bar > 0.1) {
+        return Vec::new();
+    }
+    let rms = |value: u8, gain: f64| (f64::from(value) / 255.0).powf(1.0 / 0.6) / gain;
+    let power = |bin: &Bin| {
+        let (low, mid, high) = (rms(bin.low, 2.2), rms(bin.mid, 2.0), rms(bin.high, 2.6));
+        0.5 * low * low + mid * mid + 1.4 * high * high
+    };
+    let first = downbeat.rem_euclid(bar);
+    let mut db = Vec::new();
+    let mut start = first;
+    while ((start + bar) * PER_SECOND) as usize <= bins.len() {
+        let span = &bins[(start * PER_SECOND) as usize..((start + bar) * PER_SECOND) as usize];
+        let known: Vec<f64> = span.iter().filter(|bin| bin.known).map(power).collect();
+        db.push((!known.is_empty()).then(|| 10.0 * (known.iter().sum::<f64>() / known.len() as f64 + 1e-12).log10()));
+        start += bar;
+    }
+    let mut sorted: Vec<f64> = db.iter().flatten().copied().collect();
+    if sorted.is_empty() {
+        return Vec::new();
+    }
+    sorted.sort_by(f64::total_cmp);
+    let loud = sorted[(sorted.len() as f64 * 0.9) as usize].max(sorted[0]);
+    db.into_iter().map(|db| db.map_or(f32::NAN, |db| (db - loud).clamp(-60.0, 12.0) as f32)).collect()
+}
+
 /// The track's structure on `grid`; `None` when too little of it is known.
 pub fn analyse(bins: &[Bin], grid: &BeatGrid) -> Option<Structure> {
     analyse_with(bins, grid, None)
@@ -478,6 +514,7 @@ pub fn analyse_with(bins: &[Bin], grid: &BeatGrid, accents: Option<&Accents>) ->
         key: None,
         vocal: Vec::new(),
         vocal_from: 0.0,
+        levels: bar_levels(bins, beats[phase].at, BEATS_PER_BAR as f64 * period),
     })
 }
 

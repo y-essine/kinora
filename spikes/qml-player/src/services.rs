@@ -243,6 +243,7 @@ impl Services for CoreServices {
             loudness: found.loudness,
             key: found.key,
             sung,
+            levels: crate::engine::api::Levels::of(&found.levels),
         })
     }
 

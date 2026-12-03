@@ -611,10 +611,12 @@ pub struct MpvDeck {
 /// Last, an echo for taking a track out: what is sent into it (`kqsend`, at
 /// first nothing) comes back a beat (`echo`, seconds), two and three later,
 /// fading, next to the track itself (`kqdry`).
+/// The chain ends with the track (`duration=first`): an echo's tail
+/// held its end back by up to 1.5 s.
 fn chain(echo: f64) -> String {
     let beat = (echo.clamp(0.2, 2.0) * 1000.0).round();
     format!(
-        "scaletempo2={},@kqbass:lavfi=[acrossover=split=250 2500:order=4th[lo][mid][hi];[lo]volume@kqlow=1[low];[mid]volume@kqmid=1[mids];[hi]volume@kqhigh=1[highs];[low][mids][highs]amix=inputs=3:normalize=0,highpass@kqhp=f=20:mix=0,asplit[dry][send];[send]volume@kqsend=0,aecho=1:1:{beat}|{}|{}:0.5|0.25|0.12[echo];[dry]volume@kqdry=1[kept];[kept][echo]amix=inputs=2:normalize=0]",
+        "scaletempo2={},@kqbass:lavfi=[acrossover=split=250 2500:order=4th[lo][mid][hi];[lo]volume@kqlow=1[low];[mid]volume@kqmid=1[mids];[hi]volume@kqhigh=1[highs];[low][mids][highs]amix=inputs=3:normalize=0,highpass@kqhp=f=20:mix=0,asplit[dry][send];[send]volume@kqsend=0,aecho=1:1:{beat}|{}|{}:0.5|0.25|0.12[echo];[dry]volume@kqdry=1[kept];[kept][echo]amix=inputs=2:normalize=0:duration=first]",
         stretch(),
         beat * 2.0,
         beat * 3.0

@@ -438,7 +438,7 @@ mod tests {
     }
 
     fn at(bpm: f64) -> Shape {
-        Shape { bpm, downbeat: 0.0, bars_sure: true, phrase_bars: 16, phrase_from: 0.0, steady: 0.3, outro: None, drop: None, exit: None, build_end: None, loudness: None, key: None, sung: Default::default() }
+        Shape { bpm, downbeat: 0.0, bars_sure: true, phrase_bars: 16, phrase_from: 0.0, steady: 0.3, outro: None, drop: None, exit: None, build_end: None, loudness: None, key: None, sung: Default::default(), levels: Default::default() }
     }
 
     fn keyed(bpm: f64, tonic: u8, minor: bool, margin: f64) -> Shape {

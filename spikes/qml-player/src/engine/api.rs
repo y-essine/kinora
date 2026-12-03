@@ -210,6 +210,43 @@ pub struct Shape {
     pub key: Option<(crate::key::Key, f64)>,
     /// The bars in which someone sings.
     pub sung: Sung,
+    /// How loud each bar is.
+    pub levels: Levels,
+}
+
+/// How loud each bar of a track is, in whole dB from its loud bars (see
+/// `structure::Structure::levels`), for as many bars as [`Sung`] has, from
+/// the track's first bar start. (A fixed array, so that a [`Shape`] is still
+/// copied about freely.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Levels([i8; SUNG_BARS]);
+
+impl Default for Levels {
+    /// Nothing known.
+    fn default() -> Self {
+        Self([i8::MIN; SUNG_BARS])
+    }
+}
+
+impl Levels {
+    pub fn of(levels: &[f32]) -> Self {
+        let mut out = Self::default();
+        for (slot, level) in out.0.iter_mut().zip(levels) {
+            if level.is_finite() {
+                *slot = level.round().clamp(-60.0, 12.0) as i8;
+            }
+        }
+        out
+    }
+
+    /// Bar `index`'s level, if known.
+    pub fn bar(&self, index: usize) -> Option<f64> {
+        self.0.get(index).filter(|level| **level != i8::MIN).map(|level| f64::from(*level))
+    }
+
+    pub fn any(&self) -> bool {
+        self.0.iter().any(|level| *level != i8::MIN)
+    }
 }
 
 /// As many bars as [`Sung`] has room for: a quarter of an hour of house.
@@ -284,6 +321,45 @@ impl Shape {
         let bar = self.bar();
         let into = (at - self.downbeat.rem_euclid(bar)) / bar;
         bar.is_finite() && bar > 0.0 && into >= 0.0 && self.sung.bar(into as usize)
+    }
+
+    /// How loud the bar that `at` is in is (dB from the track's loud bars).
+    pub fn level_at(&self, at: f64) -> Option<f64> {
+        let bar = self.bar();
+        let into = (at - self.downbeat.rem_euclid(bar)) / bar;
+        (bar.is_finite() && bar > 0.0 && into >= 0.0).then_some(()).and_then(|()| self.levels.bar(into as usize))
+    }
+
+    /// [`Self::level_at`], between the middles of bars: no steps.
+    pub fn level_near(&self, at: f64) -> Option<f64> {
+        let bar = self.bar();
+        if !(bar.is_finite() && bar > 0.0) {
+            return None;
+        }
+        let into = (at - self.downbeat.rem_euclid(bar)) / bar - 0.5;
+        let index = into.floor();
+        let (before, after) = (
+            (index >= 0.0).then(|| self.levels.bar(index as usize)).flatten(),
+            (index + 1.0 >= 0.0).then(|| self.levels.bar((index + 1.0) as usize)).flatten(),
+        );
+        match (before, after) {
+            (Some(before), Some(after)) => Some(before + (after - before) * (into - index)),
+            (one, other) => one.or(other),
+        }
+    }
+
+    /// How loud `from` to `to` is on average (by power), if any of it is known.
+    pub fn level_over(&self, from: f64, to: f64) -> Option<f64> {
+        let bar = self.bar();
+        if !(bar.is_finite() && bar > 0.0) {
+            return None;
+        }
+        let known: Vec<f64> = (0..)
+            .map(|step| from + (f64::from(step) + 0.5) * bar / 2.0)
+            .take_while(|at| *at < to)
+            .filter_map(|at| self.level_at(at))
+            .collect();
+        (!known.is_empty()).then(|| 10.0 * (known.iter().map(|db| 10f64.powf(db / 10.0)).sum::<f64>() / known.len() as f64).log10())
     }
 
     /// The first bar start at or after `at` (a hair before counts).
