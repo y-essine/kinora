@@ -35,8 +35,11 @@ pub fn mark(id: &str, stage: &str) {
     note(id, stage, "");
 }
 
-/// [`mark`], with a short note (never a link).
+/// [`mark`], with a short note (never a link). Also into the dev log
+/// ([`crate::devlog`]): a mix's notes as `mix`, the rest as `track`.
 pub fn note(id: &str, stage: &str, note: &str) {
+    let kind = if matches!(stage, "mix" | "audible" | "order") { "mix" } else { "track" };
+    crate::devlog::line(kind, &format!("{id} {stage} {note}"));
     if !on() {
         return;
     }

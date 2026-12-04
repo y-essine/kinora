@@ -25,6 +25,35 @@ key claims checked by hand. [checked] = verified in code or data; [likely] = rea
   - Library calls retry once with freshly read cookies on "not logged in".
 - **Not a bug:** echo beat vs live rate. A deck always eases home to rate 1 before it is the outgoing one.
 
+### 2026-12-04: echo outs, dev log
+
+- **User report:** Auto, 8 bars. Some transitions were sudden, the outgoing song's last part much louder, and the
+  echo short and off the next song's tempo.
+- **Causes found:**
+  - `aecho=1:1` also passed the sent beat straight through, so that beat was heard twice as loud.
+  - Only 3 repeats, on the outgoing beat.
+  - The mix ended after 4 beats (about 2 s), and that cut the tail.
+  - The incoming track came in on an equal-power curve over those 2 s, with a bass swap halfway.
+- **Now:**
+  - The echo is 8 wet-only `adelay` taps (each 0.74 of the one before, high-passed at 300 Hz), on the
+    incoming track's beat. The delay is changed live through `af-command`, which works only with one value per
+    channel.
+  - The send opens on the outgoing track's 4th beat of a bar (the next beat when the track was skipped to by
+    hand). The incoming bar one lands one incoming beat later, as the dry signal is cut, so every repeat is on an
+    incoming beat (`Stage::Due` holds the incoming track until then).
+  - The incoming track starts at 0.55 and reaches full over 2 beats. There is no bass swap.
+  - **Where:** at the outgoing track's exit, else its last four-bar line, backed off by four bars while the bar
+    before is more than 6 dB under its loud bars. It used to go at the track's end minus the crossfade, which is
+    often after the song has faded. A render (122 -> 87 -> 123 BPM) showed both echoes repeating silence: a 2 to
+    8 s hole.
+- **Dev log:**
+  - `~/.local/state/kinora-spike/dev.log`, levels Off / Mixes / All in Settings > Developer.
+  - One summary line per transition, plus the app start with its version and settings.
+  - Ctrl+M flags "that one sounded wrong".
+- **Tools:**
+  - `dev/loudness.py` scores renders (HOLE / SLAM).
+  - Skill `kinora-dev` (`~/.claude-personal/skills/kinora-dev`).
+
 ## Rule zero: no holes, no slams (user, 2026-12-03)
 
 "Sometimes transitions are so sudden and go into loud parts of the next song... avoid this as much as

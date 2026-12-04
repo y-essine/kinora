@@ -237,6 +237,10 @@ pub mod qobject {
         /// How the outgoing track leaves: `auto`, `blend`, `filter`, `echo`.
         #[qproperty(QString, transition)]
         #[qproperty(QString, energy)]
+        /// How much goes into the developer log: `off`, `mixes`, `all`.
+        #[qproperty(QString, dev_log)]
+        /// Where that log is.
+        #[qproperty(QString, dev_log_path)]
         #[qproperty(bool, can_go_back)]
         #[qproperty(QString, error)]
         #[qproperty(bool, has_beat)]
@@ -291,6 +295,12 @@ pub mod qobject {
         /// `smooth` or `punchy`; anything else is ignored.
         #[qinvokable]
         fn set_energy_to(self: &Self, name: &QString);
+        /// `off`, `mixes` or `all`; anything else is ignored.
+        #[qinvokable]
+        fn set_dev_log_to(self: &Self, name: &QString);
+        /// "That one sounded wrong": the moment goes into the developer log.
+        #[qinvokable]
+        fn flag(self: &Self, note: &QString);
         #[qinvokable]
         fn play_next(self: &Self, id: &QString);
         /// Mixes into a queued track now.
@@ -376,6 +386,8 @@ pub struct DjControllerRust {
     start_on_beat: bool,
     transition: QString,
     energy: QString,
+    dev_log: QString,
+    dev_log_path: QString,
     can_go_back: bool,
     error: QString,
     has_beat: bool,
@@ -533,6 +545,11 @@ impl qobject::DjController {
         if self.energy.to_string() != snapshot.energy.name() {
             self.as_mut().set_energy(qs(snapshot.energy.name()));
         }
+        if self.dev_log.to_string() != snapshot.dev_log.name() {
+            self.as_mut().set_dev_log(qs(snapshot.dev_log.name()));
+            let path = crate::devlog::path().map(|path| path.display().to_string()).unwrap_or_default();
+            self.as_mut().set_dev_log_path(qs(&path));
+        }
         self.as_mut().set_can_go_back(snapshot.can_go_back);
         self.as_mut().set_error(qs(snapshot.error.as_deref().unwrap_or("")));
 
@@ -673,6 +690,16 @@ impl qobject::DjController {
         if let Some(energy) = crate::engine::api::Energy::from_name(&name.to_string()) {
             self.send(Command::SetEnergy(energy));
         }
+    }
+
+    pub fn set_dev_log_to(&self, name: &QString) {
+        if let Some(level) = crate::devlog::Level::from_name(&name.to_string()) {
+            self.send(Command::SetDevLog(level));
+        }
+    }
+
+    pub fn flag(&self, note: &QString) {
+        self.send(Command::Flag(note.to_string()));
     }
 
     pub fn play_next(&self, id: &QString) {
@@ -1094,6 +1121,8 @@ impl DjDriver for DemoDriver {
             Command::SetStartOnBeat(on) => self.snapshot.start_on_beat = on,
             Command::SetTransition(transition) => self.snapshot.transition = transition,
             Command::SetEnergy(energy) => self.snapshot.energy = energy,
+            Command::SetDevLog(level) => self.snapshot.dev_log = level,
+            Command::Flag(_) => {}
             Command::PlayNext(id) => {
                 if let Some(index) = Self::index_of(&id) {
                     if let Some(at) = self.queue.iter().position(|i| *i == index) {

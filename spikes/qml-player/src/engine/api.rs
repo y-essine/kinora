@@ -448,6 +448,11 @@ pub enum Command {
     /// How the outgoing track leaves in a mix.
     SetTransition(Transition),
     SetEnergy(Energy),
+    /// How much goes into the developer log (see `crate::devlog`).
+    SetDevLog(crate::devlog::Level),
+    /// The user heard something wrong just now: the moment, both tracks
+    /// and where they are go into the developer log.
+    Flag(String),
     /// Moves a queued track (by id) to right after the current one.
     PlayNext(String),
     /// Removes a queued track (by id).
@@ -708,6 +713,7 @@ pub struct Snapshot {
     pub start_on_beat: bool,
     pub transition: Transition,
     pub energy: Energy,
+    pub dev_log: crate::devlog::Level,
     pub beat: BeatView,
     pub can_go_back: bool,
     pub error: Option<String>,

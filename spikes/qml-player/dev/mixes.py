@@ -36,7 +36,8 @@ base.update(XDG_RUNTIME_DIR=RT, PIPEWIRE_RUNTIME_DIR=REAL_RT, PULSE_RUNTIME_PATH
             QT_QPA_PLATFORM="wayland", QT_NO_XDG_DESKTOP_PORTAL="1", KQ_LOCAL_TRACKS=FOLDER,
             KQ_AUDIO_DEVICE="pipewire/" + SINK, KQ_DJ_SEED=ids[0], KQ_TIMING="1",
             KQ_MPRIS_NAME="org.mpris.MediaPlayer2." + NAME, KQ_CACHE=OUT + "/cache",
-            XDG_CONFIG_HOME=OUT + "/config", XDG_DATA_HOME=OUT + "/data")
+            XDG_CONFIG_HOME=OUT + "/config", XDG_DATA_HOME=OUT + "/data",
+            XDG_STATE_HOME=OUT + "/state")
 sway = subprocess.Popen(["sway", "-c", config], env={**base, "WLR_BACKENDS": "headless", "WLR_LIBINPUT_NO_DEVICES": "1"},
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 app = record = None
@@ -60,6 +61,7 @@ try:
                                   env={**os.environ}, start_new_session=True)
         pc("position", f"{jump:.1f}")
         began = time.time()
+        clock = time.strftime("%H:%M:%S", time.localtime(began)) + f".{int(began % 1 * 1000):03}"
         took = wait(lambda: pc("metadata", "title") == b, 90)
         time.sleep(14 if took else 0)
         os.killpg(record.pid, signal.SIGINT)
@@ -67,7 +69,7 @@ try:
         record = None
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", wav, "-c:a", "libopus", "-b:a", "128k", wav[:-4] + ".opus"])
         os.remove(wav)
-        summary.append(f"{index:02} {a} -> {b}: jumped to {jump:.0f} s of {length:.0f}; "
+        summary.append(f"{index:02} {a} -> {b}: recorded from {clock}, jumped to {jump:.0f} s of {length:.0f}; "
                        + (f"{b} took over {time.time() - began - 14:.0f} s into the file" if took else "no mix within 90 s"))
         print(summary[-1], flush=True)
 finally:

@@ -11,6 +11,7 @@ mod audio_cache;
 mod bridge;
 #[allow(dead_code)]
 mod decks_bridge;
+mod devlog;
 #[allow(dead_code)]
 mod dj_bridge;
 mod key;
@@ -117,6 +118,14 @@ fn real_engine() -> Result<Box<dyn DjDriver>, String> {
     if let Some(energy) = saved.energy {
         engine.command(Command::SetEnergy(energy));
     }
+    // (The dev log is on unless turned off: a mix heard wrong can be looked up.)
+    engine.command(Command::SetDevLog(saved.dev_log.unwrap_or_default()));
+    // (Which build: the installed one keeps a VERSION file beside bin/.)
+    let version = std::env::current_exe()
+        .ok()
+        .and_then(|exe| std::fs::read_to_string(exe.parent()?.parent()?.join("VERSION")).ok())
+        .unwrap_or_else(|| "(a dev build)".to_owned());
+    devlog::line("app", &format!("start {} | settings {saved:?}", version.trim()));
     // From here on, only what differs from this is written.
     dj_bridge::keep_settings_with(settings::Saver::spawn(path, settings::Settings::of(&engine.snapshot())));
     Ok(Box::new(engine))

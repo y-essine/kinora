@@ -38,6 +38,7 @@ pub struct Settings {
     /// How the outgoing track leaves a mix.
     pub transition: Option<Transition>,
     pub energy: Option<Energy>,
+    pub dev_log: Option<crate::devlog::Level>,
 }
 
 impl Settings {
@@ -51,6 +52,7 @@ impl Settings {
             start_on_beat: Some(snapshot.start_on_beat),
             transition: Some(snapshot.transition),
             energy: Some(snapshot.energy),
+            dev_log: Some(snapshot.dev_log),
         }
         .sane()
     }
@@ -80,6 +82,7 @@ impl Settings {
             start_on_beat: map.get("start_on_beat").and_then(|v| v.as_bool()),
             transition: map.get("transition").and_then(|v| v.as_str()).and_then(Transition::from_name),
             energy: map.get("energy").and_then(|v| v.as_str()).and_then(Energy::from_name),
+            dev_log: map.get("dev_log").and_then(|v| v.as_str()).and_then(crate::devlog::Level::from_name),
         }
         .sane()
     }
@@ -227,7 +230,7 @@ mod tests {
     }
 
     fn all(volume: f64) -> Settings {
-        Settings { volume: Some(volume), crossfade: Some(8.0), fade_bars: Some(4), match_beats: Some(false), start_on_beat: Some(true), transition: Some(Transition::Echo), energy: Some(Energy::Punchy) }
+        Settings { volume: Some(volume), crossfade: Some(8.0), fade_bars: Some(4), match_beats: Some(false), start_on_beat: Some(true), transition: Some(Transition::Echo), energy: Some(Energy::Punchy), dev_log: Some(crate::devlog::Level::All) }
     }
 
     #[test]
@@ -256,7 +259,7 @@ mod tests {
     #[test]
     fn one_bad_value_costs_only_itself() {
         let got = Settings::parse(r#"{"volume": 0.4, "crossfade": 99, "match_beats": "yes", "start_on_beat": false, "transition": "swirl", "energy": "loud", "extra": 1}"#);
-        assert_eq!(got, Settings { volume: Some(0.4), crossfade: None, fade_bars: None, match_beats: None, start_on_beat: Some(false), transition: None, energy: None });
+        assert_eq!(got, Settings { volume: Some(0.4), crossfade: None, fade_bars: None, match_beats: None, start_on_beat: Some(false), transition: None, energy: None, dev_log: None });
         assert_eq!(Settings::parse(r#"{"transition": "filter"}"#).transition, Some(Transition::Filter));
         assert_eq!(Settings::parse(r#"{"energy": "punchy"}"#).energy, Some(Energy::Punchy));
         assert_eq!(Settings::parse(r#"{"volume": -1}"#).volume, None);

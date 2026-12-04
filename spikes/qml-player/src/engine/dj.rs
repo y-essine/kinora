@@ -185,10 +185,27 @@ const EXIT_SHARE: f64 = 0.7;
 /// A mix never brings the next track in past this share of it: a drop found
 /// later than that comes in from its intro instead (not reached on the fade).
 const ENTRY_SHARE: f64 = 0.3;
-/// A mix that cannot match the beats echoes the outgoing track out: a beat
-/// sent into its echo, then only the echo, while the incoming track comes in
-/// over this many of the outgoing beats (the echo's tail).
-const ECHO_BEATS: f64 = 4.0;
+/// A mix that cannot match the beats echoes the outgoing track out: its
+/// last beat of a bar sent into its echo, then only the echo, repeating on
+/// the incoming beat over this many of them (the echo's tail, see
+/// `mpv_deck::ECHO_TAPS`), while the incoming track comes in on its bar one.
+const ECHO_BEATS: f64 = 8.0;
+
+/// How loud the incoming track starts under an echo, rising to full over
+/// [`ECHO_RISE_BEATS`]: in at once on its bar one, but not a slam.
+const ECHO_IN_FROM: f64 = 0.55;
+const ECHO_RISE_BEATS: f64 = 2.0;
+
+/// An echo's send opens no sooner than this (seconds): its beat must be in
+/// the outgoing chain first.
+/// A bar this far under the track's loud bars (dB) is not echoed out: it is
+/// fading (see [`Dj::echo_place`]).
+const ECHO_LOUD: f64 = -6.0;
+/// An incoming intro this much quieter (dB) than the outgoing track where it
+/// is echoed out: the incoming track comes in on its drop (see
+/// [`Dj::echo_drop`]).
+const ECHO_QUIETER: f64 = 4.0;
+const ECHO_SOONEST: f64 = 0.06;
 
 // ---- Tempos too far apart to stretch one track ----
 
@@ -511,6 +528,9 @@ struct Cue {
     /// it already, and it takes over as soon as it is ready. Otherwise it is
     /// the session's next track, warm.
     now: bool,
+    /// Asked for by hand (Next, Previous, a picked track): [`Self::now`]
+    /// from the start, not from the session moving on to it.
+    by_hand: bool,
     /// The first track of a session: it starts at its start.
     first: bool,
     /// When the stream, then the load, was asked for.
@@ -562,6 +582,7 @@ impl Cue {
         Self {
             track,
             now,
+            by_hand: now,
             first,
             asked: at,
             prepare: Some(ask),
@@ -633,6 +654,10 @@ enum Stage {
     Held { due: f64, reheld: u8 },
     /// Both play, on the curve.
     Running { began: f64 },
+    /// An echo out: the incoming track rests until it starts, so that its
+    /// bar one comes a beat of its own after the outgoing track's last beat
+    /// (see [`DjEngine::echo_timing`]).
+    Due { due: f64 },
 }
 
 /// A mix by bars: where in the outgoing track it starts, how long its fade
@@ -817,6 +842,8 @@ struct Mix {
     in_most: f64,
     /// The outgoing curves are waiting (behind the blend's progress).
     waiting: bool,
+    /// Asked for by hand (Next, a track picked): no waiting for a bar.
+    by_hand: bool,
 }
 
 /// A deck fading out quickly before it is stopped.
@@ -877,6 +904,7 @@ pub struct DjEngine<D: Deck> {
     transition: Transition,
     /// Where in both tracks a matched mix goes.
     energy: Energy,
+    dev_log: crate::devlog::Level,
     failures: u32,
     /// Too many tracks failed while one still plays: what to say when it ends.
     gave_up: Option<String>,
@@ -933,6 +961,7 @@ impl<D: Deck> DjEngine<D> {
             start_on_beat: false,
             transition: Transition::Auto,
             energy: Energy::Smooth,
+            dev_log: crate::devlog::Level::default(),
             failures: 0,
             gave_up: None,
             error: None,
@@ -1266,6 +1295,66 @@ impl<D: Deck> DjEngine<D> {
         (at > position + (0.1 + swap_preroll(&inn, drop)) * heard.rate).then_some((at, drop))
     }
 
+    /// Where an echo out of the outgoing track (`length` seconds long, at
+    /// `position`) goes, when the two tempos cannot meet: the bar line its
+    /// last beat leads into, and how long before it (of the track) the mix
+    /// begins, so that the send opens on the beat before it. At its exit,
+    /// else its last four-bar line; either way, back by four bars while the
+    /// bar before is quiet (faded out: nothing to echo).
+    fn echo_place(&self, position: f64, length: f64) -> Option<(f64, f64)> {
+        let echo = match self.transition {
+            Transition::Auto => self.match_beats,
+            Transition::Echo => true,
+            Transition::Blend | Transition::Filter => false,
+        };
+        if !echo || self.crossfade <= 0.0 {
+            return None;
+        }
+        let heard = self.heard.as_ref()?;
+        let cue = self.cue.as_ref().filter(|cue| !cue.now && !cue.first)?;
+        let (out, inn) = (heard.shape.filter(|shape| shape.bpm > 1.0 && shape.bars_sure)?, cue.shape.filter(|shape| shape.bpm > 1.0)?);
+        if beats::match_tempo(out.bpm, heard.rate, inn.bpm, beats::MAX_STRETCH).is_ok() {
+            return None;
+        }
+        let (bar, latest, earliest) = (out.bar(), length - END_MARGIN, length * EXIT_SHARE);
+        let mut at = out.exit.filter(|exit| (earliest..=latest).contains(exit)).unwrap_or_else(|| out.bars_before(latest, 4));
+        let first = out.downbeat.rem_euclid(bar);
+        while at - 4.0 * bar >= earliest {
+            let before = (((at - first) / bar).round() as usize).checked_sub(1).and_then(|index| out.levels.bar(index));
+            if before.is_none_or(|level| level >= ECHO_LOUD) {
+                break;
+            }
+            at -= 4.0 * bar;
+        }
+        // (Past it already: the next bar line.)
+        let lead = out.beat() + 0.5 * bar;
+        if at - lead < position {
+            at = out.bars_before(position + lead + bar, 1);
+        }
+        (at <= latest).then_some((at, lead))
+    }
+
+    /// Where the cue comes in on an echo out, when not over its intro: its
+    /// drop, when the bars before it are [`ECHO_QUIETER`] dB quieter than
+    /// the outgoing track where it is echoed (a level that falls, and stays
+    /// down until the drop, is a hole; the drop on the echo is a DJ's cut).
+    fn echo_drop(&self) -> Option<f64> {
+        let deck = &self.decks[self.live];
+        let (at, _) = self.echo_place(deck.position(), deck.duration()?)?;
+        let out = self.heard.as_ref()?.shape?;
+        let inn = self.cue.as_ref()?.shape.filter(|shape| shape.bpm > 1.0)?;
+        let drop = inn.drop.filter(|drop| drop.is_finite() && *drop > 0.0)?;
+        let level = |shape: &Shape, at: f64| {
+            let bar = shape.bar();
+            let index = ((at - shape.downbeat.rem_euclid(bar)) / bar).floor();
+            (index >= 0.0).then(|| shape.levels.bar(index as usize)).flatten()
+        };
+        let out_level = level(&out, at - 0.5 * out.bar())?;
+        let intro = (1..=8).filter_map(|bars| level(&inn, drop - (f64::from(bars) - 0.5) * inn.bar())).fold(None, |most: Option<f64>, level| Some(most.map_or(level, |most| most.max(level))))?;
+        let dropped = level(&inn, drop + 0.5 * inn.bar())?;
+        (intro < out_level - ECHO_QUIETER && dropped >= out_level - ECHO_QUIETER).then_some(drop)
+    }
+
     /// The bass lines during a fade: the incoming one is down until the swap,
     /// then the outgoing one is.
     fn step_bass(&mut self, now: f64) {
@@ -1304,11 +1393,23 @@ impl<D: Deck> DjEngine<D> {
     /// A track echoed out: its first beat from the fade on goes into its
     /// echo, then nothing more of it but the echo.
     fn step_echo(&mut self, now: f64) {
-        let Some((Some(beat), Stage::Running { began })) = self.mix.as_ref().map(|mix| (mix.echo_out, mix.stage)) else {
+        // (Waiting to start, its bar one is as far off as its pre-roll.)
+        let Some((Some(beat), began)) = self.mix.as_ref().map(|mix| {
+            let began = match mix.stage {
+                Stage::Running { began } => Some(began),
+                Stage::Due { due } => Some(due + mix.preroll / mix.rate.max(0.01)),
+                _ => None,
+            };
+            (mix.echo_out, began)
+        }) else {
+            return;
+        };
+        let Some(began) = began else {
             return;
         };
         let into = now - began;
-        let (send, dry) = if into < 0.0 { (0.0, 1.0) } else if into < beat { (1.0, 1.0) } else { (0.0, 0.0) };
+        // (The incoming bar one is `began`: the beat before it is sent.)
+        let (send, dry) = if into < -beat { (0.0, 1.0) } else if into < 0.0 { (1.0, 1.0) } else { (0.0, 0.0) };
         let live = self.live;
         self.decks[live].set_echo(send, dry);
     }
@@ -1454,8 +1555,15 @@ impl<D: Deck> DjEngine<D> {
                         (blend_out(mix.out_x.min(x)).0, blend_in(x).0 * mix.in_most)
                     } else {
                         // (Echoed out, the track's own level stays: its echo
-                        // fades by itself.)
-                        (if mix.echo_out.is_some() { 1.0 } else { gains.outgoing }, gains.incoming)
+                        // fades by itself. The incoming one is in from its
+                        // bar one, rising a little.)
+                        match mix.echo_out {
+                            Some(beat) => {
+                                let rise = ((at - began) / (ECHO_RISE_BEATS * beat)).clamp(0.0, 1.0);
+                                (1.0, if at < began { 0.0 } else { ECHO_IN_FROM + (1.0 - ECHO_IN_FROM) * rise })
+                            }
+                            None => (gains.outgoing, gains.incoming),
+                        }
                     }
                 }
                 _ => (1.0, 0.0),
@@ -1721,6 +1829,7 @@ impl<D: Deck> DjEngine<D> {
             && cue.track.id == track.id
         {
             cue.now = true;
+            cue.by_hand = true;
             return;
         }
         self.drop_cue();
@@ -1771,7 +1880,7 @@ impl<D: Deck> DjEngine<D> {
         let heard_key = self.heard.as_ref().and_then(|heard| heard.shape).and_then(|shape| shape.key);
         let cue_key = self.cue.as_ref().and_then(|cue| cue.shape).and_then(|shape| shape.key);
         let want_bars = key_bars(set_bars, heard_key, cue_key);
-        let swap_on = self.swap_plan().map(|(_, drop)| drop);
+        let swap_on = self.swap_plan().map(|(_, drop)| drop).or_else(|| self.echo_drop());
         let voices = self.voice_room();
         // (No further in than [`ENTRY_SHARE`] of it.)
         let entry_cap = self
@@ -2280,6 +2389,7 @@ impl<D: Deck> DjEngine<D> {
             out_x: 0.0,
             in_most: 1.0,
             waiting: false,
+            by_hand: cue.by_hand,
         });
         if plain {
             self.run_incoming(now);
@@ -2289,6 +2399,9 @@ impl<D: Deck> DjEngine<D> {
     /// The incoming track plays and the curve starts. The fade never
     /// outlasts the outgoing track.
     fn run_incoming(&mut self, now: f64) {
+        if self.echo_timing(now) {
+            return;
+        }
         let other = self.other();
         let (match_beats, transition) = (self.match_beats, self.transition);
         // (The outgoing beat, for an echo out: its own, else a guess.)
@@ -2330,7 +2443,8 @@ impl<D: Deck> DjEngine<D> {
             Transition::Blend | Transition::Filter => false,
         };
         if echo && !mix.cut && !mix.out_gone && mix.fade > 0.0 {
-            let beat = beat_out / rate_out;
+            // (On the incoming beat, see [`Self::echo_timing`].)
+            let beat = mix.echo_out.unwrap_or(beat_out / rate_out);
             mix.echo_out = Some(beat);
             mix.fade = ECHO_BEATS * beat;
             mix.filter_out = false;
@@ -2343,7 +2457,9 @@ impl<D: Deck> DjEngine<D> {
         mix.stage = Stage::Running { began };
         // The bass lines swap halfway (on a bar, for a fade by bars), over
         // a beat at most.
-        mix.swap = (mix.fade >= BASS_SWAP_SHORTEST).then(|| {
+        // (An echo out has no bass swap: the incoming bass is in from its bar
+        // one, the echo has none.)
+        mix.swap = (mix.fade >= BASS_SWAP_SHORTEST && mix.echo_out.is_none()).then(|| {
             let beat = mix.sync.as_ref().and_then(|sync| sync.matched).map_or(BASS_RAMP, |matched| matched.beat());
             (began + mix.fade / 2.0, beat.min(BASS_RAMP))
         });
@@ -2363,6 +2479,66 @@ impl<D: Deck> DjEngine<D> {
             self.set_bass(other, BASS_CUT);
         }
         self.decks[other].play();
+    }
+
+    /// An echo out, timed (`true`: the incoming track waits for it, see
+    /// [`Stage::Due`]). The outgoing track's last beat of a bar goes into
+    /// its echo, which repeats on the incoming track's beat; the incoming
+    /// track's bar one comes one of its beats later, as the outgoing track
+    /// is cut, so that every repeat lands on an incoming beat. (A track
+    /// whose beats are not known: on the beats as they come.)
+    fn echo_timing(&mut self, now: f64) -> bool {
+        let echo = match self.transition {
+            Transition::Auto => self.match_beats,
+            Transition::Echo => true,
+            Transition::Blend | Transition::Filter => false,
+        };
+        let live = self.live;
+        let position = self.decks[live].position();
+        let playing = self.decks[live].state() == DeckState::Playing;
+        let heard = self.heard.as_ref().map(|heard| (heard.shape.filter(|shape| shape.bpm > 1.0), heard.rate.max(0.01)));
+        let Some(mix) = self.mix.as_mut() else {
+            return false;
+        };
+        if !echo || mix.sync.is_some() || mix.cut || mix.out_gone || mix.fade <= 0.0 || !playing {
+            return false;
+        }
+        if matches!(mix.stage, Stage::Due { .. }) {
+            return false;
+        }
+        let (shape_out, rate_out) = heard.unwrap_or((None, 1.0));
+        let beat_out = shape_out.map_or(0.5, |shape| shape.beat()) / rate_out;
+        let beat = mix
+            .shape
+            .filter(|shape| shape.bpm > 1.0 && shape.is_steady())
+            .map_or(beat_out, |shape| shape.beat() / mix.rate.max(0.01));
+        mix.echo_out = Some(beat);
+        let preroll = mix.preroll / mix.rate.max(0.01);
+        // The send opens on an outgoing beat (the last of a bar when its
+        // bars are known), no sooner than the incoming track can be there.
+        let earliest = now + (preroll - beat).max(ECHO_SOONEST);
+        let send = match shape_out {
+            Some(shape) => {
+                let beat_track = shape.beat();
+                let first = ((position + (earliest - now) * rate_out - shape.downbeat) / beat_track).ceil();
+                // (The fourth beat of a bar, index 3 from a bar start: at most
+                // three beats off. By hand, the next beat.)
+                let fourth = first + (3.0 - first).rem_euclid(4.0);
+                let index = if shape.bars_sure && !mix.by_hand { fourth } else { first };
+                now + (shape.downbeat + index * beat_track - position) / rate_out
+            }
+            None => earliest,
+        };
+        let due = send + beat - preroll;
+        crate::timing::note(&mix.track.id, "mix", &format!("echo out: on a beat of {:.3} s, the incoming track due in {:.2} s", beat, due - now));
+        self.decks[live].set_echo_beat(beat);
+        if due - now > LET_GO_EARLY {
+            if let Some(mix) = self.mix.as_mut() {
+                mix.stage = Stage::Due { due };
+            }
+            return true;
+        }
+        false
     }
 
     /// Hold the incoming track until its beats will land on the outgoing ones.
@@ -2492,6 +2668,13 @@ impl<D: Deck> DjEngine<D> {
                 }
                 self.run_incoming(now);
             }
+            Stage::Due { due } => {
+                if now >= due - LET_GO_EARLY {
+                    self.run_incoming(now);
+                } else {
+                    self.step_echo(now);
+                }
+            }
             Stage::Running { began } => {
                 if progress(now, began, mix.fade) >= 1.0 {
                     return self.finish_mix(now);
@@ -2592,10 +2775,72 @@ impl<D: Deck> DjEngine<D> {
     }
 
     /// The fade is over: the old deck is let go, and the other one is live.
+    /// One line in the developer log for a transition that is over (`how`:
+    /// done, cut short, called off, failed): which, how it was mixed, why.
+    fn log_mix(&self, mix: &Mix, how: &str) {
+        if crate::devlog::level() == crate::devlog::Level::Off {
+            return;
+        }
+        let from = self.heard.as_ref().map_or_else(|| "-".to_owned(), |heard| format!("{} \"{}\"", heard.track.id, heard.track.title));
+        let kind = if mix.cut {
+            "drop swap".to_owned()
+        } else if let Some(beat) = mix.echo_out {
+            format!("echo out on {:.0} ms beats", beat * 1000.0)
+        } else if let Some(sync) = mix.sync.as_ref() {
+            if sync.bars.is_some() { "blend by bars".to_owned() } else { "blend on beats".to_owned() }
+        } else {
+            format!("plain crossfade ({:?})", mix.why)
+        };
+        let out = &self.decks[self.live];
+        crate::devlog::line(
+            "mix",
+            &format!(
+                "{how}: {from} -> {} \"{}\" | {kind} | fade {:.2} s, incoming from {:.2} s at {:.4}x, outgoing at {:.2} s | filter out {}, mids early {}, held back {} (incoming at most {:.2}) | {} {} {}",
+                mix.track.id,
+                mix.track.title,
+                mix.fade,
+                mix.start,
+                mix.rate,
+                out.position(),
+                mix.filter_out,
+                mix.mids_early,
+                mix.waiting,
+                mix.in_most,
+                self.energy.name(),
+                self.transition.name(),
+                self.fade_bars.map_or_else(|| format!("{:.0} s", self.crossfade), |bars| format!("{bars} bars")),
+            ),
+        );
+    }
+
+    /// The user flagged this moment (see [`Command::Flag`]).
+    fn flag(&self, note: &str, now: f64) {
+        let deck = |index: usize| {
+            let deck = &self.decks[index];
+            format!("{:?} at {:.2} s", deck.state(), deck.position())
+        };
+        let heard = self.heard.as_ref().map_or_else(|| "-".to_owned(), |heard| format!("{} \"{}\" ({}, rate {:.4})", heard.track.id, heard.track.title, deck(self.live), heard.rate));
+        let mix = self.mix.as_ref().map_or_else(
+            || "no mix".to_owned(),
+            |mix| {
+                let stage = match mix.stage {
+                    Stage::Running { began } => format!("running, {:.0} %", 100.0 * progress(self.paused_at.unwrap_or(now), began, mix.fade)),
+                    Stage::Waiting { .. } => "waiting for beats".to_owned(),
+                    Stage::Held { .. } => "held for the beat".to_owned(),
+                    Stage::Due { .. } => "echo due".to_owned(),
+                };
+                format!("mixing into {} \"{}\" ({}), {stage}, echo {:?}, synced {}", mix.track.id, mix.track.title, deck(self.other()), mix.echo_out, mix.sync.is_some())
+            },
+        );
+        let next = self.cue.as_ref().map_or_else(|| "-".to_owned(), |cue| format!("{} from {:.2} s", cue.track.id, cue.start));
+        crate::devlog::line("flag", &format!("{} | playing {heard} | {mix} | next {next}", if note.is_empty() { "flagged" } else { note }));
+    }
+
     fn finish_mix(&mut self, now: f64) {
         let Some(mix) = self.mix.take() else {
             return;
         };
+        self.log_mix(&mix, "done");
         self.show_beats_of(&mix);
         let old = self.live;
         // The outgoing track waited for the incoming one to build (see
@@ -2669,6 +2914,7 @@ impl<D: Deck> DjEngine<D> {
         let Some(mut mix) = self.mix.take() else {
             return;
         };
+        self.log_mix(&mix, "cut short");
         self.show_beats_of(&mix);
         let (old, new) = (self.live, self.other());
         let (from_out, from_in) = match mix.stage {
@@ -2739,6 +2985,7 @@ impl<D: Deck> DjEngine<D> {
         let Some(mix) = self.mix.take() else {
             return;
         };
+        self.log_mix(&mix, "called off");
         let other = self.other();
         let from = match mix.stage {
             Stage::Running { .. } => mix.gains.0,
@@ -2754,6 +3001,7 @@ impl<D: Deck> DjEngine<D> {
         self.cue = Some(Cue {
             track: mix.track,
             now: false,
+            by_hand: false,
             first: false,
             asked: now,
             prepare: None,
@@ -2788,6 +3036,7 @@ impl<D: Deck> DjEngine<D> {
         let Some(mix) = self.mix.take() else {
             return;
         };
+        self.log_mix(&mix, &format!("failed ({why})"));
         let from = match mix.stage {
             Stage::Running { .. } => mix.gains.0,
             _ => 1.0,
@@ -2972,6 +3221,22 @@ impl<D: Deck> DjEngine<D> {
             }
             return;
         }
+        // Tempos that cannot meet, echoed out: at the outgoing track's exit
+        // (or its last loud four-bar line), not at its end, where it may be
+        // fading or gone already (an echo of that is a hole).
+        if let Some((at, lead)) = length.and_then(|length| self.echo_place(position, length)) {
+            let rate = self.heard.as_ref().map_or(1.0, |heard| heard.rate);
+            let preroll = self.cue.as_ref().map_or(0.0, |cue| cue.preroll);
+            if usable && position >= at - lead - preroll * rate - self.preroll_out() && self.commit_cue() {
+                if let Some((mix_id, start)) = self.cue.as_ref().map(|cue| (cue.track.id.clone(), cue.start)) {
+                    let drop = self.cue.as_ref().and_then(|cue| cue.shape?.drop).is_some_and(|drop| (drop - start).abs() < 0.05);
+                    let into = if drop { "its drop" } else { "its intro" };
+                    crate::timing::note(&mix_id, "mix", &format!("echo out at {at:.3} of the outgoing, the incoming in from {start:.3} ({into})"));
+                }
+                self.begin_mix(plan.fade.as_secs_f64(), false, None, now);
+            }
+            return;
+        }
         self.read_tail_ahead(start.as_secs_f64(), position);
         if usable && plan.should_start(seconds(position)) && self.commit_cue() {
             self.begin_mix(plan.fade.as_secs_f64(), false, None, now);
@@ -3019,7 +3284,7 @@ impl<D: Deck> DjEngine<D> {
                     self.decks[other].play();
                 }
                 Stage::Waiting { since } => *since = now,
-                Stage::Held { .. } => mix.stage = Stage::Waiting { since: now },
+                Stage::Held { .. } | Stage::Due { .. } => mix.stage = Stage::Waiting { since: now },
             }
             if let Some(sync) = mix.sync.as_mut() {
                 if let Some(let_go) = sync.let_go.as_mut() {
@@ -3341,7 +3606,7 @@ impl<D: Deck> DjEngine<D> {
         } else if self
             .mix
             .as_ref()
-            .is_some_and(|mix| matches!(mix.stage, Stage::Running { .. }))
+            .is_some_and(|mix| matches!(mix.stage, Stage::Running { .. } | Stage::Due { .. }))
         {
             Phase::Mixing
         } else {
@@ -3390,7 +3655,15 @@ impl<D: Deck> DjDriver for DjEngine<D> {
             Command::SetMatchBeats(on) => self.match_beats = on,
             Command::SetStartOnBeat(on) => self.start_on_beat = on,
             Command::SetTransition(transition) => self.transition = transition,
-            Command::SetEnergy(energy) => self.energy = energy,
+            Command::SetEnergy(energy) => {
+                self.energy = energy;
+                crate::devlog::line("settings", &format!("energy: {}", energy.name()));
+            }
+            Command::SetDevLog(level) => {
+                self.dev_log = level;
+                crate::devlog::set_level(level);
+            }
+            Command::Flag(note) => self.flag(&note, now),
             Command::PlayNext(id) => {
                 if let Some(session) = self.session.as_mut() {
                     session.move_to(&id, 0);
@@ -3513,6 +3786,7 @@ impl<D: Deck> DjDriver for DjEngine<D> {
             start_on_beat: self.start_on_beat,
             transition: self.transition,
             energy: self.energy,
+            dev_log: self.dev_log,
             beat: self.beat,
             can_go_back: session.is_some_and(DjSession::can_go_back),
             error: self.error.clone(),
@@ -3566,6 +3840,7 @@ mod tests {
         loop_done: bool,
         filter: Option<f64>,
         echo: (f64, f64),
+        echo_beat: Option<f64>,
         eq: (f64, f64),
     }
 
@@ -3597,6 +3872,7 @@ mod tests {
                     loop_done: false,
                     filter: None,
                     echo: (0.0, 1.0),
+                    echo_beat: None,
                     eq: (0.0, 0.0),
                 })),
                 world,
@@ -3694,6 +3970,9 @@ mod tests {
         }
         fn set_echo(&mut self, send: f64, dry: f64) {
             self.inner.lock().unwrap().echo = (send, dry);
+        }
+        fn set_echo_beat(&mut self, seconds: f64) {
+            self.inner.lock().unwrap().echo_beat = Some(seconds);
         }
         fn set_eq(&mut self, mid_db: f64, high_db: f64) {
             self.inner.lock().unwrap().eq = (mid_db, high_db);
@@ -5279,6 +5558,17 @@ mod tests {
     }
 
     /// Runs until b plays; a's position then.
+    /// Steps until `done` says so, for at most `seconds`.
+    fn step_until(rig: &mut Rig, seconds: f64, done: impl Fn(&Rig) -> bool) -> bool {
+        for _ in 0..(seconds / TICK) as usize {
+            if done(rig) {
+                return true;
+            }
+            rig.step(TICK);
+        }
+        done(rig)
+    }
+
     fn until_b_plays(rig: &mut Rig, seconds: f64) -> f64 {
         for _ in 0..(seconds / TICK) as usize {
             if rig.state_of("b") == Some(DeckState::Playing) {
@@ -6095,17 +6385,16 @@ mod tests {
         rig.script().shapes.insert("a".to_owned(), shape(120.0, 0.5, 0.3));
         rig.script().beats.insert("b".to_owned(), TrackBeats::new(Some(grid(150.0, 0.1)), 45.0));
         rig.run_into_fade();
-        until_b_plays(&mut rig, 5.0);
-        rig.step(TICK);
         let echo = |rig: &Rig| rig.deck_of("a").unwrap().inner.lock().unwrap().echo;
-        assert_eq!(echo(&rig), (1.0, 1.0), "its first beat into the echo");
+        assert!(step_until(&mut rig, 2.0, |rig| echo(rig) == (1.0, 1.0)), "a beat into the echo");
+        // (b's grid is known but not its analysis: the echo is on a's beat.)
+        assert_eq!(rig.deck_of("a").unwrap().inner.lock().unwrap().echo_beat, Some(0.5));
         let master = rig.snap().master;
-        rig.run(0.6);
-        assert_eq!(echo(&rig), (0.0, 0.0), "then only the echo");
+        assert!(step_until(&mut rig, 0.6, |rig| echo(rig) == (0.0, 0.0)), "then only the echo");
         assert!(close(rig.gain_of("a"), master, 1e-9), "whose level stays");
-        assert!(rig.gain_of("b") > 0.0);
-        // Four beats of a (2 s), and b plays on its own.
-        assert!(rig.run_until(1.6, |s| s.phase == Phase::Playing));
+        assert!(rig.gain_of("b") >= ECHO_IN_FROM * master - 1e-9, "b in at once");
+        // Eight beats of echo (4 s), and b plays on its own.
+        assert!(rig.run_until(4.2, |s| s.phase == Phase::Playing));
         assert_eq!(rig.deck_of("b").unwrap().inner.lock().unwrap().echo, (0.0, 1.0));
     }
 
@@ -6738,6 +7027,114 @@ mod tests {
             rig.step(TICK);
         }
         false
+    }
+
+    #[test]
+    fn an_echo_out_sends_the_last_beat_of_a_bar_and_repeats_it_on_the_incoming_beats_from_its_bar_one() {
+        // a at 120 BPM (bars from 0.5 s), b at 150 (beats of 0.4 s, bars of
+        // 1.6 s from 0.3 s): too far apart to blend, so a is echoed out.
+        let (mut rig, _) = swap_rig();
+        rig.cmd(Command::SetEnergy(Energy::Smooth));
+        rig.warm_and_seek(130.0);
+        let echo = |rig: &Rig| rig.deck_of("a").map(|deck| deck.inner.lock().unwrap().echo);
+        let mut t = 0.0;
+        while echo(&rig) != Some((1.0, 1.0)) {
+            rig.step(TICK);
+            t += TICK;
+            assert!(t < 80.0, "never echoed out");
+        }
+        let (sent_at, sent_from) = (t, rig.position_of("a"));
+        let beats = (sent_from - 0.5) / 0.5;
+        assert!((beats - beats.round()).abs() < 0.05, "sent from {sent_from}: off a's beats");
+        assert_eq!(beats.round().rem_euclid(4.0), 3.0, "sent from {sent_from}: not the last beat of a bar");
+        let beat = rig.deck_of("a").unwrap().inner.lock().unwrap().echo_beat;
+        assert!(beat.is_some_and(|beat| close(beat, 0.4, 1e-6)), "the echo on b's beat: {beat:?}");
+        while echo(&rig) != Some((0.0, 0.0)) {
+            rig.step(TICK);
+            t += TICK;
+        }
+        assert!(close(t - sent_at, 0.4, TICK + 0.005), "a beat of b later, a is cut: {}", t - sent_at);
+        let b = rig.position_of("b");
+        let bars = (b - 0.3) / 1.6;
+        assert!((bars - bars.round()).abs() < 0.03, "b on its bar one as a is cut: at {b}");
+        let gain = rig.deck_of("b").unwrap().inner.lock().unwrap().gain;
+        assert!(gain > 0.5, "b in at once: {gain}");
+        assert!(rig.run_until(10.0, |s| s.phase == Phase::Playing), "over after the echo's tail");
+    }
+
+    #[test]
+    fn an_echo_out_goes_at_the_outgoing_exit_not_where_it_has_faded() {
+        // a's exit at 160.5, quiet after it (its outro): the echo goes at the
+        // exit, not at the end of the track 40 s on.
+        let (mut rig, _) = swap_rig();
+        rig.cmd(Command::SetEnergy(Energy::Smooth));
+        {
+            let mut script = rig.script();
+            let a = Shape { exit: Some(160.5), levels: levels_from(0.5, 2.0, 160.5, 0.0, -20.0), ..shape(120.0, 0.5, 0.3) };
+            script.shapes.insert("a".to_owned(), a);
+        }
+        rig.warm_and_seek(150.0);
+        let echo = |rig: &Rig| rig.deck_of("a").map(|deck| deck.inner.lock().unwrap().echo);
+        assert!(step_until(&mut rig, 20.0, |rig| echo(rig) == Some((1.0, 1.0))), "never echoed out");
+        let sent_from = rig.position_of("a");
+        assert!(close(sent_from, 160.0, TICK + 0.01), "the beat before the exit: {sent_from}");
+    }
+
+    #[test]
+    fn an_echo_out_drops_the_incoming_track_when_its_intro_is_much_quieter() {
+        // b quiet (-10 dB) until its drop at 25.9, a loud to its exit: b comes
+        // in on its drop, on the echo, not 10 dB down for its intro.
+        let (mut rig, drop) = swap_rig();
+        rig.cmd(Command::SetEnergy(Energy::Smooth));
+        {
+            let mut script = rig.script();
+            let a = Shape { exit: Some(160.5), levels: levels_from(0.5, 2.0, 160.5, 0.0, -20.0), ..shape(120.0, 0.5, 0.3) };
+            let b = Shape { drop: Some(drop), levels: levels_from(0.3, 1.6, drop, -10.0, 0.0), ..shape(150.0, 0.3, 0.3) };
+            script.shapes.insert("a".to_owned(), a);
+            script.shapes.insert("b".to_owned(), b);
+        }
+        rig.warm_and_seek(150.0);
+        let echo = |rig: &Rig| rig.deck_of("a").map(|deck| deck.inner.lock().unwrap().echo);
+        assert!(step_until(&mut rig, 20.0, |rig| echo(rig) == Some((0.0, 0.0))), "never echoed out");
+        let b = rig.position_of("b");
+        assert!(close(b, drop, TICK + 0.03), "b on its drop as a is cut: at {b}");
+    }
+
+    #[test]
+    fn an_echo_out_keeps_the_incoming_intro_when_it_is_as_loud() {
+        let (mut rig, drop) = swap_rig();
+        rig.cmd(Command::SetEnergy(Energy::Smooth));
+        {
+            let mut script = rig.script();
+            let a = Shape { exit: Some(160.5), levels: levels_from(0.5, 2.0, 160.5, -3.0, -20.0), ..shape(120.0, 0.5, 0.3) };
+            let b = Shape { drop: Some(drop), levels: levels_from(0.3, 1.6, drop, -5.0, 0.0), ..shape(150.0, 0.3, 0.3) };
+            script.shapes.insert("a".to_owned(), a);
+            script.shapes.insert("b".to_owned(), b);
+        }
+        rig.warm_and_seek(150.0);
+        let echo = |rig: &Rig| rig.deck_of("a").map(|deck| deck.inner.lock().unwrap().echo);
+        assert!(step_until(&mut rig, 20.0, |rig| echo(rig) == Some((0.0, 0.0))), "never echoed out");
+        let b = rig.position_of("b");
+        assert!(b < drop - 1.0, "b over its intro: at {b}");
+    }
+
+    #[test]
+    fn an_echo_out_backs_off_bars_that_have_faded() {
+        // No exit, and quiet from 170.5: the last four-bar line before the
+        // end is 192.5, but the music has gone by then; the last one before
+        // it fades is 168.5.
+        let (mut rig, _) = swap_rig();
+        rig.cmd(Command::SetEnergy(Energy::Smooth));
+        {
+            let mut script = rig.script();
+            let a = Shape { levels: levels_from(0.5, 2.0, 170.5, 0.0, -30.0), ..shape(120.0, 0.5, 0.3) };
+            script.shapes.insert("a".to_owned(), a);
+        }
+        rig.warm_and_seek(160.0);
+        let echo = |rig: &Rig| rig.deck_of("a").map(|deck| deck.inner.lock().unwrap().echo);
+        assert!(step_until(&mut rig, 30.0, |rig| echo(rig) == Some((1.0, 1.0))), "never echoed out");
+        let sent_from = rig.position_of("a");
+        assert!(close(sent_from, 168.0, TICK + 0.01), "the beat before that line: {sent_from}");
     }
 
     #[test]

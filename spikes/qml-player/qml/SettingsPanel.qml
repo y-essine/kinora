@@ -24,6 +24,12 @@ Item {
         { key: "punchy", label: "Punchy", about: "Drop on drop: the next drop lands where the last track falls into its outro, which is skipped. Tempos too far apart swap on a drop." }
     ]
 
+    readonly property var logLevels: [
+        { key: "off", label: "Off", about: "Nothing is logged." },
+        { key: "mixes", label: "Mixes", about: "Every transition: how it was mixed and why, and the moments you flag (Ctrl+M, while it plays: \"that one sounded wrong\")." },
+        { key: "all", label: "All", about: "Mixes, and every step of every track: fetching, decoding, analysis, with timings." }
+    ]
+
     function close() {
         open = false;
     }
@@ -329,6 +335,57 @@ Item {
                         : "Matched tracks overlap " + panel.dj.fadeBars + " bars; others fade for about " + Math.round(Math.min(12, panel.dj.fadeBars * 2)) + " s."
                     color: Theme.textFaint
                     font.pixelSize: 12
+                }
+
+                // ----------------------------------------------- developer
+                Item { width: 1; height: 14 }
+                Heading { text: "Developer" }
+
+                Sub { text: "Dev log"; topPadding: 0 }
+                Segmented {
+                    width: parent.width
+                    options: panel.logLevels.map(l => l.label)
+                    current: Math.max(0, panel.logLevels.findIndex(l => l.key === panel.dj.devLog))
+                    onPicked: index => panel.dj.setDevLogTo(panel.logLevels[index].key)
+                }
+                Text {
+                    width: parent.width
+                    topPadding: 8
+                    wrapMode: Text.WordWrap
+                    text: (panel.logLevels.find(l => l.key === panel.dj.devLog) || panel.logLevels[1]).about
+                        + (panel.dj.devLog !== "off" && panel.dj.devLogPath !== "" ? "\n" + panel.dj.devLogPath : "")
+                    color: Theme.textFaint
+                    font.pixelSize: 12
+                    lineHeight: 1.15
+                }
+
+                Rectangle {
+                    id: flagButton
+                    property bool flagged: false
+                    width: parent.width
+                    height: 38
+                    radius: 12
+                    color: flagArea.containsMouse ? Theme.alpha(Theme.accent, 0.2) : Theme.glass
+                    visible: panel.dj.devLog !== "off"
+                    Text {
+                        anchors.centerIn: parent
+                        text: flagButton.flagged ? "Flagged" : "Flag this moment (Ctrl+M)"
+                        color: flagButton.flagged ? Theme.accent : Theme.text
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold
+                    }
+                    MouseArea {
+                        id: flagArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            panel.dj.flag("flagged from Settings");
+                            flagButton.flagged = true;
+                            flagTimer.restart();
+                        }
+                    }
+                    Timer { id: flagTimer; interval: 1500; onTriggered: flagButton.flagged = false }
                 }
             }
         }

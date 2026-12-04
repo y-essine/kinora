@@ -574,6 +574,8 @@ enum Command {
     Chain(Option<f64>, f64),
     /// What goes into the echo and what is kept of the track itself.
     Echo(f64, f64),
+    /// The echo's beat (seconds), now (see [`echo_branch`]).
+    EchoBeat(f64),
     /// The mids and highs, in dB.
     Eq(f64, f64),
     /// The high-pass sweep: its frequency, or none (and whether that changes).
@@ -609,18 +611,46 @@ pub struct MpvDeck {
 /// off below 80 Hz and 25 dB at 80 to 150 Hz, and almost nothing above
 /// 400 Hz (a -24 dB shelf took 22 dB off the sub-bass and 2 to 7 dB of the mids).
 /// Last, an echo for taking a track out: what is sent into it (`kqsend`, at
-/// first nothing) comes back a beat (`echo`, seconds), two and three later,
-/// fading, next to the track itself (`kqdry`).
+/// first nothing), its bass taken out (`ECHO_LOW_CUT`: it would fight the
+/// next kick), comes back a beat later (`echo`, seconds), and again on each
+/// of the [`ECHO_TAPS`] beats after, fading by [`ECHO_DECAY`] a beat, next to
+/// the track itself (`kqdry`). Only the repeats: the old `aecho` also passed
+/// what was sent straight through, so the beat sent was heard twice as loud.
+/// The beat can change while the track plays (`adelay` takes it as a
+/// command, see [`Command::EchoBeat`]): an echo out repeats on the next
+/// track's beat.
 /// The chain ends with the track (`duration=first`): an echo's tail
 /// held its end back by up to 1.5 s.
 fn chain(echo: f64) -> String {
-    let beat = (echo.clamp(0.2, 2.0) * 1000.0).round();
     format!(
-        "scaletempo2={},@kqbass:lavfi=[acrossover=split=250 2500:order=4th[lo][mid][hi];[lo]volume@kqlow=1[low];[mid]volume@kqmid=1[mids];[hi]volume@kqhigh=1[highs];[low][mids][highs]amix=inputs=3:normalize=0,highpass@kqhp=f=20:mix=0,asplit[dry][send];[send]volume@kqsend=0,aecho=1:1:{beat}|{}|{}:0.5|0.25|0.12[echo];[dry]volume@kqdry=1[kept];[kept][echo]amix=inputs=2:normalize=0:duration=first]",
+        "scaletempo2={},@kqbass:lavfi=[acrossover=split=250 2500:order=4th[lo][mid][hi];[lo]volume@kqlow=1[low];[mid]volume@kqmid=1[mids];[hi]volume@kqhigh=1[highs];[low][mids][highs]amix=inputs=3:normalize=0,highpass@kqhp=f=20:mix=0,asplit[dry][send];{};[dry]volume@kqdry=1[kept];[kept][echo]amix=inputs=2:normalize=0:duration=first]",
         stretch(),
-        beat * 2.0,
-        beat * 3.0
+        echo_branch(echo)
     )
+}
+
+/// How many times an echo repeats (one a beat).
+const ECHO_TAPS: u32 = 8;
+/// How much quieter each repeat is than the one before: the eighth is
+/// about 20 dB down.
+const ECHO_DECAY: f64 = 0.74;
+/// Below this (Hz), the echo is taken out.
+const ECHO_LOW_CUT: f64 = 300.0;
+
+/// The echo's milliseconds a beat, within what makes sense.
+fn echo_ms(beat: f64) -> f64 {
+    (beat.clamp(0.2, 1.5) * 1000.0).round()
+}
+
+/// The echo part of [`chain`]: from `[send]` to `[echo]`.
+fn echo_branch(beat: f64) -> String {
+    let ms = echo_ms(beat);
+    let splits: String = (1..=ECHO_TAPS).map(|tap| format!("[e{tap}]")).collect();
+    let taps: String = (1..=ECHO_TAPS)
+        .map(|tap| format!("[e{tap}]adelay@kqtap{tap}=delays={}:all=1,volume={:.4}[t{tap}];", ms * f64::from(tap), ECHO_DECAY.powi(tap as i32)))
+        .collect();
+    let outs: String = (1..=ECHO_TAPS).map(|tap| format!("[t{tap}]")).collect();
+    format!("[send]volume@kqsend=0,highpass@kqecho=f={ECHO_LOW_CUT},asplit={ECHO_TAPS}{splits};{taps}{outs}amix=inputs={ECHO_TAPS}:normalize=0[echo]")
 }
 
 /// scaletempo2's settings (`KQ_STRETCH` overrides them, to measure others).
@@ -928,8 +958,12 @@ impl Deck for MpvDeck {
     }
 
     fn set_echo_beat(&mut self, seconds: f64) {
-        if seconds.is_finite() && seconds > 0.0 {
+        if seconds.is_finite() && seconds > 0.0 && (seconds - self.echo_beat).abs() > 1e-4 {
             self.echo_beat = seconds;
+            // (At once, in the chain there is; a new chain is built with it.
+            // Without a file the command fails harmlessly.)
+            self.chain_beat = seconds;
+            self.send(Command::EchoBeat(seconds));
         }
     }
 
@@ -1160,11 +1194,11 @@ impl Worker {
                 if let Some(hz) = hz
                     && let Ok(hz) = CString::new(format!("{hz:.1}"))
                 {
-                    self.mpv.command(&[c"af-command", c"kqbass", c"f", &hz, c"highpass"]);
+                    self.mpv.command(&[c"af-command", c"kqbass", c"f", &hz, c"highpass@kqhp"]);
                 }
                 if toggled {
                     let mix = if hz.is_some() { c"1" } else { c"0" };
-                    self.mpv.command(&[c"af-command", c"kqbass", c"mix", mix, c"highpass"]);
+                    self.mpv.command(&[c"af-command", c"kqbass", c"mix", mix, c"highpass@kqhp"]);
                 }
             }
             Command::Eq(mid, high) => {
@@ -1178,6 +1212,16 @@ impl Worker {
                 for (level, target) in [(send, c"volume@kqsend"), (dry, c"volume@kqdry")] {
                     if let Ok(level) = CString::new(format!("{level:.3}")) {
                         self.mpv.command(&[c"af-command", c"kqbass", c"volume", &level, target]);
+                    }
+                }
+            }
+            Command::EchoBeat(beat) => {
+                let ms = echo_ms(beat);
+                for tap in 1..=ECHO_TAPS {
+                    // (One delay a channel: a command does not apply `all`.)
+                    let delay = vec![format!("{}", ms * f64::from(tap)); 8].join("|");
+                    if let (Ok(delay), Ok(target)) = (CString::new(delay), CString::new(format!("adelay@kqtap{tap}"))) {
+                        self.mpv.command(&[c"af-command", c"kqbass", c"delays", &delay, &target]);
                     }
                 }
             }

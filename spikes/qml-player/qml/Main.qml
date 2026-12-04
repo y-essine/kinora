@@ -92,6 +92,8 @@ Window {
 
     Shortcut { sequence: "Space"; enabled: root.musicKeys; onActivated: dj.togglePlay() }
     Shortcut { sequence: "N"; enabled: root.musicKeys; onActivated: dj.next() }
+    // "That transition sounded wrong": the moment goes into the dev log.
+    Shortcut { sequence: "Ctrl+M"; enabled: dj.connected; onActivated: dj.flag("flagged with Ctrl+M") }
     Shortcut { sequence: "P"; enabled: root.musicKeys; onActivated: dj.previous() }
     Shortcut { sequence: "Right"; enabled: root.keys && !dj.mixing; onActivated: dj.seek(Math.min(dj.duration - 1, dj.position + 5)) }
     Shortcut { sequence: "Left"; enabled: root.keys && !dj.mixing; onActivated: dj.seek(Math.max(0, dj.position - 5)) }
