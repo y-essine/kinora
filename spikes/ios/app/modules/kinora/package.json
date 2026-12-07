@@ -1,0 +1,7 @@
+{
+  "name": "kinora",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.ts",
+  "description": "Kinora's DJ engine (Rust + libmpv) for the app: commands, state, search, lock-screen controls"
+}
