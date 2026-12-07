@@ -1,9 +1,12 @@
 //! [`super::api::Decoder`] on libmpv: a short-lived player of its own for each
 //! stretch, writing to memory as fast as it can decode.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_uint};
+use std::ffi::{CStr, CString};
+#[cfg(target_os = "linux")]
+use std::ffi::{c_char, c_int, c_uint};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
@@ -11,10 +14,12 @@ use std::time::{Duration, Instant};
 use super::api::{Decoder, Pcm};
 use super::mpv_deck::{LAVF_OPTIONS, Mpv, error_text, ffi, log_text, volume_for};
 
+#[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
 }
 
+#[cfg(target_os = "linux")]
 const MFD_CLOEXEC: c_uint = 1;
 
 /// See the module's documentation. Any number may run at once.
@@ -48,9 +53,26 @@ impl Decoder for MpvDecoder {
     }
 }
 
-/// The file the audio goes to: in memory, so there is nothing to clean up on
-/// disk whatever happens, and it is gone with its last descriptor.
-fn memory_file() -> Result<File, String> {
+/// The file the audio goes to, and the path libmpv writes it by.
+struct Scratch {
+    file: File,
+    target: String,
+    /// A file on disk to remove afterwards (where there are no memory files).
+    #[cfg(not(target_os = "linux"))]
+    path: std::path::PathBuf,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// On Linux in memory, so there is nothing to clean up on disk whatever
+/// happens, and it is gone with its last descriptor.
+#[cfg(target_os = "linux")]
+fn memory_file() -> Result<Scratch, String> {
     // SAFETY: a valid name and flags; the result is checked.
     let fd = unsafe { memfd_create(c"kinora-decode".as_ptr(), MFD_CLOEXEC) };
     if fd < 0 {
@@ -60,7 +82,27 @@ fn memory_file() -> Result<File, String> {
         ));
     }
     // SAFETY: a new descriptor that nothing else owns.
-    Ok(unsafe { File::from_raw_fd(fd) })
+    let file = unsafe { File::from_raw_fd(fd) };
+    let target = format!("/proc/self/fd/{}", file.as_raw_fd());
+    Ok(Scratch { file, target })
+}
+
+/// Elsewhere (iOS) a file in the temporary folder, removed when done.
+#[cfg(not(target_os = "linux"))]
+fn memory_file() -> Result<Scratch, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("kinora-decode-{}-{n}.raw", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .map_err(|e| format!("no scratch file: {e}"))?;
+    let target = path.to_string_lossy().into_owned();
+    Ok(Scratch { file, target, path })
 }
 
 fn layout(channels: usize) -> String {
@@ -142,8 +184,8 @@ fn stream(
     }
     let deadline = Instant::now() + timeout;
     let uri = CString::new(uri).map_err(|_| "invalid uri".to_string())?;
-    let memory = memory_file()?;
-    let target = format!("/proc/self/fd/{}", memory.as_raw_fd());
+    let scratch = memory_file()?;
+    let (memory, target) = (&scratch.file, scratch.target.clone());
     let mpv = player(&uri, &target, rate, channels, 0.0, None, None)?;
     let status = mpv.command(&[c"loadfile", &uri]);
     if status < 0 {
@@ -240,8 +282,9 @@ fn render(
     }
     let deadline = Instant::now() + timeout;
     let uri = CString::new(uri).map_err(|_| "invalid uri".to_string())?;
-    let mut memory = memory_file()?;
-    let target = format!("/proc/self/fd/{}", memory.as_raw_fd());
+    let mut scratch = memory_file()?;
+    let target = scratch.target.clone();
+    let memory = &mut scratch.file;
     let mpv = player(&uri, &target, rate, channels, start, Some(start + seconds), gain)?;
     let status = mpv.command(&[c"loadfile", &uri]);
     if status < 0 {

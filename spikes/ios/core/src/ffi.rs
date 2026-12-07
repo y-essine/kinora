@@ -1,0 +1,318 @@
+//! The C API the app's Swift module calls. Everything crosses as JSON text:
+//! strings returned here are freed with [`kinora_free`].
+//!
+//! - `kinora_start(home, listener)`: starts the DJ once; `listener` is called
+//!   (from the DJ thread) whenever there is something new to show.
+//! - `kinora_command(json)`: `{"cmd": "toggle"}`, see [`Wire`].
+//! - `kinora_snapshot()`: the engine's newest state ([`Snapshot`]).
+//! - `kinora_search(query)`: blocks; `{"tracks": [...], ...}` or `{"error": "..."}`.
+
+use std::ffi::{CStr, CString, c_char};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use kinora_core::dj::{Artist, DjSeed, Track, TrackKind};
+use serde::Deserialize;
+
+use crate::engine::api::{Command, DjDriver, Energy, Phase, Snapshot, Transition};
+use crate::engine::decode::MpvDecoder;
+use crate::engine::dj::DjEngine;
+use crate::engine::mpv_deck::MpvDeck;
+use crate::library::{Backend, CoreBackend, Item};
+use crate::services::CoreServices;
+use crate::settings::{Saver, Settings};
+
+const TICK: Duration = Duration::from_millis(20);
+const IDLE_TICK: Duration = Duration::from_millis(250);
+/// How often progress alone is told to the app.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+const START_VOLUME: f64 = 0.5;
+const START_FADE_BARS: u32 = 8;
+
+struct App {
+    commands: Mutex<Sender<Command>>,
+    latest: Arc<Mutex<Snapshot>>,
+    library: CoreBackend,
+    saver: Saver,
+}
+
+static APP: OnceLock<App> = OnceLock::new();
+
+/// One command from the app.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "camelCase")]
+enum Wire {
+    /// A session from a video id, a playlist id or a link.
+    Start { seed: String },
+    Play,
+    Pause,
+    Toggle,
+    Next,
+    Previous,
+    Seek { seconds: f64 },
+    Volume { level: f64 },
+    FadeBars { bars: u32 },
+    MatchBeats { on: bool },
+    Transition { transition: Transition },
+    Energy { energy: Energy },
+    /// Crossfades into this track now.
+    PlayNow { item: Item },
+    PlayNext { item: Item },
+    Enqueue { item: Item },
+    Remove { id: String },
+    MoveTo { id: String, index: usize },
+    Flag { note: String },
+}
+
+fn track_of(item: Item) -> Track {
+    Track {
+        id: item.iid,
+        title: item.title,
+        artists: (!item.subtitle.is_empty())
+            .then(|| Artist { name: item.subtitle.split(" • ").next().unwrap_or_default().to_owned(), channel_id: None })
+            .into_iter()
+            .collect(),
+        album: None,
+        duration: (item.seconds.is_finite() && item.seconds > 0.0).then(|| Duration::from_secs_f64(item.seconds)),
+        thumbnail: item.cover.parse().ok(),
+        year: None,
+        kind: TrackKind::Video,
+    }
+}
+
+fn seed_of(text: &str) -> Option<DjSeed> {
+    let text = text.trim();
+    let is_id = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if text.len() == 11 && text.chars().all(is_id) {
+        return Some(DjSeed::Video(text.to_owned()));
+    }
+    if let Some((_, rest)) = text.split_once("list=") {
+        return DjSeed::playlist(rest.split(['&', '#']).next().unwrap_or(""), None);
+    }
+    if let Some((_, rest)) = text.split_once("v=").or_else(|| text.split_once("youtu.be/")) {
+        let id: String = rest.chars().take_while(|&c| is_id(c)).collect();
+        return (id.len() == 11).then_some(DjSeed::Video(id));
+    }
+    DjSeed::playlist(text, None)
+}
+
+fn commands_of(wire: Wire) -> Vec<Command> {
+    match wire {
+        Wire::Start { seed } => seed_of(&seed).map(Command::Start).into_iter().collect(),
+        Wire::Play => vec![Command::Play],
+        Wire::Pause => vec![Command::Pause],
+        Wire::Toggle => vec![Command::TogglePlay],
+        Wire::Next => vec![Command::Next],
+        Wire::Previous => vec![Command::Previous],
+        Wire::Seek { seconds } => vec![Command::Seek(seconds)],
+        Wire::Volume { level } => vec![Command::SetMaster(level.clamp(0.0, 1.0))],
+        Wire::FadeBars { bars } => vec![Command::SetFadeBars(bars)],
+        Wire::MatchBeats { on } => vec![Command::SetMatchBeats(on)],
+        Wire::Transition { transition } => vec![Command::SetTransition(transition)],
+        Wire::Energy { energy } => vec![Command::SetEnergy(energy)],
+        Wire::PlayNow { item } => vec![Command::PlayNextTrack(track_of(item)), Command::Next],
+        Wire::PlayNext { item } => vec![Command::PlayNextTrack(track_of(item))],
+        Wire::Enqueue { item } => vec![Command::Enqueue(track_of(item))],
+        Wire::Remove { id } => vec![Command::Remove(id)],
+        Wire::MoveTo { id, index } => vec![Command::MoveTo(id, index)],
+        Wire::Flag { note } => vec![Command::Flag(note)],
+    }
+}
+
+/// Points the XDG folders the shared code uses into the app's sandbox
+/// (`$HOME/Library/...`); the container's top level is not writable.
+fn use_sandbox(home: &str) {
+    let library = PathBuf::from(home).join("Library");
+    let support = library.join("Application Support");
+    for (name, dir) in [
+        ("XDG_CACHE_HOME", library.join("Caches")),
+        ("XDG_CONFIG_HOME", support.join("config")),
+        ("XDG_STATE_HOME", support.join("state")),
+    ] {
+        let _ = std::fs::create_dir_all(&dir);
+        // SAFETY: called once, before any thread of ours reads the environment.
+        unsafe { std::env::set_var(name, dir) };
+    }
+}
+
+fn cache_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("kinora")
+}
+
+type Listener = extern "C" fn();
+
+fn start(home: &str, listener: Option<Listener>) -> Result<App, String> {
+    use_sandbox(home);
+    let services = CoreServices::new(cache_dir(), crate::account::Account::shared(), Arc::new(MpvDecoder))?;
+    let mut engine = DjEngine::new(MpvDeck::new()?, MpvDeck::new()?, Arc::new(services));
+    let path = crate::settings::default_path();
+    let saved = Settings::load(&path);
+    engine.command(Command::SetMaster(saved.volume.unwrap_or(START_VOLUME)));
+    engine.command(Command::SetFadeBars(saved.fade_bars.unwrap_or(START_FADE_BARS)));
+    engine.command(Command::SetMatchBeats(saved.match_beats.unwrap_or(true)));
+    if let Some(on) = saved.start_on_beat {
+        engine.command(Command::SetStartOnBeat(on));
+    }
+    if let Some(transition) = saved.transition {
+        engine.command(Command::SetTransition(transition));
+    }
+    if let Some(energy) = saved.energy {
+        engine.command(Command::SetEnergy(energy));
+    }
+    engine.command(Command::SetDevLog(saved.dev_log.unwrap_or_default()));
+    let saver = Saver::spawn(path, Settings::of(&engine.snapshot()));
+    let latest = Arc::new(Mutex::new(engine.snapshot()));
+    let commands = drive(Box::new(engine), Arc::clone(&latest), saver.clone(), listener);
+    let library = CoreBackend::new(cache_dir().join("library"), crate::account::Account::shared())?;
+    Ok(App { commands: Mutex::new(commands), latest, library, saver })
+}
+
+/// The DJ's thread: commands at once, a tick every 20 ms while playing, and
+/// the listener told of changes (progress at most ten times a second).
+fn drive(
+    mut driver: Box<dyn DjDriver>,
+    latest: Arc<Mutex<Snapshot>>,
+    saver: Saver,
+    listener: Option<Listener>,
+) -> Sender<Command> {
+    let (commands, inbox) = mpsc::channel::<Command>();
+    std::thread::Builder::new()
+        .name("kq-dj".into())
+        .spawn(move || {
+            let mut due = Instant::now();
+            let mut told = Instant::now();
+            let mut behind = false;
+            let mut kept = Settings::of(&latest.lock().unwrap_or_else(|e| e.into_inner()));
+            loop {
+                let mut changed = false;
+                match inbox.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                    Ok(command) => {
+                        driver.command(command);
+                        changed = true;
+                        due = Instant::now();
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+                let now = Instant::now();
+                if now >= due {
+                    driver.tick();
+                }
+                let snapshot = driver.snapshot();
+                let busy = !matches!(snapshot.phase, Phase::Idle | Phase::Paused | Phase::Error);
+                if now >= due {
+                    due = now + if busy { TICK } else { IDLE_TICK };
+                }
+                let settings = Settings::of(&snapshot);
+                {
+                    let mut shared = latest.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut old = std::mem::replace(&mut *shared, snapshot);
+                    behind |= old.position != shared.position || old.mix != shared.mix || old.beat != shared.beat;
+                    (old.position, old.mix, old.beat) = (shared.position, shared.mix, shared.beat);
+                    changed |= old != *shared;
+                }
+                if settings != kept {
+                    kept = settings;
+                    saver.offer(settings);
+                }
+                if changed || (behind && now.duration_since(told) >= PROGRESS_EVERY) {
+                    told = now;
+                    behind = false;
+                    if let Some(listener) = listener {
+                        listener();
+                    }
+                }
+            }
+        })
+        .expect("the DJ thread starts");
+    commands
+}
+
+fn text_of(ptr: *const c_char) -> Option<String> {
+    // SAFETY: the caller passes a NUL-terminated string or null.
+    (!ptr.is_null()).then(|| unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
+}
+
+fn give(text: String) -> *mut c_char {
+    CString::new(text.replace('\0', "")).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+}
+
+fn error_json(error: &str) -> *mut c_char {
+    give(serde_json::json!({ "error": error }).to_string())
+}
+
+/// Starts the DJ (once). Returns null, or an error message to free.
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_start(home: *const c_char, listener: Option<Listener>) -> *mut c_char {
+    if APP.get().is_some() {
+        return std::ptr::null_mut();
+    }
+    let Some(home) = text_of(home) else { return give("no home folder".into()) };
+    match start(&home, listener) {
+        Ok(app) => {
+            let _ = APP.set(app);
+            std::ptr::null_mut()
+        }
+        Err(e) => give(e),
+    }
+}
+
+/// Applies one command (JSON). Returns null, or an error message to free.
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_command(json: *const c_char) -> *mut c_char {
+    let Some(app) = APP.get() else { return give("not started".into()) };
+    let Some(json) = text_of(json) else { return give("no command".into()) };
+    let wire: Wire = match serde_json::from_str(&json) {
+        Ok(wire) => wire,
+        Err(e) => return give(format!("bad command {json}: {e}")),
+    };
+    let commands = commands_of(wire);
+    if commands.is_empty() {
+        return give(format!("nothing to play in {json}"));
+    }
+    let sender = app.commands.lock().unwrap_or_else(|e| e.into_inner());
+    for command in commands {
+        if sender.send(command).is_err() {
+            return give("the DJ stopped".into());
+        }
+    }
+    std::ptr::null_mut()
+}
+
+/// The engine's newest state as JSON (free it).
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_snapshot() -> *mut c_char {
+    let Some(app) = APP.get() else { return error_json("not started") };
+    let latest = app.latest.lock().unwrap_or_else(|e| e.into_inner());
+    serde_json::to_string(&*latest).map(give).unwrap_or_else(|e| error_json(&e.to_string()))
+}
+
+/// Searches YouTube (blocks: call it off the main thread). JSON (free it).
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_search(query: *const c_char) -> *mut c_char {
+    let Some(app) = APP.get() else { return error_json("not started") };
+    let Some(query) = text_of(query) else { return error_json("no query") };
+    match app.library.search(&query) {
+        Ok(found) => serde_json::to_string(&found).map(give).unwrap_or_else(|e| error_json(&e.to_string())),
+        Err(e) => error_json(&e),
+    }
+}
+
+/// Saves any setting still waiting; call when the app goes to the background.
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_flush() {
+    if let Some(app) = APP.get() {
+        app.saver.flush();
+    }
+}
+
+/// Frees a string this library returned.
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_free(text: *mut c_char) {
+    if !text.is_null() {
+        // SAFETY: made by CString::into_raw here, freed once.
+        drop(unsafe { CString::from_raw(text) });
+    }
+}

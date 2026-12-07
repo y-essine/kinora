@@ -1,0 +1,29 @@
+[package]
+name = "kinora-ios-core"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+kinora-core = { path = "../../../crates/kinora-core" }
+kstream = { path = "../../../crates/kstream" }
+tokio = { version = "1.48", features = ["rt-multi-thread", "fs", "sync", "time", "process", "io-util"] }
+reqwest = { version = "0.12.26", features = ["gzip"] }
+url = "2.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+realfft = "3.5"
+rten = { version = "0.24", default-features = false, features = ["onnx_format"] }
+rten-tensor = "0.24"
+
+[profile.release]
+debug = "line-tables-only"
+
+# rustypipe runs YouTube's player JS in QuickJS, which ships no iOS bindings.
+[target.'cfg(target_os = "ios")'.dependencies]
+rquickjs-sys = { version = "0.9", features = ["bindgen"] }
