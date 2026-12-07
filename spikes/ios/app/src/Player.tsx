@@ -23,20 +23,23 @@ export function Player({ snap, visible, onClose }: { snap: Snapshot | null; visi
   return (
     <Modal visible={visible && !!track} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
       {snap && track ? (
-        <ScrollView style={styles.root} contentContainerStyle={{ paddingBottom: insets.bottom + 32 }}>
-          <Pressable onPress={onClose} hitSlop={16} style={styles.grabber}>
-            <View style={styles.grabberBar} />
-          </Pressable>
-          <View style={styles.views}>
-            <Segments
-              options={[
-                { value: 'player', label: 'Player' },
-                { value: 'decks', label: 'Decks' },
-              ]}
-              value={view}
-              onPick={setView}
-            />
+        <View style={styles.root}>
+          <View style={styles.header}>
+            <Pressable onPress={onClose} hitSlop={16} style={styles.grabber}>
+              <View style={styles.grabberBar} />
+            </Pressable>
+            <View style={styles.views}>
+              <Segments
+                options={[
+                  { value: 'player', label: 'Player' },
+                  { value: 'decks', label: 'Decks' },
+                ]}
+                value={view}
+                onPick={setView}
+              />
+            </View>
           </View>
+        <ScrollView style={styles.root} contentContainerStyle={{ paddingBottom: insets.bottom + 32 }}>
           {view === 'decks' ? (
             <>
               <Decks />
@@ -80,6 +83,7 @@ export function Player({ snap, visible, onClose }: { snap: Snapshot | null; visi
           </>
           )}
         </ScrollView>
+        </View>
       ) : null}
     </Modal>
   );
@@ -253,7 +257,8 @@ function Queue({ snap }: { snap: Snapshot }) {
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: color.bg },
   grabber: { alignItems: 'center', paddingVertical: 10 },
-  views: { marginHorizontal: 60, marginBottom: 4 },
+  header: { paddingBottom: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: color.line, backgroundColor: color.bg },
+  views: { marginHorizontal: 60 },
   grabberBar: { width: 40, height: 5, borderRadius: 3, backgroundColor: color.line },
   cover: { alignSelf: 'center', width: '82%', aspectRatio: 1, borderRadius: 16, marginTop: 12, backgroundColor: color.raised },
   title: { color: color.text, fontSize: 22, fontWeight: '700', marginTop: 24, marginHorizontal: 24 },

@@ -7,7 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PORT=${PORT:-8091}
-APP=ios/build/xcbuild/Build/Products/Debug-iphoneos/Kinora.app
+CONFIG=${CONFIG:-Debug}
+APP=ios/build/xcbuild/Build/Products/$CONFIG-iphoneos/Kinora.app
 XTOOL=${XTOOL:-$HOME/.local/bin/xtool}
 
 [ -d "$APP" ] || { echo "No build at $APP; build first (spikes/ios/README.md)"; exit 1; }

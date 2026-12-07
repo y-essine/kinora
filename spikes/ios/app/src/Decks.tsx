@@ -202,8 +202,9 @@ function wavePaths(wave: Waveform | undefined, pps: number): { air: SkPath; body
     }
     if (n === 0) continue;
     const peak = (amp / 255) * half;
-    const hBody = peak * Math.max(mi, low) / n / 255;
-    const hKick = (peak * low) / n / 255;
+    // (Bands are curved so loud bass reads as the kick, not as the whole song.)
+    const hBody = peak * Math.pow(Math.max(mi, low * 0.6) / n / 255, 1.6);
+    const hKick = peak * Math.pow(low / n / 255, 2.4);
     const x = c;
     air.addRect({ x, y: mid - peak, width: 1, height: peak * 2 });
     if (hBody > 0.5) body.addRect({ x, y: mid - hBody, width: 1, height: hBody * 2 });
