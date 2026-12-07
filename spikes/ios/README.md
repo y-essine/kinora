@@ -13,6 +13,6 @@ Build:
     scripts/build-ffmpeg.sh && scripts/build-core.sh
     cd app && npm install && CI=1 npx expo prebuild -p ios --no-install && (cd ios && pod install)
     cd ios && ~/Projects/omarchy-apple-dev/tools/xcbuild.py -workspace Kinora.xcworkspace -scheme Kinora \
-      -configuration Debug -sdk iphoneos -jobs 8
+      -configuration Release -sdk iphoneos -derivedDataPath build -jobs 8
     npx expo start --lan --port 8091 &   # Metro
-    scripts/ios-install.sh
+    CONFIG=Release VARIANT=dev scripts/ios-install.sh   # as Kinora Dev; VARIANT=main replaces Kinora

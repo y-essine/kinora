@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 
 PORT=${PORT:-8091}
 CONFIG=${CONFIG:-Debug}
-APP=${APP:-ios/build/xcbuild/Build/Products/$CONFIG-iphoneos/Kinora.app}
+APP=${APP:-ios/build/Build/Products/$CONFIG-iphoneos/Kinora.app}
 XTOOL=${XTOOL:-$HOME/.local/bin/xtool}
 
 [ -d "$APP" ] || { echo "No build at $APP; build first (spikes/ios/README.md)"; exit 1; }
