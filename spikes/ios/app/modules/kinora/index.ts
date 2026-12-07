@@ -68,11 +68,51 @@ export type Command =
   | { cmd: 'moveTo'; id: string; index: number }
   | { cmd: 'flag'; note: string };
 
+export type BeatGrid = { bpm: number; anchor: number; confidence: number };
+export type Section = { start: number; end: number; kind: string };
+export type DeckRole = 'idle' | 'live' | 'outgoing' | 'incoming' | 'next' | string;
+
+export type Deck = {
+  track: TrackView | null;
+  role: DeckRole;
+  state: string;
+  ready: boolean;
+  position: number;
+  duration: number | null;
+  rate: number;
+  gain: number;
+  grid: BeatGrid | null;
+  grid_from: string;
+  beats_pending: boolean;
+  entry: { start: number } | null;
+  start: number;
+  fade: [number, number] | null;
+  wave: 'waiting' | 'decoding' | 'whole' | 'metered' | 'no-stream' | 'too-long' | 'failed';
+  wave_seconds: number;
+  analysis: {
+    bpm: number;
+    downbeat: number;
+    bars_sure: boolean;
+    phrase_bars: number;
+    sections: Section[];
+    drop: number | null;
+    outro: number | null;
+  } | null;
+};
+
+export type Decks = { phase: Phase; mix: number; beat: BeatView; fader: number | null; decks: Deck[] };
+
+/** Four bytes a bin (peak, low, mid, high; peak 0 = not known yet), `perSecond` bins a second. */
+export type Waveform = { id: string; bins: Uint8Array; count: number; whole: boolean; perSecond: number };
+
 type Native = {
   startError(): string | null;
   command(json: string): string | null;
   snapshot(): string;
   search(query: string): Promise<string>;
+  watchDecks(on: boolean): void;
+  decks(): string;
+  waveform(id: string): Promise<string>;
   addListener(event: 'onChange', cb: (e: { json: string }) => void): { remove(): void };
 };
 
@@ -109,4 +149,23 @@ export function onChange(cb: (snapshot: Snapshot) => void): () => void {
     } catch {}
   });
   return () => sub.remove();
+}
+
+export function watchDecks(on: boolean) {
+  native?.watchDecks(on);
+}
+
+export function decks(): Decks | null {
+  if (!native) return null;
+  const parsed = JSON.parse(native.decks());
+  return parsed && Array.isArray(parsed.decks) ? (parsed as Decks) : null;
+}
+
+export async function waveform(id: string): Promise<Waveform | null> {
+  if (!native) return null;
+  const raw = JSON.parse(await native.waveform(id)) as { id: string; bins: string; count: number; whole: boolean; per_second: number };
+  const text = raw.bins ? atob(raw.bins) : '';
+  const bins = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) bins[i] = text.charCodeAt(i);
+  return { id: raw.id, bins, count: raw.count, whole: raw.whole, perSecond: raw.per_second };
 }

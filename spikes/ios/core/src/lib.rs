@@ -45,4 +45,5 @@ mod dj_bridge {
     }
 }
 
+mod decks;
 mod ffi;

@@ -696,6 +696,13 @@ impl Waveforms {
         peaks.pieces.get(piece)?.grid.filter(BeatGrid::is_usable)
     }
 
+    /// The bins of a track as far as they are known (unknown ones are not
+    /// `known`), and whether that is all of it.
+    pub fn bins(&self, id: &str) -> Option<(Vec<Bin>, bool)> {
+        let state = self.state();
+        state.tracks.get(id).map(|peaks| (peaks.bins.clone(), peaks.whole))
+    }
+
     /// All the bins of a track whose waveform is whole.
     pub fn whole_bins(&self, id: &str) -> Option<Vec<Bin>> {
         let state = self.state();

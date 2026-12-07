@@ -146,6 +146,7 @@ type Listener = extern "C" fn();
 fn start(home: &str, listener: Option<Listener>) -> Result<App, String> {
     use_sandbox(home);
     let services = CoreServices::new(cache_dir(), crate::account::Account::shared(), Arc::new(MpvDecoder))?;
+    crate::decks::install(services.streams());
     let mut engine = DjEngine::new(MpvDeck::new()?, MpvDeck::new()?, Arc::new(services));
     let path = crate::settings::default_path();
     let saved = Settings::load(&path);
@@ -315,4 +316,25 @@ pub extern "C" fn kinora_free(text: *mut c_char) {
         // SAFETY: made by CString::into_raw here, freed once.
         drop(unsafe { CString::from_raw(text) });
     }
+}
+
+/// The Decks view opened (`true`) or closed.
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_decks_watch(on: bool) {
+    crate::decks::watch(on);
+}
+
+/// Both decks now, with their tracks' analyses (JSON; free it).
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_decks() -> *mut c_char {
+    let Some(app) = APP.get() else { return error_json("not started") };
+    let snapshot = app.latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    crate::decks::text_ptr(crate::decks::now(&snapshot))
+}
+
+/// A track's waveform so far (JSON; free it).
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_waveform(id: *const c_char) -> *mut c_char {
+    let Some(id) = text_of(id) else { return error_json("no id") };
+    crate::decks::text_ptr(crate::decks::waveform_of(&id))
 }

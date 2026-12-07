@@ -12,6 +12,12 @@ private func kinora_command(_ json: UnsafePointer<CChar>) -> UnsafeMutablePointe
 private func kinora_snapshot() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("kinora_search")
 private func kinora_search(_ query: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("kinora_decks_watch")
+private func kinora_decks_watch(_ on: Bool)
+@_silgen_name("kinora_decks")
+private func kinora_decks() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("kinora_waveform")
+private func kinora_waveform(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("kinora_flush")
 private func kinora_flush()
 @_silgen_name("kinora_free")
@@ -91,6 +97,17 @@ public final class KinoraModule: Module {
     Function("snapshot") { () -> String in
       take(kinora_snapshot()) ?? "{}"
     }
+
+    /// The Decks view is shown, or not: while it is, decks and waveforms are kept up to date.
+    Function("watchDecks") { (on: Bool) in kinora_decks_watch(on) }
+
+    /// Both decks now, with their tracks' analyses, as JSON.
+    Function("decks") { () -> String in take(kinora_decks()) ?? "{}" }
+
+    /// A track's waveform so far, as JSON (base64 bins).
+    AsyncFunction("waveform") { (id: String) -> String in
+      id.withCString { take(kinora_waveform($0)) } ?? "{}"
+    }.runOnQueue(DispatchQueue.global(qos: .userInitiated))
 
     /// YouTube search; JSON `{tracks, lists, corrected}` or `{error}`.
     AsyncFunction("search") { (query: String) -> String in

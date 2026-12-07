@@ -1,6 +1,7 @@
 import * as Haptics from 'expo-haptics';
 import { Image } from 'expo-image';
 import { useState } from 'react';
+import { Decks } from './Decks';
 import { Modal, Pressable, ScrollView, StyleSheet, Switch, Text, View, type LayoutChangeEvent } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Kinora from '../modules/kinora';
@@ -18,6 +19,7 @@ function send(command: Command) {
 export function Player({ snap, visible, onClose }: { snap: Snapshot | null; visible: boolean; onClose: () => void }) {
   const insets = useSafeAreaInsets();
   const track = snap?.current;
+  const [view, setView] = useState<'player' | 'decks'>('player');
   return (
     <Modal visible={visible && !!track} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
       {snap && track ? (
@@ -25,6 +27,33 @@ export function Player({ snap, visible, onClose }: { snap: Snapshot | null; visi
           <Pressable onPress={onClose} hitSlop={16} style={styles.grabber}>
             <View style={styles.grabberBar} />
           </Pressable>
+          <View style={styles.views}>
+            <Segments
+              options={[
+                { value: 'player', label: 'Player' },
+                { value: 'decks', label: 'Decks' },
+              ]}
+              value={view}
+              onPick={setView}
+            />
+          </View>
+          {view === 'decks' ? (
+            <>
+              <Decks />
+              <View style={[styles.controls, { marginTop: 20 }]}>
+                <Pressable hitSlop={12} disabled={!snap.can_go_back} onPress={() => send({ cmd: 'previous' })}>
+                  <Icon name="backward.fill" size={30} tint={snap.can_go_back ? color.text : color.faint} />
+                </Pressable>
+                <Pressable hitSlop={12} style={styles.play} onPress={() => send({ cmd: 'toggle' })}>
+                  <Icon name={playing(snap) ? 'pause.fill' : 'play.fill'} size={30} tint={color.bg} />
+                </Pressable>
+                <Pressable hitSlop={12} onPress={() => send({ cmd: 'next' })}>
+                  <Icon name="forward.fill" size={30} />
+                </Pressable>
+              </View>
+            </>
+          ) : (
+          <>
           <Image source={track.cover} style={styles.cover} contentFit="cover" transition={150} />
           <Text style={styles.title} numberOfLines={2}>
             {track.title}
@@ -48,6 +77,8 @@ export function Player({ snap, visible, onClose }: { snap: Snapshot | null; visi
           {snap.error ? <Text style={styles.error}>{snap.error}</Text> : null}
           <Settings snap={snap} />
           <Queue snap={snap} />
+          </>
+          )}
         </ScrollView>
       ) : null}
     </Modal>
@@ -222,6 +253,7 @@ function Queue({ snap }: { snap: Snapshot }) {
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: color.bg },
   grabber: { alignItems: 'center', paddingVertical: 10 },
+  views: { marginHorizontal: 60, marginBottom: 4 },
   grabberBar: { width: 40, height: 5, borderRadius: 3, backgroundColor: color.line },
   cover: { alignSelf: 'center', width: '82%', aspectRatio: 1, borderRadius: 16, marginTop: 12, backgroundColor: color.raised },
   title: { color: color.text, fontSize: 22, fontWeight: '700', marginTop: 24, marginHorizontal: 24 },
