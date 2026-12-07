@@ -4,7 +4,7 @@
   "main": "index.ts",
   "private": true,
   "scripts": {
-    "start": "expo start --lan --port 8090",
+    "start": "expo start --lan --port 8091",
     "postinstall": "node scripts/patch-expo-scan-timeout.js"
   },
   "dependencies": {

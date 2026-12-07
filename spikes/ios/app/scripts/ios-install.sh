@@ -2,11 +2,11 @@
 # Sign and install the Debug build on the USB-connected iPhone, pointed at Metro on this machine.
 #   scripts/ios-install.sh            # auto-detect the laptop's IP on the iPhone's network
 #   scripts/ios-install.sh 10.0.0.5   # or give the host explicitly
-# Metro must run on $PORT:  npx expo start --lan --port 8090
+# Metro must run on $PORT:  npx expo start --lan --port 8091
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-PORT=${PORT:-8090}
+PORT=${PORT:-8091}
 APP=ios/build/xcbuild/Build/Products/Debug-iphoneos/Kinora.app
 XTOOL=${XTOOL:-$HOME/.local/bin/xtool}
 
