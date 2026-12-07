@@ -727,6 +727,11 @@ impl MpvDeck {
             // (Measuring: the decks into a sink of their own, never heard.)
             mpv.option("audio-device", &device)?;
         }
+        // On iOS mpv's audio unit asks for a session mixed with other apps' sound unless it is
+        // exclusive, and a mixed session is never the "now playing" app: no lock screen, no
+        // Control Center, no headphone buttons.
+        #[cfg(target_os = "ios")]
+        mpv.option("audio-exclusive", "yes")?;
         mpv.initialize()?;
 
         let inner = Arc::new(Inner {
