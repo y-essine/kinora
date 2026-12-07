@@ -72,20 +72,23 @@ export function Decks() {
   );
 }
 
-/** Fetches each deck's waveform until it is whole. */
+/** Fetches each deck's waveform: once it grew by a few seconds, and when it is whole. */
 function useWaveforms(now: DecksNow | null): Record<string, Waveform> {
   const [waves, setWaves] = useState<Record<string, Waveform>>({});
   const busy = useRef<Record<string, boolean>>({});
-  const asked = useRef<Record<string, number>>({});
-  const ids = (now?.decks ?? []).map((d) => d.track?.id).filter((id): id is string => !!id);
-  const key = ids.join('|');
+  const got = useRef<Record<string, { at: number; seconds: number; whole: boolean }>>({});
+  const decks = now?.decks ?? [];
   useEffect(() => {
-    for (const id of ids) {
-      const have = waves[id];
-      const last = asked.current[id] ?? 0;
-      if (busy.current[id] || (have && have.whole) || Date.now() - last < 1500) continue;
+    const ids = decks.map((d) => d.track?.id).filter((id): id is string => !!id);
+    for (const deck of decks) {
+      const id = deck.track?.id;
+      if (!id || busy.current[id] || deck.wave_seconds <= 0) continue;
+      const had = got.current[id];
+      const whole = deck.wave === 'whole';
+      const due = !had || (whole && !had.whole) || (deck.wave_seconds - had.seconds >= 6 && Date.now() - had.at >= 3000);
+      if (!due) continue;
       busy.current[id] = true;
-      asked.current[id] = Date.now();
+      got.current[id] = { at: Date.now(), seconds: deck.wave_seconds, whole };
       Kinora.waveform(id).then((wave) => {
         busy.current[id] = false;
         if (wave && wave.count > 0) setWaves((w) => ({ ...w, [id]: wave }));
@@ -97,7 +100,7 @@ function useWaveforms(now: DecksNow | null): Record<string, Waveform> {
       if (keys.every((k) => ids.includes(k))) return w;
       return Object.fromEntries(keys.filter((k) => ids.includes(k)).map((k) => [k, w[k]]));
     });
-  }, [key, now]);
+  }, [now]);
   return waves;
 }
 
@@ -176,41 +179,53 @@ function Mix({ now }: { now: DecksNow }) {
   );
 }
 
-/** The waveform as columns of `1 / pps` seconds each, the three bands stacked from the middle. */
-function wavePaths(wave: Waveform | undefined, pps: number): { air: SkPath; body: SkPath; kick: SkPath } {
-  const air = Skia.PathBuilder.Make();
-  const body = Skia.PathBuilder.Make();
-  const kick = Skia.PathBuilder.Make();
-  const done = () => ({ air: air.build(), body: body.build(), kick: kick.build() });
-  if (!wave) return done();
+/** Seconds of waveform in one drawn piece: only the pieces on screen are drawn. */
+const CHUNK = 8;
+
+type Piece = { air: SkPath; body: SkPath; kick: SkPath };
+
+/**
+ * The waveform as columns of `1 / pps` seconds each, the three bands stacked from the middle, in
+ * pieces of CHUNK seconds. Each piece is built as one SVG path string: one call into Skia per band
+ * and piece, not one per column.
+ */
+function wavePieces(wave: Waveform | undefined, pps: number): Piece[] {
+  if (!wave) return [];
   const perColumn = wave.perSecond / pps;
   const columns = Math.floor(wave.count / perColumn);
+  const perPiece = Math.round(CHUNK * pps);
   const mid = LANE / 2;
   const half = LANE / 2 - 2;
   const b = wave.bins;
-  for (let c = 0; c < columns; c++) {
-    const from = Math.floor(c * perColumn);
-    const to = Math.max(from + 1, Math.floor((c + 1) * perColumn));
-    let amp = 0, low = 0, mi = 0, n = 0;
-    for (let i = from; i < to; i++) {
-      const a = b[i * 4];
-      if (a === 0) continue;
-      amp = Math.max(amp, a);
-      low += b[i * 4 + 1];
-      mi += b[i * 4 + 2];
-      n++;
+  const pieces: Piece[] = [];
+  const rect = (x: number, h: number) => `M${x} ${(mid - h).toFixed(1)}h1v${(h * 2).toFixed(1)}h-1Z`;
+  for (let p0 = 0; p0 < columns; p0 += perPiece) {
+    let air = '', body = '', kick = '';
+    for (let c = p0; c < Math.min(columns, p0 + perPiece); c++) {
+      const from = Math.floor(c * perColumn);
+      const to = Math.max(from + 1, Math.floor((c + 1) * perColumn));
+      let amp = 0, low = 0, mi = 0, n = 0;
+      for (let i = from; i < to; i++) {
+        const a = b[i * 4];
+        if (a === 0) continue;
+        if (a > amp) amp = a;
+        low += b[i * 4 + 1];
+        mi += b[i * 4 + 2];
+        n++;
+      }
+      if (n === 0) continue;
+      const peak = (amp / 255) * half;
+      // (Bands are curved so loud bass reads as the kick, not as the whole song.)
+      const hBody = peak * Math.pow(Math.max(mi, low * 0.6) / n / 255, 1.6);
+      const hKick = peak * Math.pow(low / n / 255, 2.4);
+      air += rect(c, peak);
+      if (hBody > 0.5) body += rect(c, hBody);
+      if (hKick > 0.5) kick += rect(c, hKick);
     }
-    if (n === 0) continue;
-    const peak = (amp / 255) * half;
-    // (Bands are curved so loud bass reads as the kick, not as the whole song.)
-    const hBody = peak * Math.pow(Math.max(mi, low * 0.6) / n / 255, 1.6);
-    const hKick = peak * Math.pow(low / n / 255, 2.4);
-    const x = c;
-    air.addRect({ x, y: mid - peak, width: 1, height: peak * 2 });
-    if (hBody > 0.5) body.addRect({ x, y: mid - hBody, width: 1, height: hBody * 2 });
-    if (hKick > 0.5) kick.addRect({ x, y: mid - hKick, width: 1, height: hKick * 2 });
+    const make = (d: string) => (d ? Skia.Path.MakeFromSVGString(d) : null) ?? Skia.Path.Make();
+    pieces.push({ air: make(air), body: make(body), kick: make(kick) });
   }
-  return done();
+  return pieces;
 }
 
 /** Beat lines (faint) and bar lines (brighter), over the whole track. */
@@ -238,7 +253,11 @@ function Lane({ deck, wave, pps }: { deck: Deck; wave: Waveform | undefined; pps
   const { width: screen } = useWindowDimensions();
   const width = screen - 24;
   const playhead = width * PLAYHEAD;
-  const paths = useMemo(() => wavePaths(wave, pps), [wave, pps]);
+  const pieces = useMemo(() => wavePieces(wave, pps), [wave, pps]);
+  // Only the pieces on screen (and one either side, for the glide between readings).
+  const first = Math.max(0, Math.floor((deck.position - playhead / pps) / CHUNK) - 1);
+  const last = Math.floor((deck.position + (width - playhead) / pps) / CHUNK) + 1;
+  const shownPieces = pieces.slice(first, last + 1);
   const grid = useMemo(() => gridPaths(deck, pps), [deck.grid?.bpm, deck.grid?.anchor, deck.analysis?.downbeat, deck.duration, pps]);
 
   // The playhead glides between readings, at the deck's rate while it plays.
@@ -275,9 +294,13 @@ function Lane({ deck, wave, pps }: { deck: Deck; wave: Waveform | undefined; pps
         {fade ? <Rect x={fade[0] * pps} y={0} width={(fade[1] - fade[0]) * pps} height={LANE} color="rgba(245,165,36,0.10)" /> : null}
         <Path path={grid.beats} style="stroke" strokeWidth={1} color="rgba(255,255,255,0.07)" />
         <Path path={grid.bars} style="stroke" strokeWidth={1} color="rgba(255,255,255,0.22)" />
-        <Path path={paths.air} color={ink.air} opacity={heard ? 0.55 : 0.35} />
-        <Path path={paths.body} color={ink.body} opacity={heard ? 0.9 : 0.6} />
-        <Path path={paths.kick} color={ink.kick} opacity={heard ? 1 : 0.7} />
+        {shownPieces.map((piece, i) => (
+          <Group key={first + i}>
+            <Path path={piece.air} color={ink.air} opacity={heard ? 0.55 : 0.35} />
+            <Path path={piece.body} color={ink.body} opacity={heard ? 0.9 : 0.6} />
+            <Path path={piece.kick} color={ink.kick} opacity={heard ? 1 : 0.7} />
+          </Group>
+        ))}
         {sections.map((s, i) => (
           <Rect key={i} x={s.start * pps} y={LANE + 2} width={Math.max(1, (s.end - s.start) * pps - 1)} height={STRIP} color={ink.section[s.kind] ?? 'transparent'} />
         ))}
