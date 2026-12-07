@@ -40,7 +40,7 @@ impl Account {
         self.0.read().map(|c| c.clone()).unwrap_or_default()
     }
 
-    fn set(&self, command: &str) {
+    pub fn set(&self, command: &str) {
         if let Ok(mut config) = self.0.write() {
             *config = AccountConfig::new(command);
         }

@@ -21,7 +21,7 @@ Pod::Spec.new do |s|
   s.source         = { git: '' }
   s.static_framework = true
   s.dependency 'ExpoModulesCore'
-  s.frameworks     = 'AVFoundation', 'MediaPlayer', 'AudioToolbox', 'CoreAudio', 'CoreMedia', 'CoreVideo',
+  s.frameworks     = 'AVFoundation', 'MediaPlayer', 'WebKit', 'AudioToolbox', 'CoreAudio', 'CoreMedia', 'CoreVideo',
                      'VideoToolbox', 'Metal', 'QuartzCore', 'IOSurface', 'Security', 'SystemConfiguration',
                      'CoreText', 'CoreGraphics', 'IOKit', 'OpenGLES'
   s.source_files   = '**/*.swift'

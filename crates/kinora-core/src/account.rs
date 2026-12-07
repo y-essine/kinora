@@ -41,6 +41,16 @@ pub async fn cookies_file(command: &str) -> Result<Option<PathBuf>, Error> {
     if command.is_empty() {
         return Ok(None);
     }
+    // `file:<path>`: the cookies are already in a file (where no command can
+    // run, as on iOS, whose app writes them after signing in).
+    if let Some(path) = command.strip_prefix("file:") {
+        let path = PathBuf::from(path.trim());
+        return if path.exists() {
+            Ok(Some(path))
+        } else {
+            Err(format!("The account cookies file {} does not exist", path.display()).into())
+        };
+    }
 
     let mut cache = COOKIES.lock().await;
     if let Some((cmd, at, path)) = cache.as_ref() {

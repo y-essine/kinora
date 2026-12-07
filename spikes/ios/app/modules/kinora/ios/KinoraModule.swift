@@ -2,6 +2,7 @@ import AVFoundation
 import ExpoModulesCore
 import MediaPlayer
 import UIKit
+import WebKit
 
 // The Rust core's C API (spikes/ios/core/src/ffi.rs). Strings it returns are freed with kinora_free.
 @_silgen_name("kinora_start")
@@ -18,6 +19,24 @@ private func kinora_decks_watch(_ on: Bool)
 private func kinora_decks() -> UnsafeMutablePointer<CChar>?
 @_silgen_name("kinora_waveform")
 private func kinora_waveform(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("kinora_home")
+private func kinora_home(_ chip: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("kinora_home_more")
+private func kinora_home_more(_ token: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("kinora_playlists")
+private func kinora_playlists() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("kinora_album")
+private func kinora_album(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+@_silgen_name("kinora_cookies_path")
+private func kinora_cookies_path() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("kinora_set_signed_in")
+private func kinora_set_signed_in(_ on: Bool)
+@_silgen_name("kinora_signed_in")
+private func kinora_signed_in() -> Bool
+@_silgen_name("kinora_keep")
+private func kinora_keep(_ name: UnsafePointer<CChar>, _ text: UnsafePointer<CChar>)
+@_silgen_name("kinora_kept")
+private func kinora_kept(_ name: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("kinora_flush")
 private func kinora_flush()
 @_silgen_name("kinora_free")
@@ -59,6 +78,7 @@ public final class KinoraModule: Module {
   private var lastTrack = ""
   private var lastPosition = 0.0
   private var artworkFor = ""
+  private var sessionAt = Date.distantPast
   private var observers: [NSObjectProtocol] = []
 
   public func definition() -> ModuleDefinition {
@@ -108,6 +128,62 @@ public final class KinoraModule: Module {
     AsyncFunction("waveform") { (id: String) -> String in
       id.withCString { take(kinora_waveform($0)) } ?? "{}"
     }.runOnQueue(DispatchQueue.global(qos: .userInitiated))
+
+    /// The account's Home: a chip's feed (its token, or nil for the first). JSON.
+    AsyncFunction("home") { (chip: String?) -> String in
+      let out: String?
+      if let chip { out = chip.withCString { take(kinora_home($0)) } } else { out = take(kinora_home(nil)) }
+      return out ?? "{\"error\":\"no answer\"}"
+    }.runOnQueue(DispatchQueue.global(qos: .userInitiated))
+
+    AsyncFunction("homeMore") { (token: String) -> String in
+      token.withCString { take(kinora_home_more($0)) } ?? "{\"error\":\"no answer\"}"
+    }.runOnQueue(DispatchQueue.global(qos: .userInitiated))
+
+    AsyncFunction("playlists") { () -> String in
+      take(kinora_playlists()) ?? "{\"error\":\"no answer\"}"
+    }.runOnQueue(DispatchQueue.global(qos: .userInitiated))
+
+    AsyncFunction("album") { (id: String) -> String in
+      id.withCString { take(kinora_album($0)) } ?? "{\"error\":\"no answer\"}"
+    }.runOnQueue(DispatchQueue.global(qos: .userInitiated))
+
+    Function("signedIn") { () -> Bool in kinora_signed_in() }
+
+    /// Google's sign-in in a web view; true once signed in.
+    AsyncFunction("signIn") { (promise: Promise) in
+      guard let path = take(kinora_cookies_path()) else { return promise.resolve(false) }
+      DispatchQueue.main.async {
+        guard let top = self.appContext?.utilities?.currentViewController() else { return promise.resolve(false) }
+        let controller = SignInController(cookiesPath: path) { ok in
+          if ok { kinora_set_signed_in(true) }
+          promise.resolve(ok)
+        }
+        controller.modalPresentationStyle = .fullScreen
+        top.present(controller, animated: true)
+      }
+    }
+
+    /// Forgets the account, here and in the sign-in web view.
+    AsyncFunction("signOut") { (promise: Promise) in
+      kinora_set_signed_in(false)
+      DispatchQueue.main.async {
+        let store = WKWebsiteDataStore.default()
+        store.fetchDataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes()) { records in
+          let ours = records.filter { $0.displayName.contains("google") || $0.displayName.contains("youtube") }
+          store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), for: ours) { promise.resolve(true) }
+        }
+      }
+    }
+
+    /// A small text kept for the next start (Home as last seen).
+    Function("keep") { (name: String, text: String) in
+      name.withCString { n in text.withCString { t in kinora_keep(n, t) } }
+    }
+
+    Function("kept") { (name: String) -> String? in
+      name.withCString { take(kinora_kept($0)) }
+    }
 
     /// YouTube search; JSON `{tracks, lists, corrected}` or `{error}`.
     AsyncFunction("search") { (query: String) -> String in
@@ -189,6 +265,14 @@ public final class KinoraModule: Module {
       return
     }
     let playing = now.phase == "playing" || now.phase == "mixing" || now.phase == "starting"
+    // mpv deactivates the audio session whenever one of its outputs closes (a deck that stops
+    // after a mix, or goes idle), and iOS then drops the app from the lock screen and Control
+    // Center. While something plays, the session is taken back, and what plays told again.
+    if playing && (track.id != lastTrack || now.phase != lastPhase || Date().timeIntervalSince(sessionAt) > 10) {
+      sessionAt = Date()
+      claimSession()
+      lastPhase = ""
+    }
     let expected = lastPosition
     lastPosition = now.position
     let jumped = abs(now.position - expected) > 2.0
@@ -206,6 +290,21 @@ public final class KinoraModule: Module {
     center.nowPlayingInfo = info
     center.playbackState = playing ? .playing : .paused
     if newTrack, let cover = track.cover, let url = URL(string: cover) { loadArtwork(url, for: track.id) }
+  }
+
+  /// The app's audio session, as the lock screen wants it: playback, not mixed with others, active.
+  /// True when it had to be set again.
+  @discardableResult
+  private func claimSession() -> Bool {
+    let session = AVAudioSession.sharedInstance()
+    let wrong = session.category != .playback || session.categoryOptions.contains(.mixWithOthers)
+    do {
+      if wrong { try session.setCategory(.playback, mode: .default, options: []) }
+      try session.setActive(true)
+    } catch {
+      NSLog("Kinora: audio session: \(error)")
+    }
+    return wrong
   }
 
   private func loadArtwork(_ url: URL, for id: String) {

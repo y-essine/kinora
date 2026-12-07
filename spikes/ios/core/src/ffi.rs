@@ -84,6 +84,9 @@ fn track_of(item: Item) -> Track {
 
 fn seed_of(text: &str) -> Option<DjSeed> {
     let text = text.trim();
+    if text == "mymix" {
+        return Some(DjSeed::MyMix);
+    }
     let is_id = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     if text.len() == 11 && text.chars().all(is_id) {
         return Some(DjSeed::Video(text.to_owned()));
@@ -143,8 +146,23 @@ fn cache_dir() -> PathBuf {
 
 type Listener = extern "C" fn();
 
+/// Where the signed-in account's cookies (Netscape cookies.txt) are kept.
+fn cookies_path() -> PathBuf {
+    support_dir().join("youtube-cookies.txt")
+}
+
+/// The app's own files (settings live in their own folder).
+fn support_dir() -> PathBuf {
+    let dir = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("kinora");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 fn start(home: &str, listener: Option<Listener>) -> Result<App, String> {
     use_sandbox(home);
+    if cookies_path().exists() {
+        crate::account::Account::shared().set(&format!("file:{}", cookies_path().display()));
+    }
     let services = CoreServices::new(cache_dir(), crate::account::Account::shared(), Arc::new(MpvDecoder))?;
     crate::decks::install(services.streams());
     let mut engine = DjEngine::new(MpvDeck::new()?, MpvDeck::new()?, Arc::new(services));
@@ -337,4 +355,100 @@ pub extern "C" fn kinora_decks() -> *mut c_char {
 pub extern "C" fn kinora_waveform(id: *const c_char) -> *mut c_char {
     let Some(id) = text_of(id) else { return error_json("no id") };
     crate::decks::text_ptr(crate::decks::waveform_of(&id))
+}
+
+fn page_json(page: Result<crate::library::FeedPage, String>) -> *mut c_char {
+    match page {
+        Ok(page) => give(
+            serde_json::json!({ "videos": page.videos, "lists": page.lists, "chips": page.chips, "next": page.next }).to_string(),
+        ),
+        Err(e) => error_json(&e),
+    }
+}
+
+/// The account's Home: a chip's feed (`chip` its token, or null for the first).
+/// Blocks. JSON `{videos, lists, chips, next}` or `{error}`.
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_home(chip: *const c_char) -> *mut c_char {
+    let Some(app) = APP.get() else { return error_json("not started") };
+    let chip = text_of(chip).filter(|c| !c.is_empty());
+    page_json(app.library.home(chip.as_deref()))
+}
+
+/// The next page of a feed. Blocks.
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_home_more(token: *const c_char) -> *mut c_char {
+    let Some(app) = APP.get() else { return error_json("not started") };
+    let Some(token) = text_of(token) else { return error_json("no token") };
+    page_json(app.library.more(&token))
+}
+
+/// The account's playlists (Liked and Watch Later among them). Blocks.
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_playlists() -> *mut c_char {
+    let Some(app) = APP.get() else { return error_json("not started") };
+    match app.library.playlists() {
+        Ok(items) => give(serde_json::json!({ "items": items }).to_string()),
+        Err(e) => error_json(&e),
+    }
+}
+
+/// The playlist id an album plays as. Blocks.
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_album(id: *const c_char) -> *mut c_char {
+    let Some(app) = APP.get() else { return error_json("not started") };
+    let Some(id) = text_of(id) else { return error_json("no id") };
+    match app.library.album(&id) {
+        Ok(list) => give(serde_json::json!({ "playlist": list }).to_string()),
+        Err(e) => error_json(&e),
+    }
+}
+
+/// Where the app writes the cookies after signing in.
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_cookies_path() -> *mut c_char {
+    give(cookies_path().display().to_string())
+}
+
+/// Signs in with the cookies now in [`cookies_path`] (`on`), or signs out
+/// and deletes them.
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_set_signed_in(on: bool) {
+    let path = cookies_path();
+    if on && path.exists() {
+        crate::account::Account::shared().set(&format!("file:{}", path.display()));
+    } else {
+        let _ = std::fs::remove_file(&path);
+        crate::account::Account::shared().set("");
+    }
+}
+
+/// Whether an account is set up.
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_signed_in() -> bool {
+    crate::account::Account::shared().get().is_connected()
+}
+
+fn kept_path(name: &str) -> Option<PathBuf> {
+    let safe = !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    safe.then(|| support_dir().join(format!("kept-{name}.json")))
+}
+
+/// Keeps `text` under `name` (letters, digits, - and _), for the next start.
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_keep(name: *const c_char, text: *const c_char) {
+    if let (Some(path), Some(text)) = (text_of(name).as_deref().and_then(kept_path), text_of(text)) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// What was kept under `name`, or null.
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_kept(name: *const c_char) -> *mut c_char {
+    text_of(name)
+        .as_deref()
+        .and_then(kept_path)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(give)
+        .unwrap_or(std::ptr::null_mut())
 }

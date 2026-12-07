@@ -1,46 +1,50 @@
-import { StatusBar } from 'expo-status-bar';
-import { useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
-import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
-import * as Kinora from '../modules/kinora';
-import { MiniPlayer } from './MiniPlayer';
-import { Player } from './Player';
-import { Search } from './Search';
-import { color } from './theme';
-import { useDj } from './useDj';
+import { StatusBar } from "expo-status-bar";
+import { useCallback, useState } from "react";
+import { StyleSheet, Text, View } from "react-native";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
+import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import * as Kinora from "../modules/kinora";
+import { Home } from "./Home";
+import { MINI, PlayerSheet } from "./PlayerSheet";
+import { Search } from "./Search";
+import { color } from "./theme";
+import { hasSession, useDj } from "./useDj";
 
 export default function App() {
   const snap = useDj();
-  const [open, setOpen] = useState(false);
+  const [searching, setSearching] = useState(false);
   const failed = Kinora.startError();
+  const room = hasSession(snap) ? MINI : 0;
+  const current = snap?.current?.id;
+  const openSearch = useCallback(() => setSearching(true), []);
+  const closeSearch = useCallback(() => setSearching(false), []);
 
   return (
-    <SafeAreaProvider>
-      <StatusBar style="light" />
-      <SafeAreaView style={styles.root} edges={['top']}>
-        <Text style={styles.brand}>Kinora</Text>
-        {failed ? <Text style={styles.error}>The DJ engine did not start: {failed}</Text> : null}
-        <View style={styles.body}>
-          <Search snap={snap} />
-        </View>
-        <MiniPlayer snap={snap} onOpen={() => setOpen(true)} />
-      </SafeAreaView>
-      <Player snap={snap} visible={open} onClose={() => setOpen(false)} />
-    </SafeAreaProvider>
+    <GestureHandlerRootView style={styles.root}>
+      <SafeAreaProvider>
+        <StatusBar style="light" />
+        <SafeAreaView style={styles.root} edges={["top"]}>
+          {failed ? (
+            <Text style={styles.error}>
+              The DJ engine did not start: {failed}
+            </Text>
+          ) : null}
+          <View style={[styles.body, { paddingBottom: room }]}>
+            {searching ? (
+              <Search current={current} onBack={closeSearch} />
+            ) : (
+              <Home current={current} onSearch={openSearch} />
+            )}
+          </View>
+        </SafeAreaView>
+        <PlayerSheet snap={snap} />
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 }
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: color.bg },
-  brand: {
-    color: color.text,
-    fontSize: 30,
-    fontWeight: '800',
-    letterSpacing: -0.8,
-    paddingHorizontal: 20,
-    paddingTop: 8,
-    paddingBottom: 12,
-  },
-  error: { color: color.red, paddingHorizontal: 20, paddingBottom: 8 },
+  error: { color: color.red, paddingHorizontal: 20, paddingVertical: 8 },
   body: { flex: 1 },
 });

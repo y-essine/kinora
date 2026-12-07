@@ -72,6 +72,12 @@ export type BeatGrid = { bpm: number; anchor: number; confidence: number };
 export type Section = { start: number; end: number; kind: string };
 export type DeckRole = 'idle' | 'live' | 'outgoing' | 'incoming' | 'next' | string;
 
+export type SyncView =
+  | { kind: 'none' | 'off' | 'cut' | 'pending' | 'late' | 'no-beat-out' | 'no-beat-in' | 'out-gone' }
+  | { kind: 'out-of-range'; bpm: number }
+  | { kind: 'too-far'; stretch: number }
+  | { kind: 'matched'; rate: number; multiple: number; forecast: boolean };
+
 export type Deck = {
   track: TrackView | null;
   role: DeckRole;
@@ -87,6 +93,7 @@ export type Deck = {
   entry: { start: number } | null;
   start: number;
   fade: [number, number] | null;
+  sync: SyncView;
   wave: 'waiting' | 'decoding' | 'whole' | 'metered' | 'no-stream' | 'too-long' | 'failed';
   wave_seconds: number;
   analysis: {
@@ -105,12 +112,24 @@ export type Decks = { phase: Phase; mix: number; beat: BeatView; fader: number |
 /** Four bytes a bin (peak, low, mid, high; peak 0 = not known yet), `perSecond` bins a second. */
 export type Waveform = { id: string; bins: Uint8Array; count: number; whole: boolean; perSecond: number };
 
+export type Chip = { title: string; token: string | null };
+export type FeedPage = { videos: Item[]; lists: Item[]; chips: Chip[]; next: string | null };
+
 type Native = {
   startError(): string | null;
   command(json: string): string | null;
   snapshot(): string;
   search(query: string): Promise<string>;
   watchDecks(on: boolean): void;
+  home(chip: string | null): Promise<string>;
+  homeMore(token: string): Promise<string>;
+  playlists(): Promise<string>;
+  album(id: string): Promise<string>;
+  signedIn(): boolean;
+  signIn(): Promise<boolean>;
+  signOut(): Promise<boolean>;
+  keep(name: string, text: string): void;
+  kept(name: string): string | null;
   decks(): string;
   waveform(id: string): Promise<string>;
   addListener(event: 'onChange', cb: (e: { json: string }) => void): { remove(): void };
@@ -168,4 +187,48 @@ export async function waveform(id: string): Promise<Waveform | null> {
   const bins = new Uint8Array(text.length);
   for (let i = 0; i < text.length; i++) bins[i] = text.charCodeAt(i);
   return { id: raw.id, bins, count: raw.count, whole: raw.whole, perSecond: raw.per_second };
+}
+
+type Answer<T> = T | { error: string };
+
+export async function home(chip: string | null): Promise<Answer<FeedPage>> {
+  if (!native) return { error: 'no engine' };
+  return JSON.parse(await native.home(chip));
+}
+
+export async function homeMore(token: string): Promise<Answer<FeedPage>> {
+  if (!native) return { error: 'no engine' };
+  return JSON.parse(await native.homeMore(token));
+}
+
+export async function playlists(): Promise<Answer<{ items: Item[] }>> {
+  if (!native) return { error: 'no engine' };
+  return JSON.parse(await native.playlists());
+}
+
+export async function album(id: string): Promise<Answer<{ playlist: string }>> {
+  if (!native) return { error: 'no engine' };
+  return JSON.parse(await native.album(id));
+}
+
+export const signedIn = () => native?.signedIn() ?? false;
+export const signIn = () => native?.signIn() ?? Promise.resolve(false);
+export const signOut = () => native?.signOut() ?? Promise.resolve(false);
+
+export function keep(name: string, value: unknown) {
+  native?.keep(name, JSON.stringify(value));
+}
+
+export function kept<T>(name: string): T | null {
+  const text = native?.kept(name);
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function failed<T extends object>(answer: Answer<T>): answer is { error: string } {
+  return 'error' in answer && typeof (answer as { error: unknown }).error === 'string';
 }
