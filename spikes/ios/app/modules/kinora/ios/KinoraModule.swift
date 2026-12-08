@@ -194,6 +194,7 @@ public final class KinoraModule: Module {
   private func startOnce() {
     guard !KinoraModule.started else { return }
     KinoraModule.started = true
+    SessionGuard.install()
     let session = AVAudioSession.sharedInstance()
     do {
       try session.setCategory(.playback, mode: .default, options: [])
