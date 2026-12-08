@@ -52,11 +52,15 @@ export function PlayerBody({
   open,
   onCollapse,
   header,
+  grab,
 }: {
   snap: Snapshot;
   open: boolean;
   onCollapse: () => void;
+  /** Wraps the header: dragging it moves the sheet. */
   header: (node: ReactElement) => ReactElement;
+  /** Wraps the cover and the names: dragging them down closes the sheet, as on YouTube. */
+  grab: (node: ReactElement) => ReactElement;
 }) {
   const insets = useSafeAreaInsets();
   const track = snap.current!;
@@ -92,20 +96,26 @@ export function PlayerBody({
         <ScrollView
           style={styles.root}
           scrollEnabled={scrolls}
+          // (At the top, a pull down belongs to the sheet, not to a bounce.)
+          bounces={false}
           contentContainerStyle={{ paddingBottom: insets.bottom + 32 }}
         >
-          <Image
-            source={track.cover}
-            style={styles.cover}
-            contentFit="cover"
-            transition={150}
-          />
-          <Text style={styles.title} numberOfLines={2}>
-            {track.title}
-          </Text>
-          <Text style={styles.artist} numberOfLines={1}>
-            {track.artist}
-          </Text>
+          {grab(
+            <View>
+              <Image
+                source={track.cover}
+                style={styles.cover}
+                contentFit="cover"
+                transition={150}
+              />
+              <Text style={styles.title} numberOfLines={2}>
+                {track.title}
+              </Text>
+              <Text style={styles.artist} numberOfLines={1}>
+                {track.artist}
+              </Text>
+            </View>,
+          )}
           <Seek snap={snap} />
           <Controls snap={snap} />
           <Mix snap={snap} />

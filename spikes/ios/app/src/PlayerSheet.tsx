@@ -68,6 +68,8 @@ export function PlayerSheet({ snap }: { snap: Snapshot | null }) {
 
   const pan = useSheetPan(y, start, collapsed, settle);
   const headerPan = useSheetPan(y, start, collapsed, settle);
+  // The cover and the names inside the scrolling page: only a drag down is the sheet's.
+  const coverPan = useSheetPan(y, start, collapsed, settle, true);
 
   const sheet = useAnimatedStyle(() => ({
     transform: [{ translateY: y.value }],
@@ -101,6 +103,9 @@ export function PlayerSheet({ snap }: { snap: Snapshot | null }) {
           header={(node) => (
             <GestureDetector gesture={headerPan}>{node}</GestureDetector>
           )}
+          grab={(node) => (
+            <GestureDetector gesture={coverPan}>{node}</GestureDetector>
+          )}
         />
       </Animated.View>
       <Animated.View
@@ -123,9 +128,12 @@ function useSheetPan(
   start: SharedValue<number>,
   collapsed: number,
   settle: (to: "open" | "closed") => void,
+  downOnly = false,
 ) {
   return usePanGesture({
-    activeOffsetY: [-8, 8],
+    // Down only: a drag up fails at once and the page under it scrolls.
+    activeOffsetY: downOnly ? 10 : [-8, 8],
+    failOffsetY: downOnly ? -6 : undefined,
     failOffsetX: [-24, 24],
     onActivate: () => {
       "worklet";
