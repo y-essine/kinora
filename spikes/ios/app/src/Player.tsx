@@ -360,7 +360,7 @@ const Queue = memo(
     queue: TrackView[];
     onDragging: (on: boolean) => void;
   }) {
-    const items = queue.slice(0, 40);
+    const items = queue.slice(0, 15);
     const ids = items.map((t) => t.id).join("|");
     // The order just dropped, until the engine's own says the same.
     const [order, setOrder] = useState<string[] | null>(null);

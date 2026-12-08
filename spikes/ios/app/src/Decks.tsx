@@ -1,6 +1,7 @@
 import {
   Canvas,
   Group,
+  Image,
   Line,
   PaintStyle,
   Picture,
@@ -10,11 +11,13 @@ import {
   vec,
   type SkCanvas,
   type SkFont,
+  type SkImage,
   type SkPicture,
 } from "@shopify/react-native-skia";
-import { Image } from "expo-image";
+import { Image as Cover } from "expo-image";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
+  PixelRatio,
   Pressable,
   StyleSheet,
   Text,
@@ -252,7 +255,7 @@ const DeckHead = memo(function DeckHead({
         </Text>
       </View>
       {t?.cover ? (
-        <Image source={t.cover} style={styles.headCover} contentFit="cover" />
+        <Cover source={t.cover} style={styles.headCover} contentFit="cover" />
       ) : (
         <View style={styles.headCover} />
       )}
@@ -470,136 +473,6 @@ function paint(hex: string, alpha = 1, stroke = 0) {
   return p;
 }
 
-/** One column per `1 / pps` seconds: the three bands' half-heights, or null where not known yet. */
-function columnsOf(wave: Waveform, pps: number, from: number, to: number) {
-  const perColumn = wave.perSecond / pps;
-  const b = wave.bins;
-  const half = LANE / 2 - 2;
-  const out: { c: number; air: number; body: number; kick: number }[] = [];
-  let known = true;
-  for (let c = from; c < to; c++) {
-    const i0 = Math.floor(c * perColumn);
-    const i1 = Math.max(i0 + 1, Math.floor((c + 1) * perColumn));
-    if (i0 >= wave.count) {
-      known = false;
-      break;
-    }
-    let amp = 0,
-      low = 0,
-      mid = 0,
-      n = 0;
-    for (let i = i0; i < Math.min(i1, wave.count); i++) {
-      const a = b[i * 4];
-      if (a === 0) {
-        known = false;
-        continue;
-      }
-      if (a > amp) amp = a;
-      low += b[i * 4 + 1];
-      mid += b[i * 4 + 2];
-      n++;
-    }
-    if (n === 0) continue;
-    const peak = (amp / 255) * half;
-    // (Bands are curved so loud bass reads as the kick, not as the whole song.)
-    out.push({
-      c,
-      air: peak,
-      body: peak * Math.pow(Math.max(mid, low * 0.6) / n / 255, 1.6),
-      kick: peak * Math.pow(low / n / 255, 2.4),
-    });
-  }
-  return { out, known };
-}
-
-type Grid = {
-  period: number;
-  first: number;
-  downbeat: number;
-  phrase: number;
-} | null;
-
-function gridOf(deck: Deck): Grid {
-  const g = deck.grid;
-  if (!g || !(g.bpm > 30)) return null;
-  const period = 60 / g.bpm;
-  const downbeat = deck.analysis?.bars_sure ? deck.analysis.downbeat : g.anchor;
-  return {
-    period,
-    first: g.anchor - Math.floor(g.anchor / period) * period,
-    downbeat,
-    phrase: deck.analysis?.phrase_bars || 8,
-  };
-}
-
-/** One piece of CHUNK seconds: its beat and bar lines, then the waveform's three bands. */
-function recordChunk(
-  k: number,
-  wave: Waveform | undefined,
-  pps: number,
-  grid: Grid,
-  duration: number,
-): { picture: SkPicture; known: boolean } {
-  const x0 = k * CHUNK * pps;
-  const w = CHUNK * pps;
-  const recorder = Skia.PictureRecorder();
-  const canvas = recorder.beginRecording(Skia.XYWHRect(x0, 0, w, LANE));
-  let known = true;
-  if (grid) {
-    const beats = Skia.PathBuilder.Make();
-    const bars = Skia.PathBuilder.Make();
-    const phrases = Skia.PathBuilder.Make();
-    const t0 = k * CHUNK;
-    const t1 = Math.min(duration, t0 + CHUNK);
-    let t =
-      grid.first + Math.ceil((t0 - grid.first) / grid.period) * grid.period;
-    for (; t < t1; t += grid.period) {
-      const n = Math.round((t - grid.downbeat) / grid.period);
-      const bar = ((n % 4) + 4) % 4 === 0;
-      const phrase =
-        bar && (((n / 4) % grid.phrase) + grid.phrase) % grid.phrase === 0;
-      const into = phrase ? phrases : bar ? bars : beats;
-      const x = Math.round(t * pps) + 0.5;
-      into.moveTo(x, 0);
-      into.lineTo(x, LANE);
-    }
-    canvas.drawPath(beats.build(), paint("#ffffff", 0.07, 1));
-    canvas.drawPath(bars.build(), paint("#ffffff", 0.2, 1));
-    canvas.drawPath(phrases.build(), paint("#ffffff", 0.4, 1));
-  }
-  if (wave) {
-    const from = Math.floor(k * CHUNK * pps);
-    const { out, known: whole } = columnsOf(
-      wave,
-      pps,
-      from,
-      from + Math.round(w),
-    );
-    known = whole || wave.whole;
-    const mid = LANE / 2;
-    let air = "",
-      body = "",
-      kick = "";
-    const rect = (x: number, h: number) =>
-      `M${x} ${(mid - h).toFixed(1)}h1v${(h * 2).toFixed(1)}h-1Z`;
-    for (const col of out) {
-      air += rect(col.c, col.air);
-      if (col.body > 0.5) body += rect(col.c, col.body);
-      if (col.kick > 0.5) kick += rect(col.c, col.kick);
-    }
-    const draw = (d: string, hex: string, alpha: number) => {
-      const path = d ? Skia.Path.MakeFromSVGString(d) : null;
-      if (path) canvas.drawPath(path, paint(hex, alpha));
-    };
-    draw(air, ink.air, 0.5);
-    draw(body, ink.body, 0.9);
-    draw(kick, ink.kick, 1);
-  } else {
-    known = false;
-  }
-  return { picture: recorder.finishRecordingAsPicture(), known };
-}
-
 /** A small label on the lane: filled when sure, hollow with a "?" when the analysis guessed. */
 function tag(
   canvas: SkCanvas,
@@ -683,49 +556,196 @@ function recordMarks(
   return recorder.finishRecordingAsPicture();
 }
 
-/** The whole track fitted to the width: its loudness, sections, the fade, entry, drop and outro. */
-function recordWhole(
+/** Pixels per point the lane images are drawn at (sharp on the phone, capped for memory). */
+const SCALE = Math.min(3, PixelRatio.get());
+/** One bar every BAR points, BAR_W wide: a waveform read at a glance, not a hatching. */
+const BAR = 3;
+const BAR_W = 2;
+
+/** Which ink a bar gets: kick where the bass carries it, body where the mids do, air else. */
+function inkOf(low: number, mid: number, high: number): 0 | 1 | 2 {
+  const all = low + mid + high + 1e-6;
+  if (low / all > 0.5) return 0;
+  if ((low + mid) / all > 0.62) return 1;
+  return 2;
+}
+
+type Grid = {
+  period: number;
+  first: number;
+  downbeat: number;
+  phrase: number;
+} | null;
+
+function gridOf(deck: Deck): Grid {
+  const g = deck.grid;
+  if (!g || !(g.bpm > 30)) return null;
+  const period = 60 / g.bpm;
+  const downbeat = deck.analysis?.bars_sure ? deck.analysis.downbeat : g.anchor;
+  return {
+    period,
+    first: g.anchor - Math.floor(g.anchor / period) * period,
+    downbeat,
+    phrase: deck.analysis?.phrase_bars || 8,
+  };
+}
+
+type Piece = { image: SkImage; known: boolean };
+
+/**
+ * One piece of CHUNK seconds as a bitmap: its beat, bar and phrase lines, then one bar every
+ * BAR points (its loudest peak, mirrored), in the ink of the band that carries it. Drawn once on
+ * the CPU; after that a frame only places the bitmap.
+ */
+function renderPiece(
+  k: number,
+  wave: Waveform | undefined,
+  pps: number,
+  grid: Grid,
+  duration: number,
+): Piece {
+  const t0 = k * CHUNK;
+  const t1 = Math.min(duration, t0 + CHUNK);
+  const w = CHUNK * pps;
+  const surface = Skia.Surface.Make(
+    Math.ceil(w * SCALE),
+    Math.ceil(LANE * SCALE),
+  )!;
+  const canvas = surface.getCanvas();
+  canvas.scale(SCALE, SCALE);
+  let known = true;
+  if (grid) {
+    let beats = "",
+      bars = "",
+      phrases = "";
+    for (
+      let t =
+        grid.first + Math.ceil((t0 - grid.first) / grid.period) * grid.period;
+      t < t1;
+      t += grid.period
+    ) {
+      const n = Math.round((t - grid.downbeat) / grid.period);
+      const bar = ((n % 4) + 4) % 4 === 0;
+      const phrase =
+        bar && (((n / 4) % grid.phrase) + grid.phrase) % grid.phrase === 0;
+      const line = `M${((t - t0) * pps).toFixed(2)} 0v${LANE}`;
+      if (phrase) phrases += line;
+      else if (bar) bars += line;
+      else beats += line;
+    }
+    const stroke = (d: string, alpha: number) => {
+      const path = d ? Skia.Path.MakeFromSVGString(d) : null;
+      if (path) canvas.drawPath(path, paint("#ffffff", alpha, 1 / SCALE + 0.4));
+    };
+    stroke(beats, 0.07);
+    stroke(bars, 0.2);
+    stroke(phrases, 0.42);
+  }
+  if (wave) {
+    const per = BAR / pps;
+    const mid = LANE / 2;
+    const half = LANE / 2 - 3;
+    const d = ["", "", ""];
+    const b = wave.bins;
+    for (let j = Math.ceil(t0 / per); j * per < t1; j++) {
+      const i0 = Math.floor(j * per * wave.perSecond);
+      const i1 = Math.min(
+        wave.count,
+        Math.max(i0 + 1, Math.floor((j + 1) * per * wave.perSecond)),
+      );
+      if (i0 >= wave.count) {
+        known = false;
+        break;
+      }
+      let amp = 0,
+        low = 0,
+        mi = 0,
+        high = 0,
+        n = 0;
+      for (let i = i0; i < i1; i++) {
+        const a = b[i * 4];
+        if (a === 0) {
+          known = false;
+          continue;
+        }
+        if (a > amp) amp = a;
+        low += b[i * 4 + 1];
+        mi += b[i * 4 + 2];
+        high += b[i * 4 + 3];
+        n++;
+      }
+      if (n === 0) continue;
+      const h = Math.max(1, Math.pow(amp / 255, 0.85) * half);
+      const x = (j * per - t0) * pps;
+      d[inkOf(low, mi, high)] +=
+        `M${x.toFixed(2)} ${(mid - h).toFixed(1)}h${BAR_W}v${(h * 2).toFixed(1)}h-${BAR_W}Z`;
+    }
+    const fill = (s: string, hex: string, alpha: number) => {
+      const path = s ? Skia.Path.MakeFromSVGString(s) : null;
+      if (path) canvas.drawPath(path, paint(hex, alpha));
+    };
+    fill(d[2], ink.air, 0.75);
+    fill(d[1], ink.body, 0.95);
+    fill(d[0], ink.kick, 1);
+    known = known || wave.whole;
+  } else {
+    known = false;
+  }
+  surface.flush();
+  return { image: surface.makeImageSnapshot(), known };
+}
+
+/** The whole track fitted to the width, as a bitmap: its loudness, sections, the fade, entry, drop and outro. */
+function renderWhole(
   deck: Deck,
   wave: Waveform | undefined,
   width: number,
   duration: number,
-): SkPicture {
-  const recorder = Skia.PictureRecorder();
-  const canvas = recorder.beginRecording(Skia.XYWHRect(0, 0, width, WHOLE));
+): SkImage {
+  const surface = Skia.Surface.Make(
+    Math.ceil(width * SCALE),
+    Math.ceil(WHOLE * SCALE),
+  )!;
+  const canvas = surface.getCanvas();
+  canvas.scale(SCALE, SCALE);
   canvas.drawRect(Skia.XYWHRect(0, 0, width, WHOLE), paint(color.raised));
   const per = width / duration;
   if (wave) {
-    const binsPer = (wave.perSecond * duration) / width;
-    let air = "",
-      body = "";
     const mid = WHOLE / 2;
-    for (let x = 0; x < width; x++) {
+    const d = ["", "", ""];
+    const binsPer = (wave.perSecond * duration) / width;
+    for (let x = 0; x < width; x += 2) {
       const i0 = Math.floor(x * binsPer);
       const i1 = Math.min(
         wave.count,
-        Math.max(i0 + 1, Math.floor((x + 1) * binsPer)),
+        Math.max(i0 + 1, Math.floor((x + 2) * binsPer)),
       );
       let amp = 0,
         low = 0,
+        mi = 0,
+        high = 0,
         n = 0;
       for (let i = i0; i < i1; i++) {
         const a = wave.bins[i * 4];
         if (a === 0) continue;
         if (a > amp) amp = a;
         low += wave.bins[i * 4 + 1];
+        mi += wave.bins[i * 4 + 2];
+        high += wave.bins[i * 4 + 3];
         n++;
       }
       if (n === 0) continue;
-      const h = (amp / 255) * (mid - 1);
-      const k = h * Math.pow(low / n / 255, 1.8);
-      air += `M${x} ${(mid - h).toFixed(1)}h1v${(h * 2).toFixed(1)}h-1Z`;
-      if (k > 0.4)
-        body += `M${x} ${(mid - k).toFixed(1)}h1v${(k * 2).toFixed(1)}h-1Z`;
+      const h = Math.max(0.5, (amp / 255) * (mid - 1));
+      d[inkOf(low, mi, high)] +=
+        `M${x} ${(mid - h).toFixed(1)}h1.4v${(h * 2).toFixed(1)}h-1.4Z`;
     }
-    const a = air ? Skia.Path.MakeFromSVGString(air) : null;
-    const b = body ? Skia.Path.MakeFromSVGString(body) : null;
-    if (a) canvas.drawPath(a, paint(ink.air, 0.35));
-    if (b) canvas.drawPath(b, paint(ink.body, 0.7));
+    const fill = (s: string, hex: string, alpha: number) => {
+      const path = s ? Skia.Path.MakeFromSVGString(s) : null;
+      if (path) canvas.drawPath(path, paint(hex, alpha));
+    };
+    fill(d[2], ink.air, 0.45);
+    fill(d[1], ink.body, 0.7);
+    fill(d[0], ink.kick, 0.8);
   }
   for (const s of deck.analysis?.sections ?? []) {
     const hex = ink.section[s.kind];
@@ -740,7 +760,7 @@ function recordWhole(
         paint(hex, 0.9),
       );
   }
-  if (deck.fade)
+  if (deck.fade) {
     canvas.drawRect(
       Skia.XYWHRect(
         deck.fade[0] * per,
@@ -750,6 +770,7 @@ function recordWhole(
       ),
       paint(color.amber, 0.3),
     );
+  }
   if (deck.entry && deck.entry.start > 0)
     canvas.drawRect(
       Skia.XYWHRect(deck.entry.start * per, 0, 1.5, WHOLE),
@@ -761,14 +782,11 @@ function recordWhole(
   };
   guess(deck.analysis?.drop, ink.drop);
   guess(deck.analysis?.outro, ink.outro);
-  return recorder.finishRecordingAsPicture();
+  surface.flush();
+  return surface.makeImageSnapshot();
 }
 
-type Cache = {
-  key: string;
-  chunks: Map<number, { picture: SkPicture; known: boolean }>;
-  wave?: Waveform;
-};
+type Cache = { key: string; pieces: Map<number, Piece>; wave?: Waveform };
 
 const Lane = memo(function Lane({
   deck,
@@ -798,30 +816,47 @@ const Lane = memo(function Lane({
       deck.analysis?.phrase_bars,
     ],
   );
-  const cache = useRef<Cache>({ key: "", chunks: new Map() });
+  const cache = useRef<Cache>({ key: "", pieces: new Map() });
 
-  // The waveform and grid, a piece at a time; a piece already whole is never recorded again.
+  // Only the pieces around the playhead exist (React comes by about once a second, so a few
+  // pieces ahead are always ready); a piece already whole is never drawn again.
+  const from = Math.max(
+    0,
+    Math.floor((deck.position - playhead / pps) / CHUNK) - 1,
+  );
+  const to = Math.min(
+    Math.ceil(duration / CHUNK) - 1,
+    Math.floor((deck.position + (width - playhead) / pps) / CHUNK) + 2,
+  );
   const lane = useMemo(() => {
     if (!id || duration <= 0) return null;
     const key = `${id}|${pps}|${grid?.period}|${grid?.first}|${grid?.downbeat}|${grid?.phrase}`;
-    if (cache.current.key !== key) cache.current = { key, chunks: new Map() };
-    const chunks = cache.current.chunks;
-    const count = Math.ceil(duration / CHUNK);
+    if (cache.current.key !== key) cache.current = { key, pieces: new Map() };
+    const { pieces } = cache.current;
+    for (const k of [...pieces.keys()])
+      if (k < from - 2 || k > to + 2) pieces.delete(k);
     const recorder = Skia.PictureRecorder();
     const canvas = recorder.beginRecording(
       Skia.XYWHRect(0, 0, duration * pps, LANE),
     );
-    for (let k = 0; k < count; k++) {
-      let piece = chunks.get(k);
+    const blit = Skia.Paint();
+    for (let k = from; k <= to; k++) {
+      let piece = pieces.get(k);
       if (!piece || (!piece.known && wave !== cache.current.wave)) {
-        piece = recordChunk(k, wave, pps, grid, duration);
-        chunks.set(k, piece);
+        piece = renderPiece(k, wave, pps, grid, duration);
+        pieces.set(k, piece);
       }
-      canvas.drawPicture(piece.picture);
+      const x0 = k * CHUNK * pps;
+      canvas.drawImageRect(
+        piece.image,
+        Skia.XYWHRect(0, 0, piece.image.width(), piece.image.height()),
+        Skia.XYWHRect(x0, 0, piece.image.width() / SCALE, LANE),
+        blit,
+      );
     }
     cache.current.wave = wave;
     return recorder.finishRecordingAsPicture();
-  }, [id, wave, pps, grid, duration]);
+  }, [id, wave, pps, grid, duration, from, to]);
 
   const marks = useMemo(
     () =>
@@ -840,7 +875,7 @@ const Lane = memo(function Lane({
   );
   const whole = useMemo(
     () =>
-      id && duration > 0 ? recordWhole(deck, wave, width, duration) : null,
+      id && duration > 0 ? renderWhole(deck, wave, width, duration) : null,
     [
       id,
       wave,
@@ -854,6 +889,7 @@ const Lane = memo(function Lane({
   );
 
   // The playhead glides between readings, at the deck's rate while it plays: all on the UI thread.
+  // (Snapped to device pixels, so the bitmaps are placed, never resampled between them.)
   const shown = useSharedValue(0);
   useFrameCallback(() => {
     "worklet";
@@ -863,7 +899,7 @@ const Lane = memo(function Lane({
     shown.value = c.base.value + Math.min(ahead, 0.5);
   });
   const transform = useDerivedValue(() => [
-    { translateX: playhead - shown.value * pps },
+    { translateX: Math.round((playhead - shown.value * pps) * SCALE) / SCALE },
   ]);
   const wholeAt = useDerivedValue(() =>
     duration > 0 ? (shown.value / duration) * width : 0,
@@ -900,16 +936,16 @@ const Lane = memo(function Lane({
         color={color.text}
         strokeWidth={2}
       />
-      <Group transform={[{ translateY: WHOLE_Y }]}>
-        {whole ? <Picture picture={whole} /> : null}
-        <Rect
-          x={windowX}
-          y={0}
-          width={windowW}
-          height={WHOLE}
-          color="rgba(255,255,255,0.10)"
-        />
-      </Group>
+      {whole ? (
+        <Image image={whole} x={0} y={WHOLE_Y} width={width} height={WHOLE} />
+      ) : null}
+      <Rect
+        x={windowX}
+        y={WHOLE_Y}
+        width={windowW}
+        height={WHOLE}
+        color="rgba(255,255,255,0.10)"
+      />
       <Line p1={p1} p2={p2} color={color.text} strokeWidth={1.5} />
     </Canvas>
   );
