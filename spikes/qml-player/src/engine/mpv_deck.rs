@@ -217,7 +217,9 @@ impl Mpv {
 
     pub(super) fn initialize(&self) -> Result<(), String> {
         // SAFETY: the handle is alive; only warnings and errors are asked for.
-        unsafe { ffi::mpv_request_log_messages(self.raw(), c"error".as_ptr()) };
+        // (On iOS, info too, into the dev log: decks that hang there are read from it.)
+        let level = if cfg!(target_os = "ios") { c"info" } else { c"error" };
+        unsafe { ffi::mpv_request_log_messages(self.raw(), level.as_ptr()) };
         // SAFETY: the handle is alive and not initialized yet.
         let status = unsafe { ffi::mpv_initialize(self.raw()) };
         if status < 0 {
@@ -332,8 +334,19 @@ pub(super) fn log_text(event: &ffi::Event) -> Option<String> {
         return None;
     }
     // SAFETY: a log message event's data is this struct, with valid strings.
-    let text = unsafe { CStr::from_ptr((*event.data.cast::<ffi::LogMessage>()).text) };
-    Some(text.to_string_lossy().trim().to_string())
+    let message = unsafe { &*event.data.cast::<ffi::LogMessage>() };
+    let text = unsafe { CStr::from_ptr(message.text) }.to_string_lossy().trim().to_string();
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: as above.
+        let prefix = unsafe { CStr::from_ptr(message.prefix) }.to_string_lossy();
+        crate::devlog::line("mpv", &format!("{:p} {prefix}: {text}", event.data));
+        // Only errors are a track's last error, as elsewhere. (MPV_LOG_LEVEL_ERROR is 20.)
+        if message.log_level > 20 {
+            return None;
+        }
+    }
+    Some(text)
 }
 
 /// mpv's `volume` for a linear amplitude: mpv cubes `volume / 100`.
