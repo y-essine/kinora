@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import { useFrameCallback, useSharedValue, type SharedValue } from 'react-native-reanimated';
 import * as Kinora from '../../modules/kinora';
 import type { Snapshot, TrackView } from '../../modules/kinora';
-import { playing } from '../useDj';
+import { onPosition, playing } from '../useDj';
 
 /**
  * What the screens show as "playing" during a mix. The engine's `current` stays the old song until
@@ -54,6 +54,18 @@ export function useShownPosition(snap: Snapshot | null): SharedValue<number> {
     running.value = playing(snap) && snap?.phase !== 'starting';
     pos.value = base.value;
   }, [snap?.position, snap?.current?.id, snap?.phase, over]);
+
+  // The engine's own position, ten times a second while playing (outside React).
+  useEffect(
+    () =>
+      onPosition((p, s) => {
+        if (handedOver(s)) return;
+        base.value = p;
+        at.value = Date.now();
+        if (!running.value) pos.value = p; // paused: a seek still shows
+      }),
+    [],
+  );
 
   const mixing = snap?.phase === 'mixing';
   useEffect(() => {

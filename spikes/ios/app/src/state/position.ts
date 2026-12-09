@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { useFrameCallback, useSharedValue, type SharedValue } from 'react-native-reanimated';
 import type { Snapshot } from '../../modules/kinora';
-import { playing } from '../useDj';
+import { onPosition, playing } from '../useDj';
 
 /**
  * The playing song's position as a shared value that moves every frame between snapshots
@@ -18,6 +18,16 @@ export function usePosition(snap: Snapshot | null): SharedValue<number> {
     running.value = playing(snap) && snap?.phase !== 'starting';
     pos.value = base.value;
   }, [snap?.position, snap?.current?.id, snap?.phase]);
+  // The engine's own position, ten times a second while playing (outside React).
+  useEffect(
+    () =>
+      onPosition((p) => {
+        base.value = p;
+        at.value = Date.now();
+        if (!running.value) pos.value = p; // paused: a seek still shows
+      }),
+    [],
+  );
   useFrameCallback(() => {
     if (!running.value) return;
     const t = base.value + (Date.now() - at.value) / 1000;

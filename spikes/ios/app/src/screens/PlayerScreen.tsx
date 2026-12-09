@@ -67,6 +67,12 @@ export function PlayerScreen({ initial = 'player' }: { initial?: PlayerView }) {
   // The next song's lyrics, ready for when the mix hands over.
   useEffect(() => prefetchLyrics(snap?.incoming ?? snap?.queue[0]), [snap?.incoming?.id, snap?.queue[0]?.id]);
 
+  // The other pages mount once the sheet is up, not during its opening animation (or when swiped to).
+  const [warm, setWarm] = useState(index(initial) !== 0);
+  useEffect(() => {
+    const t = setTimeout(() => setWarm(true), 450);
+    return () => clearTimeout(t);
+  }, []);
   const go = (i: number) => {
     pager.current?.scrollTo({ x: i * width, animated: true });
     setPage(i);
@@ -124,15 +130,14 @@ export function PlayerScreen({ initial = 'player' }: { initial?: PlayerView }) {
         contentOffset={{ x: index(initial) * width, y: 0 }}
         onScroll={onScroll}
         scrollEventThrottle={16}
+        onScrollBeginDrag={() => setWarm(true)}
         onMomentumScrollEnd={(e) => setPage(Math.round(e.nativeEvent.contentOffset.x / width))}
         style={{ flex: 1 }}
       >
         <View style={{ width }}>
           <NowPlaying snap={snap} pos={pos} palette={palette} onDragging={setDragging} onDj={() => go(2)} />
         </View>
-        <View style={{ width }}>
-          <FullLyrics snap={snap} pos={pos} />
-        </View>
+        <View style={{ width }}>{warm || page === 1 ? <FullLyrics snap={snap} pos={pos} /> : null}</View>
         <View style={{ width }}>
           {/* The decks poll the engine: only while their page is shown. */}
           {page === 2 ? <DecksPage snap={snap} /> : null}
