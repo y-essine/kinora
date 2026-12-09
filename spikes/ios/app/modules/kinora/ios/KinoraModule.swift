@@ -110,6 +110,15 @@ public final class KinoraModule: Module {
     /// Null when started, else why not.
     Function("startError") { () -> String? in KinoraModule.startError }
 
+    /// For the dev bridge (scripts/kdev): the bundle id ("Kinora Dev" ends in .dev) and the laptop's
+    /// address, as scripts/ios-install.sh wrote it into ip.txt ("host:port", Metro's).
+    Function("devInfo") { () -> [String: String] in
+      let ip = Bundle.main.path(forResource: "ip", ofType: "txt")
+        .flatMap { try? String(contentsOfFile: $0, encoding: .utf8) } ?? ""
+      let host = ip.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":").first.map(String.init) ?? ""
+      return ["bundleId": Bundle.main.bundleIdentifier ?? "", "host": host]
+    }
+
     /// One command as JSON (`{"cmd": "toggle"}`); returns an error message or null.
     Function("command") { (json: String) -> String? in
       json.withCString { take(kinora_command($0)) }

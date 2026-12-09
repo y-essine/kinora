@@ -21,6 +21,7 @@ import { scheduleOnRN } from "react-native-worklets";
 import * as Kinora from "../modules/kinora";
 import type { Snapshot } from "../modules/kinora";
 import { Icon } from "./Icon";
+import { useDevScreens } from "./dev/devNav";
 import { PlayerBody } from "./Player";
 import { color, ease, motion } from "./theme";
 import { hasSession, playing } from "./useDj";
@@ -66,6 +67,7 @@ export function PlayerSheet({ snap }: { snap: Snapshot | null }) {
     setOpen(false);
   };
 
+  useDevScreens({ player: expand, decks: expand, home: collapse, search: collapse, mini: collapse });
   const pan = useSheetPan(y, start, collapsed, settle);
   const headerPan = useSheetPan(y, start, collapsed, settle);
   // The cover and the names inside the scrolling page: only a drag down is the sheet's.

@@ -11,6 +11,7 @@ import {
 } from "react-native";
 import * as Kinora from "../modules/kinora";
 import type { Item } from "../modules/kinora";
+import { useDevScreens } from "./dev/devNav";
 import { Icon } from "./Icon";
 import { clock, color } from "./theme";
 import { playItem, queueItem } from "./play";
@@ -46,6 +47,14 @@ export const Search = memo(function Search({
       setItems(found.tracks);
     }
   }
+
+  useDevScreens({
+    search: ({ q }) => {
+      if (!q) return;
+      setQuery(q);
+      Kinora.search(q).then((f) => f.error === undefined && setItems(f.tracks));
+    },
+  });
 
   async function play(item: Item) {
     const err = await playItem(item);

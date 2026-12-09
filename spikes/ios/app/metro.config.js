@@ -7,4 +7,5 @@ const ignore = [/\/ios\/(build|Pods)\/.*/];
 const prev = config.resolver.blockList;
 config.resolver.blockList = prev ? [].concat(prev, ignore) : ignore;
 
-module.exports = config;
+// Web previews (scripts/kdev): shims and CanvasKit, web only.
+module.exports = require('./scripts/kdev/metro-web')(config);

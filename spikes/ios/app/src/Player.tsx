@@ -34,6 +34,7 @@ import type {
   Transition,
 } from "../modules/kinora";
 import { Decks } from "./Decks";
+import { useDevScreens } from "./dev/devNav";
 import { Icon } from "./Icon";
 import { clock, color, ease, motion } from "./theme";
 import { playing } from "./useDj";
@@ -67,6 +68,7 @@ export function PlayerBody({
   const [view, setView] = useState<"player" | "decks">("player");
   const [scrolls, setScrolls] = useState(true);
   const setDragging = useCallback((on: boolean) => setScrolls(!on), []);
+  useDevScreens({ player: () => setView("player"), decks: () => setView("decks") });
   return (
     <View style={[styles.root, { paddingTop: insets.top }]}>
       {header(

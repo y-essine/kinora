@@ -4,6 +4,7 @@ import { StyleSheet, Text, View } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import * as Kinora from "../modules/kinora";
+import { useDevNav, useDevScreens } from "./dev/devNav";
 import { Home } from "./Home";
 import { MINI, PlayerSheet } from "./PlayerSheet";
 import { Search } from "./Search";
@@ -18,6 +19,8 @@ export default function App() {
   const current = snap?.current?.id;
   const openSearch = useCallback(() => setSearching(true), []);
   const closeSearch = useCallback(() => setSearching(false), []);
+  useDevNav();
+  useDevScreens({ home: closeSearch, search: openSearch });
 
   return (
     <GestureHandlerRootView style={styles.root}>

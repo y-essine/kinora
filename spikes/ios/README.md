@@ -36,3 +36,36 @@ A free Apple ID's apps stop opening after 7 days: Run again from Xcode.
       -configuration Release -sdk iphoneos -derivedDataPath build -jobs 8
     npx expo start --lan --port 8091 &   # Metro
     CONFIG=Release VARIANT=dev scripts/ios-install.sh   # as Kinora Dev; VARIANT=main replaces Kinora
+
+## Dev loop (`scripts/kdev`, no phone needed for UI work)
+
+`scripts/kdev help` lists everything. State (shots, logs, pids) lives in `~/.cache/kdev`.
+
+**Web preview**: the app on react-native-web in headless Chromium (iPhone 16 Pro: 402x874 CSS px at 3x, dark,
+safe area emulated), with the native engine replaced by a JS mock with fixtures (`app/src/dev/mock`;
+`app/modules/kinora/index.web.ts`). No window, no network, no YouTube.
+
+    scripts/kdev web-shot player -o out.png            # a screen: home | search | player | decks | mini
+    scripts/kdev web-shot search q=house --fixture empty
+    scripts/kdev web-shot player --fixture mixing      # fixtures: playing (default) paused mixing empty signedout error
+    scripts/kdev web-shots                             # a default set + contact.png (one image, all screens)
+    scripts/kdev stop                                  # stops the web dev server it started (:8092) and the bridge
+
+The first shot starts `expo start --web` on :8092 and leaves it running (reloads in a second or two); clocks are
+frozen unless `--live`. The same URL works in any browser: `http://localhost:8092/?screen=decks&fixture=mixing`.
+New screens: register them with `useDevScreens({ name: () => ... })` (`src/dev/devNav.ts`), e.g. a `router.push`.
+Web only: `modules/kinora/index.web.ts` must keep the native API (the compiler checks it), `expo-symbols` is
+swapped for SVG stand-ins (`src/dev/web/expo-symbols.web.tsx`, via `scripts/kdev/metro-web.js`).
+
+**Device bridge**: `kdev serve` (Node, :8093) and the app (Kinora Dev builds: bundle id ending `.dev`, or `__DEV__`)
+connect by WebSocket to the host in the app's `ip.txt`. It cannot run code, only open a named screen and report state.
+
+    scripts/kdev serve                                 # once; prints the ufw rule the phone needs
+    sudo ufw allow from 172.20.10.0/28 to any port 8093 proto tcp
+    scripts/kdev nav player | nav decks | nav search q=house
+    scripts/kdev state | logs -f | shot -o out.png | reload
+
+`shot` is `pymobiledevice3 developer dvt screenshot` shrunk to 1/3; `reload` asks Metro (:8091) to reload the JS
+without stopping audio. The bridge needs a native build made after `devInfo` was added to `KinoraModule.swift`
+(older binaries connect only in `__DEV__`). Try it without the phone: open `http://localhost:8092/?bridge=1` in
+a browser, then `scripts/kdev nav decks --to web`.

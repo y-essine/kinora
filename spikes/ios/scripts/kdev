@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# kdev: the Kinora iOS dev loop (web previews, device bridge). `scripts/kdev help`.
+exec node "$(dirname "$(readlink -f "$0")")/../app/scripts/kdev/cli.mjs" "$@"
