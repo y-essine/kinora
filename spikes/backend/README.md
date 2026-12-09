@@ -1,0 +1,74 @@
+# kinora-server
+
+Kinora's backend: accounts, library sync between devices, a shared track-analysis cache, and live
+sessions (remote control, party, listen together). One Rust binary (axum + tokio) over one Postgres.
+
+- `scripts/test.sh`: every test, against a throwaway local Postgres it starts if needed.
+- `cargo run` with the variables in `deploy/.env.example` (plus `DATABASE_URL`) serves on `KINORA_BIND`
+  (default `0.0.0.0:8080`). It runs the migrations itself at start.
+- `deploy/`: Dockerfile and a compose file with Postgres and Caddy (TLS). Not deployed yet.
+
+## Accounts
+
+No passwords: an email gets a 6-digit code, and the code gets tokens.
+
+| | |
+|---|---|
+| `POST /v1/auth/code {email}` | Mails a code (10 minutes, 5 tries, 5 codes per hour per email). 204. |
+| `POST /v1/auth/verify {email, code, device?}` | `{access, refresh, expires_in, user}`. Creates the account the first time. |
+| `POST /v1/auth/refresh {refresh}` | A new pair. Every refresh token works once; a reused one revokes its whole family (stolen token). |
+| `POST /v1/auth/logout {refresh}` | Revokes that device's family. |
+| `GET /v1/me` | The user. |
+
+`access` is a 15-minute HS256 JWT, sent as `Authorization: Bearer`, checked without the database.
+`refresh` is opaque, kept hashed, valid 60 days. Codes are kept hashed with a server pepper.
+YouTube cookies never reach this server: they stay on the device.
+
+Mail: `mail::Mailer`. Until an SMTP or API mailer is plugged in, `KINORA_LOG_CODES=1` writes codes to the log.
+
+## Library sync
+
+Documents `(kind, key) -> JSON`, kinds `like`, `playlist`, `history`, `setting`, `source`.
+
+| | |
+|---|---|
+| `GET /v1/library?since=<cursor>&limit=500` | `{changes, cursor, more}`: every change after `cursor`, in order, tombstones included. |
+| `PUT /v1/library/{kind}/{key} {body, if_version?}` | Writes. With `if_version`, a stale write gets 409 with `current` to merge. |
+| `DELETE /v1/library/{kind}/{key}?if_version=` | Tombstone. |
+| `POST /v1/library/batch {writes: [{kind, key, body|null, if_version?}]}` | Up to 500; `{written, conflicts}`. |
+
+A device keeps its last `cursor`, pulls on start and on resume, and pushes its writes as they happen.
+
+## Shared analysis
+
+Beat grid, structure, loudness and key per YouTube video, under the analysis version that made them.
+The first device to analyse a song uploads it, and every other one downloads it instead of decoding.
+
+| | |
+|---|---|
+| `GET /v1/analysis/{video}?version=` | The analysis, or 404. |
+| `PUT /v1/analysis/{video}?version= <json>` | Keeps the first upload; later ones count as confirmations. `{new, confirmations}`. |
+| `POST /v1/analysis/lookup {ids, version}` | Up to 100 at once: `{id: analysis}` for the ones known. |
+
+## Sessions
+
+| | |
+|---|---|
+| `POST /v1/sessions {mode}` | `remote`, `party` or `listen`. `{id, code, mode, host, closed}`; the code is 6 letters to share. |
+| `POST /v1/sessions/join {code}` | Joins. A `remote` session only takes the host's own devices (same account). |
+| `GET /v1/sessions/{id}` | The session, its members, who is online. |
+| `POST /v1/sessions/{id}/close` | Host only; everyone connected gets `{"t":"closed"}`. |
+| `GET /v1/sessions/{id}/ws?token=<access>` | The live channel. |
+
+The live channel carries an ordered event log; the server stores and relays, and never plays anything.
+The host's engine decides what plays and where each mix starts, and every device carries it out itself.
+
+Client to server:
+- `{"t":"hello","after":seq}`: answered with `welcome` (the mode, host, current `seq`, `server_ms`, members, and up to 500 events after `seq`).
+- `{"t":"event","body":{"kind":...}}`: appended with the next `seq` and sent to everyone, the author included (its confirmation).
+- `{"t":"ping","c":<client ms>}`: answered with `{"t":"pong","c","s":<server ms>}`. Several of these give each device its offset to the server clock; a "listen together" mix is scheduled in server time.
+
+Server to client: `welcome`, `event {seq, author, body, at}`, `presence {members}`, `pong`, `error {message}`, `closed`.
+Events can arrive both in `welcome` and live around a reconnect: keep the highest `seq` seen and drop the ones at or below it.
+
+Who may send what: the host anything. Members of a `party`: `queue.add`, `vote`, `chat`, `reaction`. Members of a `listen` session: `chat`, `reaction`. Members of a `remote` session: `chat`.

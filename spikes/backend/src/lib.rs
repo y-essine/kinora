@@ -1,0 +1,47 @@
+//! Kinora's backend: accounts (email codes), library sync, the shared analysis cache and live
+//! sessions, over one Postgres. See README.md for the API.
+
+pub mod analysis;
+pub mod auth;
+pub mod config;
+pub mod error;
+pub mod library;
+pub mod mail;
+pub mod sessions;
+
+use std::sync::Arc;
+
+use axum::{Json, Router, extract::State, routing::get};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tower_http::{cors::CorsLayer, limit::RequestBodyLimitLayer, trace::TraceLayer};
+
+pub use config::Config;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: PgPool,
+    pub cfg: Arc<Config>,
+    pub mailer: Arc<dyn mail::Mailer>,
+    pub hub: Arc<sessions::Hub>,
+}
+
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+pub fn app(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .merge(auth::routes())
+        .merge(library::routes())
+        .merge(analysis::routes())
+        .merge(sessions::routes())
+        .layer(RequestBodyLimitLayer::new(1024 * 1024))
+        .layer(CorsLayer::permissive())
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+async fn health(State(s): State<AppState>) -> Json<Value> {
+    let db = sqlx::query_scalar::<_, i32>("select 1").fetch_one(&s.db).await.is_ok();
+    Json(json!({ "ok": db, "db": db, "live": sessions::live_rooms(&s.hub) }))
+}
