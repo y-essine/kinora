@@ -111,7 +111,7 @@ export const playlists: Item[] = [
   list('playlist', 'PLmock2', 'Sunday morning', 'You · 18 songs', '18', false),
   list('playlist', 'PLmock3', 'Focus', 'You · 64 songs', '64', false),
   list('album', 'MPREmock4', 'Glass Hours (Album)', 'Pale Harbor · 2025', '11', false),
-  list('playlist', 'PLmock5', 'Liked music', 'Auto playlist · 311 songs', '311', false),
+  { ...list('playlist', 'LL', 'Liked music', 'Auto playlist · 311 songs', '311', false), cover: '', thumb: '' },
 ];
 
 export const chips: Chip[] = [

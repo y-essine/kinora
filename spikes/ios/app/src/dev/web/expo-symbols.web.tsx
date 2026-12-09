@@ -16,6 +16,16 @@ const FILL = { fill: 'currentColor', stroke: 'none' } as const;
 const LINE = { fill: 'none', stroke: 'currentColor', strokeLinecap: 'round', strokeLinejoin: 'round' } as const;
 
 const glyphs: Record<string, { w?: number; body: ReactElement }> = {
+  'heart.fill': { body: <path d="M12 20.5s-8-4.9-8-11a4.5 4.5 0 0 1 8-2.8 4.5 4.5 0 0 1 8 2.8c0 6.1-8 11-8 11z" {...FILL} /> },
+  'person.fill': { body: <g {...FILL}><circle cx="12" cy="8" r="4" /><path d="M4 20.5c0-4.4 3.6-7 8-7s8 2.6 8 7z" /></g> },
+  person: { body: <g {...LINE} strokeWidth="1.8"><circle cx="12" cy="8" r="4" /><path d="M4 20.5c0-4.4 3.6-7 8-7s8 2.6 8 7z" /></g> },
+  'slider.horizontal.3': { body: <g {...LINE} strokeWidth="1.8"><path d="M4 7h9M17 7h3M4 17h3M11 17h9" /><circle cx="15" cy="7" r="2" /><circle cx="9" cy="17" r="2" /></g> },
+  'text.badge.plus': { body: <g {...LINE} strokeWidth="1.8"><path d="M4 7h10M4 12h10M4 17h7M18 14v6M15 17h6" /></g> },
+  'clock.arrow.circlepath': { body: <g {...LINE} strokeWidth="1.8"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4v3.5H8" /><path d="M12 8v4.5l3 1.8" /></g> },
+  'circle.lefthalf.filled': { body: <g><circle cx="12" cy="12" r="8" {...LINE} strokeWidth="1.8" /><path d="M12 4a8 8 0 0 0 0 16z" {...FILL} /></g> },
+  'appletvremote.gen4': { body: <g {...LINE} strokeWidth="1.8"><rect x="7" y="2.5" width="10" height="19" rx="3" /><circle cx="12" cy="8" r="2" /></g> },
+  'person.3': { body: <g {...LINE} strokeWidth="1.7"><circle cx="12" cy="8" r="3" /><circle cx="5" cy="10" r="2.2" /><circle cx="19" cy="10" r="2.2" /><path d="M7 19c0-3 2.2-5 5-5s5 2 5 5M1.5 18c0-2 1.4-3.5 3.5-3.5M22.5 18c0-2-1.4-3.5-3.5-3.5" /></g> },
+  headphones: { body: <g {...LINE} strokeWidth="1.8"><path d="M4 15v-3a8 8 0 0 1 16 0v3" /><rect x="3" y="14" width="4" height="7" rx="1.5" /><rect x="17" y="14" width="4" height="7" rx="1.5" /></g> },
   'play.fill': { body: <path d="M7 4.6v14.8a1 1 0 0 0 1.5.9l12-7.4a1 1 0 0 0 0-1.7l-12-7.4A1 1 0 0 0 7 4.6z" {...FILL} /> },
   'pause.fill': {
     body: (

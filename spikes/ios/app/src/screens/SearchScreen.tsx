@@ -208,7 +208,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: space.s,
     marginHorizontal: space.l,
-    marginTop: 70,
+    marginTop: 104,
     height: 40,
     paddingHorizontal: space.m,
     borderRadius: radius.button,

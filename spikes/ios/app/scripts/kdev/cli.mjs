@@ -262,13 +262,15 @@ function report(problems) {
 }
 
 const SET = [
-  ['home-empty', 'home', {}, 'empty'],
   ['home', 'home', {}, 'playing'],
+  ['home-signedout', 'home', {}, 'signedout'],
   ['search', 'search', { q: 'house' }, 'playing'],
+  ['library', 'library', {}, 'playing'],
+  ['session', 'session', {}, 'playing'],
   ['player', 'player', {}, 'playing'],
-  ['player-paused', 'player', {}, 'paused'],
-  ['mixing', 'player', {}, 'mixing'],
-  ['decks', 'decks', {}, 'playing'],
+  ['player-mixing', 'player', {}, 'mixing'],
+  ['lyrics', 'lyrics', {}, 'playing'],
+  ['lyrics-mixing', 'lyrics', {}, 'mixing'],
   ['decks-mixing', 'decks', {}, 'mixing'],
 ];
 
@@ -294,9 +296,14 @@ async function webShots(flags) {
   const sheet = path.join(dir, 'contact.png');
   const args = [];
   for (const f of files) args.push('-label', path.basename(f, '.png'), f);
-  const r = spawnSync(
-    'magick',
-    ['montage', ...args, '-tile', '4x2', '-geometry', '603x1311+14+14', '-background', '#16161a', '-fill', '#cfcfd4', '-pointsize', '26', sheet],
+  // ImageMagick 7 (`magick montage`), else 6 (`montage`, e.g. on Ubuntu).
+  const im = (cmd, a) => {
+    const r7 = spawnSync('magick', [cmd, ...a], { stdio: 'inherit' });
+    return r7.status === 0 ? r7 : spawnSync(cmd === 'montage' ? 'montage' : 'convert', a, { stdio: 'inherit' });
+  };
+  const r = im(
+    'montage',
+    [...args, '-tile', '5x2', '-geometry', '603x1311+14+14', '-background', '#16161a', '-fill', '#cfcfd4', '-pointsize', '26', sheet],
     { stdio: 'inherit' },
   );
   if (r.status !== 0) die('magick montage failed');
@@ -386,7 +393,8 @@ function deviceShot(flags) {
     die(`No screenshot: is the phone plugged in, unlocked, and usbmuxd running?\n${(r.stderr || r.stdout || '').trim().split('\n').slice(-3).join('\n')}`);
   }
   // 16-bit 1290x2796 -> 8-bit 1/3 size, small enough to read.
-  const m = spawnSync('magick', [raw, '-depth', '8', '-resize', '33.333%', out], { stdio: 'inherit' });
+  let m = spawnSync('magick', [raw, '-depth', '8', '-resize', '33.333%', out], { stdio: 'inherit' });
+  if (m.status !== 0) m = spawnSync('convert', [raw, '-depth', '8', '-resize', '33.333%', out], { stdio: 'inherit' });
   fs.rmSync(raw, { force: true });
   if (m.status !== 0) die('magick failed');
   console.log(out);
