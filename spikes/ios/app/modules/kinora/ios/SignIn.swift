@@ -71,7 +71,10 @@ final class SignInController: UIViewController, WKNavigationDelegate, WKHTTPCook
       webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
       webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
     ])
-    let next = "https://m.youtube.com/?app=m&persist_app=1"
+    // Through YouTube's own sign-in handler: it turns Google's cookies into a YouTube session (LOGIN_INFO).
+    // Going straight to a YouTube page leaves that out: Home still works on Google's cookies, but
+    // anything that checks the session (the account's playlists) says the sign-in did not work.
+    let next = "https://www.youtube.com/signin?action_handle_signin=true&app=desktop&hl=en&next=%2F"
     let allowed = CharacterSet.alphanumerics
     let url = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue="
       + (next.addingPercentEncoding(withAllowedCharacters: allowed) ?? next)
@@ -114,7 +117,11 @@ final class SignInController: UIViewController, WKNavigationDelegate, WKHTTPCook
     let host = webView.url?.host ?? ""
     log("loaded \(host)\(webView.url?.path ?? "")")
     // A YouTube page (not Google's accounts.youtube.com hop) that loaded: YouTube has set its cookies.
-    if (host == "youtube.com" || host.hasSuffix(".youtube.com")) && host != "accounts.youtube.com" { checkCookies(final: true) }
+    // LOGIN_INFO normally comes with it; if not, give the page a moment before settling for less.
+    if (host == "youtube.com" || host.hasSuffix(".youtube.com")) && host != "accounts.youtube.com" {
+      checkCookies()
+      DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.checkCookies(final: true) }
+    }
   }
 
   func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

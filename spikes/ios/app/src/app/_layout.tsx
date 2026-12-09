@@ -13,6 +13,8 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import * as Kinora from '../../modules/kinora';
 import { useDevNav, useDevScreens } from '../dev/devNav';
 import { DjProvider } from '../state/dj';
+import { useLibrarySync } from '../data/library';
+import { Toasts } from '../ui/Toast';
 import { ink, type } from '../ui/tokens';
 
 export default function Root() {
@@ -27,8 +29,12 @@ export default function Root() {
     player: () => router.navigate({ pathname: '/player', params: { view: 'player' } }),
     lyrics: () => router.navigate({ pathname: '/player', params: { view: 'lyrics' } }),
     decks: () => router.navigate({ pathname: '/player', params: { view: 'decks' } }),
+    liked: () => router.navigate('/list/liked'),
+    list: (p) => router.navigate({ pathname: '/list/[id]', params: { id: p.id ?? 'liked' } }),
+    add: () => router.navigate('/add'),
   });
   useDevNav();
+  useLibrarySync();
   const failed = Kinora.startError();
 
   return (
@@ -40,7 +46,13 @@ export default function Root() {
           <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: ink.bg } }}>
             <Stack.Screen name="(tabs)" />
             <Stack.Screen name="player" options={{ presentation: 'modal', contentStyle: { backgroundColor: '#111113' } }} />
+            <Stack.Screen
+              name="add"
+              options={{ presentation: 'formSheet', sheetAllowedDetents: [0.6, 1], sheetGrabberVisible: false, contentStyle: { backgroundColor: ink.raised } }}
+            />
+            <Stack.Screen name="list/[id]" />
           </Stack>
+          <Toasts />
         </DjProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>

@@ -1,10 +1,21 @@
 import { useRouter } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
-import Animated, { useAnimatedStyle, useDerivedValue, type SharedValue } from 'react-native-reanimated';
+import * as Haptics from 'expo-haptics';
+import Animated, {
+  useAnimatedReaction,
+  useAnimatedStyle,
+  useDerivedValue,
+  useSharedValue,
+  withSequence,
+  withTiming,
+  type SharedValue,
+} from 'react-native-reanimated';
+import { scheduleOnRN } from 'react-native-worklets';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Kinora from '../../modules/kinora';
-import type { Snapshot } from '../../modules/kinora';
+import type { Snapshot, TrackView } from '../../modules/kinora';
+import { toggleLike, useLiked } from '../data/library';
 import { prefetchLyrics, useLyrics } from '../data/lyrics';
 import { Decks } from '../Decks';
 import { Icon } from '../Icon';
@@ -19,7 +30,7 @@ import { Press } from '../ui/Press';
 import { Turntable } from '../ui/Turntable';
 import { UpNext } from '../ui/UpNext';
 import { WavyBar } from '../ui/WavyBar';
-import { ink, radius, space, type } from '../ui/tokens';
+import { ease, ink, radius, space, type } from '../ui/tokens';
 import { useAnimatedPalette, type AnimatedPalette } from '../ui/usePalette';
 import { playing } from '../useDj';
 
@@ -106,6 +117,7 @@ function NowPlaying({
   const surface = useAnimatedStyle(() => ({ backgroundColor: palette.surface.value }));
   const [dragging, setDragging] = useState(false);
   const isPlaying = playing(snap);
+  const router = useRouter();
 
   return (
     <ScrollView
@@ -125,13 +137,19 @@ function NowPlaying({
         />
       </View>
 
-      <View style={styles.names}>
-        <Text style={[type.title, styles.centered, { color: ink.text, fontSize: 24 }]} numberOfLines={2}>
-          {track.title}
-        </Text>
-        <Text style={[type.bodyMedium, styles.centered, { color: ink.dim, fontSize: 16 }]} numberOfLines={1}>
-          {track.artist}
-        </Text>
+      <View style={styles.namesRow}>
+        <Press onPress={() => router.push('/add')} accessibilityLabel="Add to a playlist" style={styles.side} scale={0.88}>
+          <Icon name="plus.circle" size={24} tint={ink.dim} />
+        </Press>
+        <View style={styles.names}>
+          <Text style={[type.title, styles.centered, { color: ink.text, fontSize: 24 }]} numberOfLines={2}>
+            {track.title}
+          </Text>
+          <Text style={[type.bodyMedium, styles.centered, { color: ink.dim, fontSize: 16 }]} numberOfLines={1}>
+            {track.artist}
+          </Text>
+        </View>
+        <LikeButton track={track} accent={palette.accent} />
       </View>
 
       <View style={{ marginTop: space.l }}>
@@ -191,6 +209,38 @@ function NowPlaying({
       </View>
     </ScrollView>
   );
+}
+
+/** The heart: keeps the song in Liked songs (synced), a pop of the cover's colour when on. */
+function LikeButton({ track, accent }: { track: TrackView; accent: SharedValue<string> }) {
+  const liked = useLiked(track.id);
+  const pop = useSharedValue(1);
+  const style = useAnimatedStyle(() => ({ transform: [{ scale: pop.value }] }));
+  return (
+    <Press
+      onPress={() => {
+        Haptics.impactAsync(liked ? Haptics.ImpactFeedbackStyle.Light : Haptics.ImpactFeedbackStyle.Medium);
+        pop.value = withSequence(withTiming(0.8, { duration: 90, easing: ease }), withTiming(1, { duration: 160, easing: ease }));
+        toggleLike(track);
+      }}
+      accessibilityLabel={liked ? 'Remove from Liked songs' : 'Add to Liked songs'}
+      style={styles.side}
+      scale={1}
+    >
+      <Animated.View style={style}>
+        {liked ? <AccentHeart accent={accent} /> : <Icon name="heart" size={24} tint={ink.dim} />}
+      </Animated.View>
+    </Press>
+  );
+}
+
+function AccentHeart({ accent }: { accent: SharedValue<string> }) {
+  const [color, setColor] = useState(accent.value);
+  useAnimatedReaction(
+    () => accent.value,
+    (c) => scheduleOnRN(setColor, c),
+  );
+  return <Icon name="heart.fill" size={24} tint={color} />;
 }
 
 function mixLine(snap: Snapshot): string {
@@ -267,18 +317,9 @@ const styles = StyleSheet.create({
   segmentOn: { backgroundColor: ink.text },
   deck: { alignItems: 'center', marginTop: space.m },
   centered: { textAlign: 'center' },
-  names: { marginTop: space.xl, gap: 4, alignItems: 'center' },
-  seek: { marginTop: space.l },
-  seekHit: { height: 24, justifyContent: 'center' },
-  seekTrack: { height: 4, borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.25)', overflow: 'hidden' },
-  seekFill: { height: 4, backgroundColor: ink.text },
-  knob: { position: 'absolute', left: 0, width: 12, height: 12, borderRadius: 6, backgroundColor: ink.text },
-  times: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 2 },
-  tabular: { fontVariant: ['tabular-nums'] },
-  controls: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: space.m },
-  side: { width: 44 },
-  skip: { width: 60, height: 60, alignItems: 'center', justifyContent: 'center' },
-  play: { width: 72, height: 72, borderRadius: 36, backgroundColor: ink.text, alignItems: 'center', justifyContent: 'center' },
+  namesRow: { marginTop: space.xl, flexDirection: 'row', alignItems: 'center', gap: space.s },
+  names: { flex: 1, minWidth: 0, gap: 4, alignItems: 'center' },
+  side: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   next: {
     marginTop: space.l,
     flexDirection: 'row',

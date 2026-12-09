@@ -1,4 +1,5 @@
 import { requireOptionalNativeModule } from 'expo';
+import { tame } from './tame';
 
 /** A cover's colours, each already at a lightness white text reads on. */
 export type Palette = {
@@ -43,7 +44,7 @@ export async function paletteOf(url: string | null | undefined): Promise<Palette
   } catch {
     found = null;
   }
-  const palette = found ?? NEUTRAL;
+  const palette = found ? tame(found) : NEUTRAL;
   known.set(url, palette);
   return palette;
 }

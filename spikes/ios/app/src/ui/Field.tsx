@@ -48,6 +48,9 @@ const styles = StyleSheet.create({
     color: ink.text,
     fontFamily: font.semibold,
     fontSize: 17,
+    // Set even when 0: iOS reuses text fields, and a reused one keeps its old spacing otherwise.
+    letterSpacing: 0,
+    textAlign: 'left',
   },
   big: { height: 64, fontFamily: font.heavy, fontSize: 26, letterSpacing: 4, textAlign: 'center' },
   focused: { backgroundColor: 'rgba(255,255,255,0.12)' },

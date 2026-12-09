@@ -38,7 +38,7 @@ export function GeneratedCover({
           backgroundColor: 'rgba(255,255,255,0.14)',
         }}
       />
-      {small ? (
+      {small || glyph ? (
         <View style={StyleSheet.absoluteFill}>
           <View style={styles.centre}>
             <Icon name={glyph ?? 'infinity'} size={size * 0.4} tint={ink.text} />
