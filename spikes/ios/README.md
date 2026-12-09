@@ -69,3 +69,34 @@ connect by WebSocket to the host in the app's `ip.txt`. It cannot run code, only
 without stopping audio. The bridge needs a native build made after `devInfo` was added to `KinoraModule.swift`
 (older binaries connect only in `__DEV__`). Try it without the phone: open `http://localhost:8092/?bridge=1` in
 a browser, then `scripts/kdev nav decks --to web`.
+
+## Updates over the air (`scripts/kinora-publish`)
+
+A release build ("Kinora", not Kinora Dev) takes new JavaScript from kinora-server without a cable. Native
+changes still need an install.
+
+    scripts/kinora-publish --note "what changed"   # bundle this checkout's JS, sign it, upload it
+    scripts/kinora-publish --list                  # what the server has; * is what phones get
+    scripts/kinora-publish --rollback              # publish again what the update before the newest had
+    scripts/kinora-publish --rollback builtin      # send phones back to the JS built into the app
+
+- **When phones get it**: the app asks the server 3 s after it opens and when it comes back to the front (at
+  most hourly), downloads in the background, and runs the update from the next cold launch. Settings > About
+  shows what runs ("Built in" or "Update 2026-12-09 14:32", then the native build's id); tapping that line
+  checks now.
+- **Runtime**: an update is made for exactly one native build. Its id is a hash of the linker UUIDs of the
+  app's executable and frameworks (`app/scripts/ota/runtime.mjs`, the same in `Ota.swift`), so any native
+  change gives a new one with nothing to bump. `scripts/ios-install.sh` records the build it installs in
+  `~/.config/kinora/ota-installs.tsv`; `kinora-publish` publishes for the last one installed as Kinora and
+  refuses when `ios/build` has moved on since, until `--runtime installed` or `--runtime built` says which.
+- **Signing**: the manifest (every file with its SHA-256) is signed with the Ed25519 key in
+  `~/.config/kinora/ota-key` (`kinora-publish --init` makes it; never in git; back it up: a phone only takes
+  updates signed with the key its build has in `modules/kinora/ios/OtaKey.swift`). The server takes uploads
+  signed with the same key (`KINORA_OTA_PUBKEY`), and the phone checks the signature and every file again.
+- **Never stuck**: an installed update is on trial until the JS reports it came up (3 s after the first
+  screen). Opened twice without that, it is dropped for the update before it, or the built-in JS, and not
+  installed again. A phone never goes to an update older than what it has, so a rollback is a new, newer
+  update with the older files (nothing is uploaded again). Installing a build over the cable drops whatever
+  was downloaded before.
+- Try it without a phone: `kinora-publish --dry-run --out /tmp/ota` (bundle + signed manifest, no upload), or
+  `--base http://127.0.0.1:PORT` against a local kinora-server started with `KINORA_OTA_PUBKEY`.

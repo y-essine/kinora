@@ -31,6 +31,7 @@ async fn server() -> Server {
         jwt_secret: "test-secret-test-secret-test-secret!".into(),
         code_pepper: "pepper".into(),
         log_codes: false,
+        ota_pubkey: Some(ota_key().verifying_key().to_bytes()),
     };
     let state = AppState { db, cfg: Arc::new(cfg), mailer: Arc::new(mail.clone()), hub: Arc::new(Hub::default()) };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -387,4 +388,150 @@ async fn name_only_accounts_and_pairing_a_second_device() {
     assert_eq!(second["user"]["id"], json!(t.user.id));
     assert_eq!(srv.post("/v1/auth/pair/claim", None, json!({ "code": code })).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(srv.post("/v1/auth/pair/claim", None, json!({ "code": "ZZZZZZ" })).await.0, StatusCode::UNAUTHORIZED);
+}
+
+// App updates (src/ota.rs).
+
+fn ota_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[7u8; 32])
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(bytes).unwrap();
+    enc.finish().unwrap()
+}
+
+/// A signed manifest for these files: `{manifest, signature}` as the publish script sends it.
+fn ota_update(key: &ed25519_dalek::SigningKey, id: &str, runtime: &str, created: i64, files: &[(&str, &[u8])]) -> Value {
+    use base64::Engine;
+    use ed25519_dalek::Signer;
+    let files: Vec<Value> = files.iter().map(|(path, bytes)| json!({ "path": path, "sha256": sha256(bytes), "size": bytes.len() })).collect();
+    let manifest = json!({ "v": 1, "id": id, "channel": "main", "runtime": runtime, "created": created, "bundle": "main.jsbundle", "files": files }).to_string();
+    let signature = base64::engine::general_purpose::STANDARD.encode(key.sign(manifest.as_bytes()).to_bytes());
+    json!({ "manifest": manifest, "signature": signature })
+}
+
+impl Server {
+    async fn put_blob(&self, sha: &str, body: Vec<u8>) -> StatusCode {
+        self.http.put(format!("{}/v1/app/blobs/{sha}", self.base)).body(body).send().await.unwrap().status()
+    }
+
+    async fn latest_update(&self, query: &str) -> (StatusCode, Value) {
+        let res = self.http.get(format!("{}/v1/app/update?{query}", self.base)).send().await.unwrap();
+        let status = res.status();
+        (status, res.json().await.unwrap_or(Value::Null))
+    }
+}
+
+#[tokio::test]
+async fn an_app_update_is_offered_once_every_signed_file_is_stored() {
+    let srv = server().await;
+    let key = ota_key();
+    let bundle = vec![0xC6u8; 300_000];
+    let icon = b"png bytes".to_vec();
+    let one = ota_update(&key, "one", "rt-a", 1_000, &[("main.jsbundle", &bundle), ("assets/img/icon@2x.png", &icon)]);
+
+    let (s, body) = srv.post("/v1/app/updates", None, one.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["complete"], false);
+    assert_eq!(body["missing"].as_array().unwrap().len(), 2);
+    // Not offered while files are missing.
+    assert_eq!(srv.latest_update("runtime=rt-a").await.0, StatusCode::NO_CONTENT);
+
+    // A file nobody signed for is refused, and so are bytes that don't hash to the name.
+    assert_eq!(srv.put_blob(&sha256(b"stranger"), gzip(b"stranger")).await, StatusCode::NOT_FOUND);
+    assert_eq!(srv.put_blob(&sha256(&bundle), gzip(b"something else")).await, StatusCode::BAD_REQUEST);
+    assert_eq!(srv.put_blob(&sha256(&bundle), bundle.clone()).await, StatusCode::BAD_REQUEST);
+    assert_eq!(srv.put_blob(&sha256(&icon), gzip(&vec![0u8; 5_000_000])).await, StatusCode::BAD_REQUEST);
+
+    assert_eq!(srv.put_blob(&sha256(&bundle), gzip(&bundle)).await, StatusCode::CREATED);
+    assert_eq!(srv.latest_update("runtime=rt-a").await.0, StatusCode::NO_CONTENT);
+    assert_eq!(srv.put_blob(&sha256(&icon), gzip(&icon)).await, StatusCode::CREATED);
+    assert_eq!(srv.put_blob(&sha256(&icon), gzip(&icon)).await, StatusCode::OK);
+
+    // Offered now, as the exact signed text; only to this native build, and not to a phone that has it.
+    let (s, body) = srv.latest_update("runtime=rt-a&channel=main").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["manifest"], one["manifest"]);
+    assert_eq!(body["signature"], one["signature"]);
+    assert_eq!(srv.latest_update("runtime=rt-a&current=one").await.0, StatusCode::NO_CONTENT);
+    assert_eq!(srv.latest_update("runtime=rt-b").await.0, StatusCode::NO_CONTENT);
+    assert_eq!(srv.latest_update("runtime=rt-a&channel=beta").await.0, StatusCode::NO_CONTENT);
+
+    // The file comes back gzipped, byte for byte.
+    let res = srv.http.get(format!("{}/v1/app/blobs/{}", srv.base, sha256(&bundle))).send().await.unwrap();
+    assert_eq!(res.headers()["content-encoding"], "gzip");
+    let mut plain = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&res.bytes().await.unwrap()[..]), &mut plain).unwrap();
+    assert_eq!(plain, bundle);
+    let res = srv.http.get(format!("{}/v1/app/blobs/{}", srv.base, sha256(b"stranger"))).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // A newer one replaces it; a rollback is a still newer manifest naming the first one's files: nothing to upload.
+    let worse = vec![0xBAu8; 1000];
+    let two = ota_update(&key, "two", "rt-a", 2_000, &[("main.jsbundle", &worse), ("assets/img/icon@2x.png", &icon)]);
+    let (_, body) = srv.post("/v1/app/updates", None, two.clone()).await;
+    assert_eq!(body["missing"], json!([sha256(&worse)]));
+    assert_eq!(srv.put_blob(&sha256(&worse), gzip(&worse)).await, StatusCode::CREATED);
+    let (_, body) = srv.latest_update("runtime=rt-a&current=one").await;
+    assert_eq!(body["manifest"], two["manifest"]);
+    let back = ota_update(&key, "three", "rt-a", 3_000, &[("main.jsbundle", &bundle), ("assets/img/icon@2x.png", &icon)]);
+    let (s, body) = srv.post("/v1/app/updates", None, back.clone()).await;
+    assert_eq!((s, &body["complete"], &body["missing"]), (StatusCode::OK, &json!(true), &json!([])));
+    let (_, body) = srv.latest_update("runtime=rt-a&current=two").await;
+    assert_eq!(body["manifest"], back["manifest"]);
+
+    // The list: newest first, sizes from the manifest; `full` adds the signed text.
+    let list: Value = srv.http.get(format!("{}/v1/app/updates?runtime=rt-a", srv.base)).send().await.unwrap().json().await.unwrap();
+    let ids: Vec<&str> = list.as_array().unwrap().iter().map(|u| u["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["three", "two", "one"]);
+    assert_eq!(list[2]["size"], 300_009);
+    assert_eq!(list[2]["files"], 2);
+    assert!(list[0].get("manifest").is_none());
+    let full: Value = srv.http.get(format!("{}/v1/app/updates?full=true", srv.base)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(full[0]["manifest"], back["manifest"]);
+}
+
+#[tokio::test]
+async fn only_the_publishers_key_can_publish_and_an_id_is_used_once() {
+    let srv = server().await;
+    let key = ota_key();
+    let js = b"bundle".to_vec();
+    let good = ota_update(&key, "u1", "rt", 10, &[("main.jsbundle", &js)]);
+
+    // Another key, a changed manifest, a broken signature: all refused, nothing stored.
+    let stranger = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+    let (s, _) = srv.post("/v1/app/updates", None, ota_update(&stranger, "u1", "rt", 10, &[("main.jsbundle", &js)])).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let mut changed = good.clone();
+    changed["manifest"] = json!(good["manifest"].as_str().unwrap().replace("\"rt\"", "\"other\""));
+    assert_eq!(srv.post("/v1/app/updates", None, changed).await.0, StatusCode::FORBIDDEN);
+    let mut unsigned = good.clone();
+    unsigned["signature"] = json!("AAAA");
+    assert_eq!(srv.post("/v1/app/updates", None, unsigned).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(srv.put_blob(&sha256(&js), gzip(&js)).await, StatusCode::NOT_FOUND);
+
+    // Signed, but with a path that would leave the update's folder on the phone.
+    let (s, body) = srv.post("/v1/app/updates", None, ota_update(&key, "u0", "rt", 5, &[("../main.jsbundle", &js)])).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+
+    // The same manifest twice is a resumed upload; another manifest under a used id is refused.
+    assert_eq!(srv.post("/v1/app/updates", None, good.clone()).await.1["new"], true);
+    assert_eq!(srv.post("/v1/app/updates", None, good.clone()).await.1["new"], false);
+    let (s, _) = srv.post("/v1/app/updates", None, ota_update(&key, "u1", "rt", 99, &[("main.jsbundle", b"other")])).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    // An update with no files (back to the JS built into the app) is complete at once.
+    let (_, body) = srv.post("/v1/app/updates", None, ota_update(&key, "u2", "rt", 20, &[])).await;
+    assert_eq!(body["complete"], true);
+    let (s, body) = srv.latest_update("runtime=rt").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body["manifest"].as_str().unwrap().contains("\"u2\""));
 }

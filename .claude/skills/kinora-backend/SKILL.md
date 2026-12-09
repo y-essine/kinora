@@ -37,6 +37,13 @@ closes idle WebSockets after 100 s (the app pings every 10 s).
 - Live sessions: WebSocket, messages hello/event/ping → welcome/event/presence/pong/closed, plus the
   ephemeral `state` (host playback for listen-together; relayed, newest kept for late joiners, never stored).
 
+## App updates (src/ota.rs)
+
+`/v1/app/update`, `/v1/app/updates`, `/v1/app/blobs/{sha256}`: signed JS updates for the iOS app, stored in
+Postgres (`ota_updates`, `ota_files`, `ota_blobs`). No token: uploads must be signed with the key whose public
+half is `KINORA_OTA_PUBKEY` (ConfigMap in `~/vps/k8s/kinora/kinora.yaml`). Published from the laptop with
+`spikes/ios/scripts/kinora-publish` (see the kinora-ios skill); rows are never deleted.
+
 ## A fake second person: scripts/guest.mjs
 
 - Join the user's room: `node scripts/guest.mjs CODE --chatty --as NAME` (chat + reactions every 4 s).

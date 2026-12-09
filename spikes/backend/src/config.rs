@@ -11,6 +11,8 @@ pub struct Config {
     pub code_pepper: String,
     /// Log sign-in codes instead of mailing them (development only).
     pub log_codes: bool,
+    /// The Ed25519 public key app updates must be signed with (ota.rs). Without it nothing can be published.
+    pub ota_pubkey: Option<[u8; 32]>,
 }
 
 impl Config {
@@ -26,6 +28,7 @@ impl Config {
             jwt_secret,
             code_pepper: get("KINORA_CODE_PEPPER")?,
             log_codes: env::var("KINORA_LOG_CODES").is_ok_and(|v| v == "1"),
+            ota_pubkey: env::var("KINORA_OTA_PUBKEY").ok().filter(|v| !v.trim().is_empty()).map(|v| crate::ota::parse_pubkey(&v)).transpose()?,
         })
     }
 }

@@ -574,6 +574,19 @@ export function kept<T>(name: string): T | null {
   return text ? (JSON.parse(text) as T) : null;
 }
 
+// App updates: none in a browser, unless `?ota=update|pending` asks for a pretend one (Settings > About).
+export type { OtaStatus, OtaUpdate } from '../../../modules/kinora/index';
+export function otaStatus(): import('../../../modules/kinora/index').OtaStatus | null {
+  const demo = query.get('ota');
+  if (!demo) return null;
+  const update = { id: '20261209-143200-0a1b2c3d', created: Date.UTC(2026, 11, 9, 13, 32) };
+  return { enabled: false, runtime: '3fa9c1d2e4b5a697', channel: 'main', running: demo === 'builtin' ? null : update, pending: demo === 'pending' ? { id: 'next', created: update.created + 86400000 } : null, reverting: false, applied: update.id };
+}
+export function otaMarkGood() {}
+export function otaInstall(_manifest: string, _signature: string, _base: string): Promise<import('../../../modules/kinora/index').OtaStatus> {
+  return Promise.reject(new Error('no updates in the web preview'));
+}
+
 export function failed<T extends object>(answer: Answer<T>): answer is { error: string } {
   return 'error' in answer && typeof (answer as { error: unknown }).error === 'string';
 }

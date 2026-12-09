@@ -51,6 +51,20 @@ no AI attribution. The backend has its own skill: `kinora-backend`.
 4. If the phone vanished (install hangs, `kdev shot` fails) after the laptop locked: usbmuxd dropped it;
    the user runs `sudo systemctl restart usbmuxd` (sudo can't run from here).
 
+## Updates over the air (JS only, release builds; README "Updates over the air")
+
+- `scripts/kinora-publish [--note TEXT]` bundles this checkout's JS (export:embed + hermesc), signs the manifest
+  (Ed25519, `~/.config/kinora/ota-key`: never print or commit it) and uploads it to kinora-server; `--list`,
+  `--rollback [ID|builtin]`, `--runtime-id`, `--dry-run --out DIR`, `--base URL`.
+- An update fits one native build ("runtime": hash of the Mach-O UUIDs of the app and its frameworks,
+  `app/scripts/ota/runtime.mjs` = `Ota.swift`). `ios-install.sh` records what it installs; publish targets the
+  last `main` install and refuses when `ios/build` differs, until `--runtime installed|built`.
+- Phone side: `modules/kinora/ios/Ota.swift` (verify, install, trial of 2 launches, fall back), started from the
+  AppDelegate by `plugins/with-dev-bundle.js`; JS in `src/data/ota.ts` (check 3 s after launch and on return to
+  the app, hourly at most; `otaMarkGood`). Used from the next cold launch. Kinora Dev and Debug never use it.
+- Phones run update JS on the binary they have: new native functions must stay optional in JS
+  (`native?.fn?.()`), or publish only for builds that have them.
+
 ## Architecture worth knowing
 
 - Engine state: `useSnap()` (state/dj.tsx). React gets a snapshot only when more than the position

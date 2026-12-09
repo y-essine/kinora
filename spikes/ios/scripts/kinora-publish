@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# kinora-publish: sign and publish new JS for the installed Kinora iOS app (over the air). `scripts/kinora-publish --help`.
+exec node "$(dirname "$(readlink -f "$0")")/../app/scripts/ota/publish.mjs" "$@"

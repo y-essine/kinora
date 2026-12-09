@@ -20,6 +20,7 @@ import type { Snapshot } from '../../modules/kinora';
 import { ApiError, pairCode, signOut as signOutKinora, useAccount, type User } from '../api/client';
 import { appIconSupported, setAppIcon, useAppIcon } from '../data/appIcon';
 import { clearHistory, useHistory } from '../data/history';
+import { checkForUpdate, describeUpdate, useOtaStatus } from '../data/ota';
 import { clearPlays } from '../data/plays';
 import { openRecap, openWhatsNew } from '../recap/open';
 import { clearRecentSearches, useRecentSearches } from '../data/recents';
@@ -411,6 +412,13 @@ function appName(): string {
 function About() {
   const version = Constants.expoConfig?.version ?? '';
   const build = Constants.platform?.ios?.buildNumber;
+  // Which JS this is: the one built into the app or an update fetched since, and the native build's id.
+  const status = useOtaStatus();
+  const update = describeUpdate(status);
+  const check = async () => {
+    const result = await checkForUpdate(true);
+    toast(result === 'installed' ? 'Updated: close and reopen Kinora to use it' : result === 'failed' ? 'Could not check for updates' : 'Kinora is up to date');
+  };
   return (
     <Section title="About">
       <View style={styles.about}>
@@ -419,6 +427,11 @@ function About() {
         <Text style={[type.caption, { color: ink.dim, marginTop: 2 }]}>
           {['Version', version, build ? `(${build})` : ''].filter(Boolean).join(' ')}
         </Text>
+        {update ? (
+          <Press accessibilityLabel="Check for updates" disabled={!status?.enabled} onPress={check} hitSlop={8}>
+            <Text numberOfLines={1} style={[type.caption, { color: ink.faint, marginTop: 2, textAlign: 'center' }]}>{update}</Text>
+          </Press>
+        ) : null}
         <Text style={[type.caption, styles.credits]}>
           Two decks and a DJ that mixes for you. Music from YouTube, lyrics from LRCLIB. Made by Yessine.
         </Text>

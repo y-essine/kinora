@@ -53,6 +53,25 @@ The first device to analyse a song uploads it, and every other one downloads it 
 | `PUT /v1/analysis/{video}?version= <json>` | Keeps the first upload; later ones count as confirmations. `{new, confirmations}`. |
 | `POST /v1/analysis/lookup {ids, version}` | Up to 100 at once: `{id: analysis}` for the ones known. |
 
+## App updates (over the air)
+
+New JavaScript for the iOS app that is already on a phone (`src/ota.rs`; published with
+`spikes/ios/scripts/kinora-publish`, checked on the phone by `modules/kinora/ios/Ota.swift`). An update is a
+JSON manifest signed with the publisher's Ed25519 key, listing its files by SHA-256; the app verifies the
+signature and every hash itself, so the server is only a shelf. No account and no token: a manifest is taken
+only when its signature matches `KINORA_OTA_PUBKEY` (the public key, 32 bytes in base64; unset = nothing can
+be published), a file only when a stored manifest names its hash and the bytes match. Files live in Postgres
+(`ota_blobs`, gzipped, once per hash). Updates are never deleted, and an id is used once, so an old update
+can't be published again by someone who copied it; a rollback is a new update that names older files.
+
+| | |
+|---|---|
+| `GET /v1/app/update?runtime=&channel=main&current=` | The newest complete update for that native build: `{manifest, signature}` (the signed text and its signature), or 204 when `current` is it or there is none. |
+| `GET /v1/app/blobs/{sha256}` | A file, sent with `Content-Encoding: gzip`. |
+| `GET /v1/app/updates?channel=&runtime=&full=` | The last 50, newest first; `full=true` adds the manifests. |
+| `POST /v1/app/updates {manifest, signature}` | Stores a signed manifest; `{id, new, complete, missing: [sha256]}`. 403 on a wrong signature, 409 when the id is taken by another manifest. |
+| `PUT /v1/app/blobs/{sha256} <gzip>` | A missing file (up to 48 MB gzipped). 404 unless a manifest names it, 400 unless it hashes to it. The update is offered once none is missing. |
+
 ## Sessions
 
 | | |

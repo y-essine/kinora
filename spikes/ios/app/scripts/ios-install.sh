@@ -46,8 +46,19 @@ if [ "$CONFIG" != Release ]; then
     echo "WARNING: Metro is not answering on $HOST:$PORT (npx expo start --lan --port $PORT)"
 fi
 
+# Which native build goes on the phone ("runtime"): scripts/kinora-publish makes over-the-air JS updates for
+# exactly that one, and reads the last `main` line of this file to know it.
+record_install() {
+  local runtime dir=${XDG_CONFIG_HOME:-$HOME/.config}/kinora
+  runtime=$(node scripts/ota/runtime.mjs "$APP" 2>/dev/null) || return 0
+  mkdir -p "$dir"
+  printf '%s\t%s\t%s\t%s\n' "$runtime" "$VARIANT" "$(date '+%Y-%m-%d %H:%M')" "$(git rev-parse --short HEAD 2>/dev/null || true)" >> "$dir/ota-installs.tsv"
+  echo "Native build (runtime) $runtime"
+}
+
 for i in 1 2 3 4; do
   if "$XTOOL" install "$APP" 2>&1 | tr '\r' '\n' | grep -vE '^\s*$|%' | tee /dev/stderr | grep -q 'Successfully installed'; then
+    record_install
     exit 0
   fi
   echo "Install attempt $i failed; retrying…"

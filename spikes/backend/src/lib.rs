@@ -7,6 +7,7 @@ pub mod config;
 pub mod error;
 pub mod library;
 pub mod mail;
+pub mod ota;
 pub mod sessions;
 pub mod timing;
 
@@ -37,6 +38,8 @@ pub fn app(state: AppState) -> Router {
         .merge(analysis::routes())
         .merge(sessions::routes())
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
+        // After the limit above: app updates upload files larger than that (their own limits, see ota.rs).
+        .merge(ota::routes())
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         // Outermost: times everything below it (see timing.rs).

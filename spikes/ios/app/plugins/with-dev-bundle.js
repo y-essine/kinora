@@ -1,6 +1,9 @@
-// "Kinora Dev" (bundle id *.dev) takes its JavaScript from the laptop's Metro when Metro answers, even in
-// a Release build: a UI change is then `kdev reload` (seconds), not a native rebuild. Any other build, or
-// no Metro within half a second, runs the JS bundled in the app as usual.
+// Where a Release build takes its JavaScript from, in this order:
+// 1. "Kinora Dev" (bundle id *.dev): the laptop's Metro when it answers within half a second, so a UI
+//    change is `kdev reload` (seconds), not a native rebuild.
+// 2. Any other build: an update fetched over the air and verified for this native build, when one is
+//    installed (KinoraOta in modules/kinora/ios/Ota.swift; never for Kinora Dev).
+// 3. The JS bundled in the app.
 const { withAppDelegate } = require('expo/config-plugins');
 
 const HELPER = `
@@ -29,16 +32,32 @@ enum KinoraDevBundle {
 }
 `;
 
+const BUNDLED = 'Bundle.main.url(forResource: "main", withExtension: "jsbundle")';
+
+/** The AppDelegate with the bundle line patched; the same text when it already is. Exported for tests. */
+function patch(src) {
+  if (!src.includes('KinoraDevBundle')) {
+    if (!src.includes(`return ${BUNDLED}`)) throw new Error('with-dev-bundle: AppDelegate has no bundled-JS line to patch');
+    src = src.replace(`return ${BUNDLED}`, `return KinoraDevBundle.url() ?? ${BUNDLED}`);
+    src += HELPER;
+  }
+  if (!src.includes('KinoraOta.launchURL()')) {
+    const dev = `return KinoraDevBundle.url() ?? ${BUNDLED}`;
+    if (!src.includes(dev)) throw new Error('with-dev-bundle: AppDelegate has no dev-bundle line to patch');
+    src = src.replace(dev, `return KinoraDevBundle.url() ?? KinoraOta.launchURL() ?? ${BUNDLED}`);
+  }
+  // KinoraOta lives in the app's own native module (pod KinoraEngine). `internal`, as Expo's generated
+  // modules provider imports it in the same target (Swift refuses a mix of access levels).
+  const line = 'internal import KinoraEngine';
+  if (!src.includes(`${line}\n`)) src = src.replace(/^internal import Expo$/m, `internal import Expo\n${line}`);
+  if (!src.includes(`${line}\n`)) throw new Error('with-dev-bundle: AppDelegate has no `internal import Expo` line to add the import after');
+  return src;
+}
+
 module.exports = function withDevBundle(config) {
   return withAppDelegate(config, (c) => {
-    let src = c.modResults.contents;
-    if (!src.includes('KinoraDevBundle')) {
-      const bundled = 'return Bundle.main.url(forResource: "main", withExtension: "jsbundle")';
-      if (!src.includes(bundled)) throw new Error('with-dev-bundle: AppDelegate has no bundled-JS line to patch');
-      src = src.replace(bundled, `return KinoraDevBundle.url() ?? Bundle.main.url(forResource: "main", withExtension: "jsbundle")`);
-      src += HELPER;
-    }
-    c.modResults.contents = src;
+    c.modResults.contents = patch(c.modResults.contents);
     return c;
   });
 };
+module.exports.patch = patch;

@@ -134,6 +134,10 @@ type Native = {
   kept(name: string): string | null;
   decks(): string;
   waveform(id: string): Promise<string>;
+  // Missing in builds from before app updates existed.
+  otaStatus?(): OtaStatus;
+  otaMarkGood?(): void;
+  otaInstall?(manifest: string, signature: string, base: string): Promise<OtaStatus>;
   addListener(event: 'onChange', cb: (e: { json: string }) => void): { remove(): void };
 };
 
@@ -260,6 +264,39 @@ export function kept<T>(name: string): T | null {
   } catch {
     return null;
   }
+}
+
+/** An installed app update: its id and when it was published (ms since 1970). */
+export type OtaUpdate = { id: string; created: number };
+/**
+ * App updates over the air (ios/Ota.swift). `running` is the update whose JS this is (null: the JS built
+ * into the app), `pending` one that is installed for the next launch, `applied` the id to tell the server.
+ */
+export type OtaStatus = {
+  enabled: boolean;
+  /** The native build; an update is made for exactly one. */
+  runtime: string;
+  channel: string;
+  running: OtaUpdate | null;
+  pending: OtaUpdate | null;
+  /** The next launch goes back to the built-in JS. */
+  reverting: boolean;
+  applied: string | null;
+};
+
+/** Null in a build without app updates (an older binary, the web preview). */
+export function otaStatus(): OtaStatus | null {
+  return native?.otaStatus?.() ?? null;
+}
+
+/** Tells the app the JS came up: an update on trial is kept from now on. */
+export function otaMarkGood() {
+  native?.otaMarkGood?.();
+}
+
+/** Verifies (signature, every file's hash), downloads and installs an update for the next launch. */
+export function otaInstall(manifest: string, signature: string, base: string): Promise<OtaStatus> {
+  return native?.otaInstall ? native.otaInstall(manifest, signature, base) : Promise.reject(new Error('no updates in this build'));
 }
 
 export function failed<T extends object>(answer: Answer<T>): answer is { error: string } {

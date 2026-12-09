@@ -15,6 +15,7 @@ import * as Kinora from '../../modules/kinora';
 import { useDevNav, useDevScreens } from '../dev/devNav';
 import { DjProvider } from '../state/dj';
 import { useLibrarySync } from '../data/library';
+import { useAppUpdates } from '../data/ota';
 import { useWhatsNew } from '../recap/open';
 import { PlayerSheet } from '../ui/PlayerSheet';
 import { closePlayer, openPlayer } from '../state/sheet';
@@ -45,6 +46,7 @@ export default function Root() {
   useLibrarySync();
   useMixDefaults();
   useWhatsNew();
+  useAppUpdates();
   const failed = Kinora.startError();
 
   return (

@@ -200,6 +200,17 @@ public final class KinoraModule: Module {
       name.withCString { take(kinora_kept($0)) }
     }
 
+    /// App updates over the air (Ota.swift): what is running, what waits for the next launch.
+    Function("otaStatus") { () -> [String: Any] in KinoraOta.status() }
+
+    /// The JS is up and running: the update it came from is kept.
+    Function("otaMarkGood") { KinoraOta.markGood() }
+
+    /// Checks, downloads and installs a signed update for the next launch; rejects when a check fails.
+    AsyncFunction("otaInstall") { (manifest: String, signature: String, base: String) async throws -> [String: Any] in
+      try await KinoraOta.install(manifest: manifest, signature: signature, base: base)
+    }
+
     /// Synced lyrics from LRCLIB (cached on disk); JSON `{status: "synced" | "plain" | "instrumental" | "none" | "error", ...}`.
     AsyncFunction("lyrics") { (request: String) -> String in
       request.withCString { take(kinora_lyrics($0)) } ?? "{\"status\":\"error\",\"message\":\"no answer\"}"
