@@ -1086,6 +1086,7 @@ dependencies = [
  "kinora-core",
  "kstream",
  "realfft",
+ "regex",
  "reqwest",
  "rquickjs-sys",
  "rten",

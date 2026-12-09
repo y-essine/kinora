@@ -6,6 +6,7 @@
 //! - `kinora_command(json)`: `{"cmd": "toggle"}`, see [`Wire`].
 //! - `kinora_snapshot()`: the engine's newest state ([`Snapshot`]).
 //! - `kinora_search(query)`: blocks; `{"tracks": [...], ...}` or `{"error": "..."}`.
+//! - `kinora_lyrics(request)`: blocks; synced lyrics from LRCLIB, see [`crate::lyrics`].
 
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
@@ -317,6 +318,18 @@ pub extern "C" fn kinora_search(query: *const c_char) -> *mut c_char {
         Ok(found) => serde_json::to_string(&found).map(give).unwrap_or_else(|e| error_json(&e.to_string())),
         Err(e) => error_json(&e),
     }
+}
+
+/// Lyrics for `{"title", "artist", "album"?, "duration"}` (blocks: call it off the main thread).
+/// JSON `{"status": "synced" | "plain" | "instrumental" | "none" | "error", ...}` (free it).
+#[unsafe(no_mangle)]
+pub extern "C" fn kinora_lyrics(request: *const c_char) -> *mut c_char {
+    let reply = match (APP.get(), text_of(request)) {
+        (None, _) => r#"{"status":"error","message":"not started"}"#.to_string(),
+        (_, None) => r#"{"status":"error","message":"no request"}"#.to_string(),
+        (Some(_), Some(request)) => crate::lyrics::find_json(&cache_dir().join("lyrics"), &request),
+    };
+    give(reply)
 }
 
 /// Saves any setting still waiting; call when the app goes to the background.

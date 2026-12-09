@@ -17,6 +17,8 @@ private func kinora_search(_ query: UnsafePointer<CChar>) -> UnsafeMutablePointe
 private func kinora_decks_watch(_ on: Bool)
 @_silgen_name("kinora_decks")
 private func kinora_decks() -> UnsafeMutablePointer<CChar>?
+@_silgen_name("kinora_lyrics")
+private func kinora_lyrics(_ request: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("kinora_waveform")
 private func kinora_waveform(_ id: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 @_silgen_name("kinora_home")
@@ -183,6 +185,11 @@ public final class KinoraModule: Module {
 
     Function("kept") { (name: String) -> String? in
       name.withCString { take(kinora_kept($0)) }
+    }
+
+    /// Synced lyrics from LRCLIB (cached on disk); JSON `{status: "synced" | "plain" | "instrumental" | "none" | "error", ...}`.
+    AsyncFunction("lyrics") { (request: String) -> String in
+      request.withCString { take(kinora_lyrics($0)) } ?? "{\"status\":\"error\",\"message\":\"no answer\"}"
     }
 
     /// YouTube search; JSON `{tracks, lists, corrected}` or `{error}`.

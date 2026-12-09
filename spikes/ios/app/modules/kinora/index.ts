@@ -120,6 +120,7 @@ type Native = {
   command(json: string): string | null;
   snapshot(): string;
   search(query: string): Promise<string>;
+  lyrics(request: string): Promise<string>;
   watchDecks(on: boolean): void;
   home(chip: string | null): Promise<string>;
   homeMore(token: string): Promise<string>;
@@ -158,6 +159,37 @@ export function snapshot(): Snapshot | null {
 export async function search(query: string): Promise<Found> {
   if (!native) return { error: 'no engine' };
   return JSON.parse(await native.search(query)) as Found;
+}
+
+/** Which LRCLIB record the lyrics are from. */
+export type LyricsMatch = {
+  trackName: string | null;
+  artistName: string | null;
+  albumName: string | null;
+  duration: number | null;
+};
+
+/** `lines` are `[seconds, text]`, sorted; an empty text is a gap. `cached` is set when read from disk. */
+export type LyricsResult =
+  | { status: 'synced'; lines: [number, string][]; plain: string; match: LyricsMatch; cached?: boolean }
+  | { status: 'plain'; plain: string; match: LyricsMatch; cached?: boolean }
+  | { status: 'instrumental'; match: LyricsMatch; cached?: boolean }
+  | { status: 'none'; cached?: boolean }
+  | { status: 'error'; message: string };
+
+/**
+ * Lyrics for a track from LRCLIB (YouTube-style titles and channel names are cleaned up in the
+ * core). Found lyrics are cached for good, misses for a day, errors never. Only artist, title,
+ * album and duration (seconds) leave the phone.
+ */
+export async function lyrics(track: { title: string; artist: string; album?: string | null; duration: number | null }): Promise<LyricsResult> {
+  if (!native) return { status: 'error', message: 'no engine' };
+  try {
+    const request = JSON.stringify({ title: track.title, artist: track.artist, album: track.album ?? null, duration: track.duration ?? 0 });
+    return JSON.parse(await native.lyrics(request)) as LyricsResult;
+  } catch (e) {
+    return { status: 'error', message: String(e) };
+  }
 }
 
 export function onChange(cb: (snapshot: Snapshot) => void): () => void {
