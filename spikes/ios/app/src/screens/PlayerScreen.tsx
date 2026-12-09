@@ -1,4 +1,5 @@
 import { useRouter } from 'expo-router';
+import { ScrollView as GHScrollView } from 'react-native-gesture-handler';
 import { useEffect, useState } from 'react';
 import { ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
@@ -24,6 +25,7 @@ import { prefetchLyrics, useLyrics } from '../data/lyrics';
 import { Decks } from '../Decks';
 import { Icon } from '../Icon';
 import { useSnap } from '../state/dj';
+import { closePlayer, sheetProgress, useSheetLink } from '../state/sheet';
 import { handedOver, shownDuration, shownTrack, useShownPosition } from '../state/handover';
 import { Cover } from '../ui/Cover';
 import { LyricsLines, LyricsNote } from '../ui/Lyrics';
@@ -40,6 +42,11 @@ import { playing } from '../useDj';
 
 export type PlayerView = 'player' | 'lyrics' | 'decks';
 
+// Gesture-handler scroll views: they run together with the sheet's drag (which closes it from a page
+// scrolled to the top) instead of swallowing it, as the native sheet's did with a pager inside.
+const PagerScroll = Animated.createAnimatedComponent(GHScrollView);
+const PageScroll = Animated.createAnimatedComponent(GHScrollView);
+
 const VIEWS: { key: PlayerView; label: string }[] = [
   { key: 'player', label: 'Playing' },
   { key: 'lyrics', label: 'Lyrics' },
@@ -51,12 +58,20 @@ const TAB_W = 84;
  * The full player (a sheet: swipe it down). Three pages side by side, swiped between or picked in the
  * header: Playing, Lyrics, Decks. Its colours come from the cover and cross-fade with the swipe.
  */
-export function PlayerScreen({ initial = 'player' }: { initial?: PlayerView }) {
+export function PlayerScreen({ initial = 'player', ask = 0 }: { initial?: PlayerView; ask?: number }) {
   const snap = useSnap();
-  const router = useRouter();
+  const link = useSheetLink();
+  // Open (any part of the sheet on screen): the decks poll the engine only then.
+  const [open, setOpen] = useState(false);
+  useAnimatedReaction(
+    () => sheetProgress.value > 0.001,
+    (on, was) => {
+      if (on !== was) scheduleOnRN(setOpen, on);
+    },
+  );
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
-  const pager = useAnimatedRef<Animated.ScrollView>();
+  const pager = useAnimatedRef<any>();
   const index = (v: PlayerView) => VIEWS.findIndex((x) => x.key === v);
   const [page, setPage] = useState(index(initial));
   const offset = useSharedValue(index(initial) * width);
@@ -77,10 +92,12 @@ export function PlayerScreen({ initial = 'player' }: { initial?: PlayerView }) {
     pager.current?.scrollTo({ x: i * width, animated: true });
     setPage(i);
   };
-  useEffect(() => go(index(initial)), [initial]);
+  useEffect(() => go(index(initial)), [initial, ask]);
 
+  const pagerX = link?.pagerX;
   const onScroll = useAnimatedScrollHandler((e) => {
     offset.value = e.contentOffset.x;
+    if (pagerX) pagerX.value = e.contentOffset.x;
   });
   const at = useDerivedValue(() => offset.value / Math.max(width, 1));
   const ambient = useAnimatedStyle(() => ({ opacity: interpolate(at.value, [0, 1], [1, 0], Extrapolation.CLAMP) }));
@@ -105,8 +122,8 @@ export function PlayerScreen({ initial = 'player' }: { initial?: PlayerView }) {
       </Animated.View>
       <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, lyricsBg]} />
 
-      <View style={[styles.header, { paddingTop: Math.max(insets.top - 34, 12) }]}>
-        <Press onPress={() => router.back()} accessibilityLabel="Close the player" style={styles.headerButton}>
+      <View style={[styles.header, { paddingTop: insets.top + 4 }]}>
+        <Press onPress={closePlayer} accessibilityLabel="Close the player" style={styles.headerButton}>
           <Icon name="chevron.down" size={20} />
         </Press>
         <View style={styles.tabs}>
@@ -120,8 +137,9 @@ export function PlayerScreen({ initial = 'player' }: { initial?: PlayerView }) {
         <View style={styles.headerButton} />
       </View>
 
-      <Animated.ScrollView
+      <PagerScroll
         ref={pager}
+        simultaneousWith={link?.pan ?? undefined}
         horizontal
         pagingEnabled
         scrollEnabled={!dragging}
@@ -140,22 +158,34 @@ export function PlayerScreen({ initial = 'player' }: { initial?: PlayerView }) {
         <View style={{ width }}>{warm || page === 1 ? <FullLyrics snap={snap} pos={pos} /> : null}</View>
         <View style={{ width }}>
           {/* The decks poll the engine: only while their page is shown. */}
-          {page === 2 ? <DecksPage snap={snap} /> : null}
+          {page === 2 && open ? <DecksPage snap={snap} /> : null}
         </View>
-      </Animated.ScrollView>
+      </PagerScroll>
     </View>
   );
 }
 
 function DecksPage({ snap }: { snap: Snapshot }) {
   const insets = useSafeAreaInsets();
+  const link = useSheetLink();
+  const y = link?.scrollY[2];
+  const onScroll = useAnimatedScrollHandler((e) => {
+    if (y) y.value = e.contentOffset.y;
+  });
   return (
-    <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: insets.bottom + 40 }}>
+    <PageScroll
+      simultaneousWith={link?.pan ?? undefined}
+      bounces={false}
+      onScroll={onScroll}
+      scrollEventThrottle={16}
+      showsVerticalScrollIndicator={false}
+      contentContainerStyle={{ paddingBottom: insets.bottom + 40 }}
+    >
       <Decks />
       <View style={{ paddingHorizontal: space.l, marginTop: space.l }}>
         <MixSettings snap={snap} />
       </View>
-    </ScrollView>
+    </PageScroll>
   );
 }
 
@@ -184,13 +214,23 @@ function NowPlaying({
   const progress = useDerivedValue(() => (duration > 0 ? pos.value / duration : 0), [duration]);
   const [dragging, setDragging] = useState(false);
   const isPlaying = playing(snap);
+  const link = useSheetLink();
   const drag = (on: boolean) => {
     setDragging(on);
     onDragging(on);
+    if (link) link.locked.value = on ? 1 : 0;
   };
+  const y = link?.scrollY[0];
+  const onScroll = useAnimatedScrollHandler((e) => {
+    if (y) y.value = e.contentOffset.y;
+  });
 
   return (
-    <ScrollView
+    <PageScroll
+      simultaneousWith={link?.pan ?? undefined}
+      bounces={false}
+      onScroll={onScroll}
+      scrollEventThrottle={16}
       scrollEnabled={!dragging}
       showsVerticalScrollIndicator={false}
       contentContainerStyle={{ paddingHorizontal: space.xl, paddingBottom: insets.bottom + 40 }}
@@ -267,7 +307,7 @@ function NowPlaying({
           <UpNext queue={snap.queue} onDragging={drag} />
         </View>
       ) : null}
-    </ScrollView>
+    </PageScroll>
   );
 }
 

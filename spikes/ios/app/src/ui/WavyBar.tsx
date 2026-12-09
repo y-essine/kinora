@@ -10,6 +10,7 @@ import {
   type SharedValue,
 } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
+import { sheetProgress } from '../state/sheet';
 import { clock } from '../theme';
 import { ease, ink, type } from './tokens';
 
@@ -53,6 +54,7 @@ export function WavyBar({
   }, [playing]);
   useFrameCallback((f) => {
     'worklet';
+    if (sheetProgress.value === 0) return; // the player sheet is closed: nothing to draw
     if (amp.value > 0.01) phase.value = (phase.value + (DRIFT * (f.timeSincePreviousFrame ?? 16)) / 1000) % WAVELENGTH;
   });
 

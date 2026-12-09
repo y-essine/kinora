@@ -1,16 +1,14 @@
-import { useRouter } from "expo-router";
 import { NativeTabs } from "expo-router/native-tabs";
-import { StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { GestureDetector, usePanGesture } from "react-native-gesture-handler";
 import Animated, {
   useAnimatedStyle,
-  useSharedValue,
   withTiming,
 } from "react-native-reanimated";
-import { scheduleOnRN } from "react-native-worklets";
 import * as Kinora from "../../modules/kinora";
 import { Icon } from "../Icon";
 import { useSnap } from "../state/dj";
+import { CLOSE_MS, OPEN_MS, openPlayer, sheetProgress } from "../state/sheet";
 import {
   handedOver,
   shownDuration,
@@ -20,13 +18,12 @@ import {
 import { playing } from "../useDj";
 import { Cover } from "./Cover";
 import { Press } from "./Press";
-import { ease, ink, motion, radius, type } from "./tokens";
+import { ease, ink, radius, type } from "./tokens";
 import { useAnimatedPalette } from "./usePalette";
 
 /** What plays, at the bottom: tap to open the player. Docked in the iOS 26 tab bar, or floating. */
 export function MiniPlayer({ docked }: { docked?: boolean }) {
   const snap = useSnap();
-  const router = useRouter();
   const track = shownTrack(snap);
   const placement = docked
     ? NativeTabs.BottomAccessory.usePlacement()
@@ -40,29 +37,25 @@ export function MiniPlayer({ docked }: { docked?: boolean }) {
   const bar = useAnimatedStyle(() => ({
     width: `${duration > 0 ? Math.min(100, (pos.value / duration) * 100) : 0}%`,
   }));
-  // Drag up to open the player: the bar follows the finger (with resistance), and a drag past a
-  // short distance, or a flick, opens the player sheet, which takes over from there.
-  const lift = useSharedValue(0);
-  const open = () => router.navigate("/player");
+  // Drag up to open the player: the sheet comes up under the finger (the same amount the sheet's own
+  // drag moves), and the release finishes it: open past a third of the way or on an upward flick.
+  const { height } = useWindowDimensions();
+  const open = () => openPlayer();
   const pan = usePanGesture({
-    activeOffsetY: -8,
+    activeOffsetY: -6,
     failOffsetX: [-16, 16],
     onUpdate: (e) => {
       "worklet";
-      lift.value = Math.max(-90, Math.min(0, e.translationY * 0.6));
+      sheetProgress.value = Math.max(0, Math.min(1, -e.translationY / (height * 0.85)));
     },
     onDeactivate: (e) => {
       "worklet";
-      if (e.translationY < -36 || e.velocityY < -450) scheduleOnRN(open);
-      lift.value = withTiming(0, { duration: motion.base, easing: ease });
+      const up = e.velocityY < -500 || (e.velocityY < 300 && sheetProgress.value > 0.3);
+      sheetProgress.value = withTiming(up ? 1 : 0, { duration: up ? OPEN_MS : CLOSE_MS, easing: ease });
     },
   });
-  const lifted = useAnimatedStyle(() => ({
-    transform: [
-      { translateY: lift.value },
-      { scale: 1 + Math.min(0.03, -lift.value / 3000) },
-    ],
-  }));
+  // The mini player fades as the sheet covers it.
+  const lifted = useAnimatedStyle(() => ({ opacity: 1 - Math.min(1, sheetProgress.value * 2) }));
   if (!snap || !track) return null;
 
   const mixing = snap.phase === "mixing" && snap.incoming;

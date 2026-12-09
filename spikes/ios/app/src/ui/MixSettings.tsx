@@ -84,7 +84,7 @@ function Group({ title, note, dim, children }: { title: string; note?: string; d
     <View style={[styles.group, dim && styles.dim]}>
       <Text style={[type.overline, { color: ink.dim }]}>{title}</Text>
       {children}
-      {note ? <Text style={[type.caption, { color: ink.faint }]}>{note}</Text> : null}
+      {note ? <Text style={[type.caption, { color: ink.dim }]}>{note}</Text> : null}
     </View>
   );
 }

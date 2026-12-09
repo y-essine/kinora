@@ -501,7 +501,15 @@ export const signOut = async () => {
   return true;
 };
 
-const kept_ = new Map<string, string>();
+// Seeded so previews show a phone that has been used (Search's artists and recent searches); not `empty`.
+const kept_ = new Map<string, string>(
+  query.get('fixture') === 'empty'
+    ? []
+    : [
+        ['history', JSON.stringify({ tracks: songs.slice(0, 14), sources: [] })],
+        ['recent-searches', JSON.stringify(['nova drift', 'deep house', 'slow burn dub'])],
+      ],
+);
 export function keep(name: string, value: unknown) {
   kept_.set(name, JSON.stringify(value));
 }

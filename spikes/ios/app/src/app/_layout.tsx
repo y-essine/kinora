@@ -5,7 +5,7 @@ import {
   Figtree_800ExtraBold,
   useFonts,
 } from '@expo-google-fonts/figtree';
-import { Stack, useRouter } from 'expo-router';
+import { DarkTheme, Stack, ThemeProvider, useRouter } from 'expo-router';
 import { useEffect } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import { StyleSheet, Text } from 'react-native';
@@ -15,6 +15,8 @@ import * as Kinora from '../../modules/kinora';
 import { useDevNav, useDevScreens } from '../dev/devNav';
 import { DjProvider } from '../state/dj';
 import { useLibrarySync } from '../data/library';
+import { PlayerSheet } from '../ui/PlayerSheet';
+import { closePlayer, openPlayer } from '../state/sheet';
 import { Toasts } from '../ui/Toast';
 import { ink, type } from '../ui/tokens';
 
@@ -23,13 +25,14 @@ export default function Root() {
   const router = useRouter();
   // Dev: `kdev nav <screen>` and `?screen=` on web open these.
   useDevScreens({
-    home: () => router.navigate('/'),
-    search: (p) => router.navigate({ pathname: '/search', params: p }),
-    library: () => router.navigate('/library'),
-    session: () => router.navigate('/session'),
-    player: () => router.navigate({ pathname: '/player', params: { view: 'player' } }),
-    lyrics: () => router.navigate({ pathname: '/player', params: { view: 'lyrics' } }),
-    decks: () => router.navigate({ pathname: '/player', params: { view: 'decks' } }),
+    home: () => (closePlayer(), router.navigate('/')),
+    search: (p) => (closePlayer(), router.navigate({ pathname: '/search', params: p })),
+    library: () => (closePlayer(), router.navigate('/library')),
+    session: () => (closePlayer(), router.navigate('/session')),
+    player: () => openPlayer('player'),
+    lyrics: () => openPlayer('lyrics'),
+    decks: () => openPlayer('decks'),
+    close: () => closePlayer(),
     liked: () => router.navigate('/list/liked'),
     list: (p) => router.navigate({ pathname: '/list/[id]', params: { id: p.id ?? 'liked' } }),
     add: () => router.navigate('/add'),
@@ -42,20 +45,22 @@ export default function Root() {
   return (
     <GestureHandlerRootView style={styles.root}>
       <SafeAreaProvider>
+        <ThemeProvider value={THEME}>
         <DjProvider>
           <StatusBar style="light" />
           {failed ? <Text style={[type.caption, styles.error]}>The DJ engine did not start: {failed}</Text> : null}
           <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: ink.bg } }}>
             <Stack.Screen name="(tabs)" />
-            <Stack.Screen name="player" options={{ presentation: 'modal', contentStyle: { backgroundColor: '#111113' } }} />
             <Stack.Screen
               name="add"
               options={{ presentation: 'formSheet', sheetAllowedDetents: [0.6, 1], sheetGrabberVisible: false, contentStyle: { backgroundColor: ink.raised } }}
             />
             <Stack.Screen name="list/[id]" />
           </Stack>
+          <PlayerSheet />
           <Toasts />
         </DjProvider>
+        </ThemeProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );
@@ -73,6 +78,9 @@ function useMixDefaults() {
     Kinora.keep('mixDefaults', 1);
   }, []);
 }
+
+/** Dark everywhere native: headers, search bars and their keyboards follow the navigation theme. */
+const THEME = { ...DarkTheme, colors: { ...DarkTheme.colors, background: ink.bg, card: ink.bg, text: ink.text, primary: ink.text } };
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: ink.bg },

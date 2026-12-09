@@ -1,6 +1,7 @@
 import { Stack, useLocalSearchParams } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
 import { FlatList, Platform, StyleSheet, Text, TextInput, View } from 'react-native';
+import type { SearchBarCommands } from 'react-native-screens';
 import * as Kinora from '../../modules/kinora';
 import type { Item } from '../../modules/kinora';
 import { Icon } from '../Icon';
@@ -9,6 +10,7 @@ import { useSnap } from '../state/dj';
 import { clock } from '../theme';
 import { Cover } from '../ui/Cover';
 import { Press } from '../ui/Press';
+import { SearchBrowse } from '../ui/SearchBrowse';
 import { Skeleton } from '../ui/Skeleton';
 import { ink, radius, space, type } from '../ui/tokens';
 
@@ -25,9 +27,10 @@ export function SearchScreen() {
   const [error, setError] = useState<string | null>(null);
   const [recent, setRecent] = useState<string[]>(() => Kinora.kept<string[]>('recent-searches') ?? []);
   const ticket = useRef(0);
+  const bar = useRef<SearchBarCommands>(null);
 
   useEffect(() => {
-    if (params.q) setQuery(params.q);
+    if (params.q) pick(params.q);
   }, [params.q]);
 
   // Searches 350 ms after the last key.
@@ -55,7 +58,13 @@ export function SearchScreen() {
     return () => clearTimeout(timer);
   }, [query]);
 
+  /** Runs a suggested search: the native bar keeps its own text, so it is told too. */
+  const pick = (q: string) => {
+    setQuery(q);
+    bar.current?.setText(q);
+  };
   const remember = (q: string) => {
+    if (!q) return;
     const next = [q, ...recent.filter((r) => r.toLowerCase() !== q.toLowerCase())].slice(0, RECENT_MAX);
     setRecent(next);
     Kinora.keep('recent-searches', next);
@@ -78,8 +87,15 @@ export function SearchScreen() {
             value={query}
             onChangeText={setQuery}
             placeholder="Songs, artists, mixes"
-            placeholderTextColor={ink.faint}
-            style={[type.body, { flex: 1, color: ink.text }]}
+            placeholderTextColor={ink.dim}
+            selectionColor={ink.text}
+            cursorColor={ink.text}
+            keyboardAppearance="dark"
+            autoCapitalize="none"
+            autoCorrect={false}
+            returnKeyType="search"
+            onSubmitEditing={() => remember(query.trim())}
+            style={[type.body, styles.webInput]}
           />
         </View>
       ) : null}
@@ -139,21 +155,8 @@ export function SearchScreen() {
             </View>
           ))
         : null}
-      {!query.trim() && recent.length > 0 ? (
-        <View style={styles.block}>
-          <View style={styles.recentHead}>
-            <Text style={[type.heading, { color: ink.text }]}>Recent searches</Text>
-            <Press onPress={() => (setRecent([]), Kinora.keep('recent-searches', []))} style={{ padding: 8 }}>
-              <Text style={[type.label, { color: ink.dim }]}>Clear</Text>
-            </Press>
-          </View>
-          {recent.map((r) => (
-            <Press key={r} onPress={() => setQuery(r)} style={styles.recent}>
-              <Icon name="clock.arrow.circlepath" size={16} tint={ink.dim} />
-              <Text style={[type.body, { color: ink.text, flex: 1 }]}>{r}</Text>
-            </Press>
-          ))}
-        </View>
+      {!query.trim() ? (
+        <SearchBrowse recent={recent} onClearRecent={() => (setRecent([]), Kinora.keep('recent-searches', []))} onPick={pick} />
       ) : null}
     </View>
   );
@@ -163,11 +166,19 @@ export function SearchScreen() {
       <Stack.Screen
         options={{
           headerSearchBarOptions: {
+            ref: bar,
             placeholder: 'Songs, artists, mixes',
             onChangeText: (e) => setQuery(e.nativeEvent.text),
-            onSearchButtonPress: (e) => remember(e.nativeEvent.text),
+            onSearchButtonPress: (e) => remember(e.nativeEvent.text.trim()),
+            onCancelButtonPress: () => setQuery(''),
             hideWhenScrolling: false,
             autoCapitalize: 'none',
+            // Typed text and the caret in the app's ink; the bar's dark look (and its dark keyboard)
+            // comes from headerUserInterfaceStyle in search/_layout.tsx.
+            textColor: ink.text,
+            tintColor: ink.text,
+            hintTextColor: ink.dim,
+            headerIconColor: ink.text,
           },
         }}
       />
@@ -212,8 +223,9 @@ const styles = StyleSheet.create({
     height: 40,
     paddingHorizontal: space.m,
     borderRadius: radius.button,
-    backgroundColor: ink.raised,
+    backgroundColor: ink.elevated,
   },
+  webInput: { flex: 1, color: ink.text, outlineWidth: 0 },
   error: { color: ink.danger, paddingHorizontal: space.l, marginTop: space.s },
   corrected: { color: ink.dim, paddingHorizontal: space.l, marginTop: space.s },
   block: { marginTop: space.xl },
@@ -232,6 +244,4 @@ const styles = StyleSheet.create({
   },
   row: { flexDirection: 'row', alignItems: 'center', gap: space.m, paddingHorizontal: space.l, paddingVertical: 6 },
   add: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
-  recentHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: space.l },
-  recent: { flexDirection: 'row', alignItems: 'center', gap: space.m, paddingHorizontal: space.l, height: 44 },
 });

@@ -22,8 +22,9 @@ export function Field({ name, big, style, onFocus, onBlur, ...props }: TextInput
   );
   return (
     <TextInput
-      placeholderTextColor={ink.faint}
+      placeholderTextColor={ink.dim}
       selectionColor={ink.text}
+      cursorColor={ink.text}
       keyboardAppearance="dark"
       onFocus={(e) => {
         setFocused(true);

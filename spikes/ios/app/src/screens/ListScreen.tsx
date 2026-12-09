@@ -153,7 +153,7 @@ const styles = StyleSheet.create({
   shuffle: { flex: 1, height: 48, borderRadius: radius.pill, backgroundColor: ink.tile, flexDirection: 'row', gap: space.s, alignItems: 'center', justifyContent: 'center' },
   off: { opacity: 0.4 },
   row: { flexDirection: 'row', alignItems: 'center', gap: space.m, paddingLeft: space.l, paddingRight: space.s, height: 60 },
-  length: { color: ink.faint, fontVariant: ['tabular-nums'] },
+  length: { color: ink.dim, fontVariant: ['tabular-nums'] },
   dots: { width: 36, height: 36, alignItems: 'center', justifyContent: 'center' },
   empty: { color: ink.dim, textAlign: 'center', paddingHorizontal: space.xxl, marginTop: space.xl },
 });

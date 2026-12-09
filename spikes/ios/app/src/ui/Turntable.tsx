@@ -17,6 +17,7 @@ import {
 } from '@shopify/react-native-skia';
 import { useEffect } from 'react';
 import { Easing, useDerivedValue, useFrameCallback, useSharedValue, withTiming, type SharedValue } from 'react-native-reanimated';
+import { sheetProgress } from '../state/sheet';
 import { squareCover } from './Cover';
 import { Press } from './Press';
 
@@ -94,6 +95,7 @@ export function Turntable({
   // Only what moves changes from frame to frame; settled, nothing is written (and nothing redrawn).
   useFrameCallback((f) => {
     'worklet';
+    if (sheetProgress.value === 0) return; // the player sheet is closed: nothing to draw
     const dt = Math.min(0.05, (f.timeSincePreviousFrame ?? 16) / 1000);
     const t = target.value;
     if (speed.value !== t) {

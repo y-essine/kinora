@@ -181,5 +181,5 @@ const styles = StyleSheet.create({
     paddingHorizontal: space.s,
     borderRadius: 10,
   },
-  length: { color: ink.faint, fontVariant: ['tabular-nums'] },
+  length: { color: ink.dim, fontVariant: ['tabular-nums'] },
 });
