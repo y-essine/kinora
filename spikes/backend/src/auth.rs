@@ -33,7 +33,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/auth/verify", post(verify))
         .route("/v1/auth/refresh", post(refresh))
         .route("/v1/auth/logout", post(logout))
-        .route("/v1/me", get(me))
+        .route("/v1/me", get(me).patch(rename))
 }
 
 pub fn sha256_hex(parts: &[&str]) -> String {
@@ -240,6 +240,26 @@ async fn logout(State(s): State<AppState>, Json(req): Json<RefreshRequest>) -> A
 async fn me(State(s): State<AppState>, AuthUser(id): AuthUser) -> ApiResult<Json<UserView>> {
     let user = sqlx::query_as("select id, email, name from users where id = $1")
         .bind(id)
+        .fetch_optional(&s.db)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+    Ok(Json(user))
+}
+
+#[derive(Deserialize)]
+struct Rename {
+    name: String,
+}
+
+/// The name other people see in a session (1 to 40 characters).
+async fn rename(State(s): State<AppState>, AuthUser(id): AuthUser, Json(req): Json<Rename>) -> ApiResult<Json<UserView>> {
+    let name = req.name.trim();
+    if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest("a name is 1 to 40 characters"));
+    }
+    let user = sqlx::query_as("update users set name = $2 where id = $1 returning id, email, name")
+        .bind(id)
+        .bind(name)
         .fetch_optional(&s.db)
         .await?
         .ok_or(ApiError::Unauthorized)?;

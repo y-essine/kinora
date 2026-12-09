@@ -220,6 +220,8 @@ struct Info {
     session: SessionView,
     members: Vec<Uuid>,
     online: Vec<Uuid>,
+    /// What to call each member: their chosen name, else the start of their email.
+    names: HashMap<Uuid, String>,
 }
 
 async fn info(State(s): State<AppState>, AuthUser(user): AuthUser, Path(id): Path<Uuid>) -> ApiResult<Json<Value>> {
@@ -227,12 +229,17 @@ async fn info(State(s): State<AppState>, AuthUser(user): AuthUser, Path(id): Pat
     if !is_member(&s, id, user).await? {
         return Err(ApiError::NotFound);
     }
-    let members: Vec<Uuid> = sqlx::query_scalar("select user_id from session_members where session_id = $1 order by joined_at")
-        .bind(id)
-        .fetch_all(&s.db)
-        .await?;
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "select m.user_id, coalesce(u.name, split_part(u.email, '@', 1)) from session_members m
+         join users u on u.id = m.user_id where m.session_id = $1 order by m.joined_at",
+    )
+    .bind(id)
+    .fetch_all(&s.db)
+    .await?;
+    let members = rows.iter().map(|(u, _)| *u).collect();
+    let names = rows.into_iter().collect();
     let online = s.hub.rooms.get(&id).map(|r| r.members()).unwrap_or_default();
-    Ok(Json(serde_json::to_value(Info { session, members, online }).unwrap_or_default()))
+    Ok(Json(serde_json::to_value(Info { session, members, online, names }).unwrap_or_default()))
 }
 
 async fn close(State(s): State<AppState>, AuthUser(user): AuthUser, Path(id): Path<Uuid>) -> ApiResult<Json<SessionView>> {

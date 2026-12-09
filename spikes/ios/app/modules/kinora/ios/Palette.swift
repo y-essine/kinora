@@ -80,7 +80,8 @@ enum Palette {
   /// RGBA pixels of a 32-px-wide copy.
   static func sample(_ image: UIImage) -> [(CGFloat, CGFloat, CGFloat)]? {
     guard let cg = image.cgImage else { return nil }
-    let w = 32, h = max(1, min(64, Int(CGFloat(32) * CGFloat(cg.height) / CGFloat(max(cg.width, 1)))))
+    let ratio = Double(cg.height) / Double(max(cg.width, 1))
+    let w = 32, h = max(1, min(64, Int(32 * ratio)))
     var raw = [UInt8](repeating: 0, count: w * h * 4)
     guard let ctx = CGContext(data: &raw, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
                               space: CGColorSpaceCreateDeviceRGB(),
@@ -88,9 +89,15 @@ enum Palette {
     else { return nil }
     ctx.interpolationQuality = .medium
     ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
-    return stride(from: 0, to: raw.count, by: 4).map {
-      (CGFloat(raw[$0]) / 255, CGFloat(raw[$0 + 1]) / 255, CGFloat(raw[$0 + 2]) / 255)
+    var out: [(CGFloat, CGFloat, CGFloat)] = []
+    out.reserveCapacity(w * h)
+    for i in stride(from: 0, to: raw.count, by: 4) {
+      let r = CGFloat(raw[i]) / 255
+      let g = CGFloat(raw[i + 1]) / 255
+      let b = CGFloat(raw[i + 2]) / 255
+      out.append((r, g, b))
     }
+    return out
   }
 
   static func hsb(_ rgb: (CGFloat, CGFloat, CGFloat)) -> HSB {

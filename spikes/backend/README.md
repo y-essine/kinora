@@ -6,7 +6,9 @@ sessions (remote control, party, listen together). One Rust binary (axum + tokio
 - `scripts/test.sh`: every test, against a throwaway local Postgres it starts if needed.
 - `cargo run` with the variables in `deploy/.env.example` (plus `DATABASE_URL`) serves on `KINORA_BIND`
   (default `0.0.0.0:8080`). It runs the migrations itself at start.
-- `deploy/`: Dockerfile and a compose file with Postgres and Caddy (TLS). Not deployed yet.
+- Deployed at https://kinora-api.yessine.xyz (k3s on the VPS: `~/vps/k8s/kinora`, `~/vps/bin/kinora deploy|codes|logs|check`).
+  `deploy/` also has a standalone compose file with Postgres and Caddy (TLS) for any other server.
+- `scripts/guest.mjs CODE [--chatty]` / `--create party`: a pretend second phone, to try sessions with one real phone.
 
 ## Accounts
 
@@ -19,6 +21,7 @@ No passwords: an email gets a 6-digit code, and the code gets tokens.
 | `POST /v1/auth/refresh {refresh}` | A new pair. Every refresh token works once; a reused one revokes its whole family (stolen token). |
 | `POST /v1/auth/logout {refresh}` | Revokes that device's family. |
 | `GET /v1/me` | The user. |
+| `PATCH /v1/me {name}` | The name other people see in sessions (1 to 40 characters). |
 
 `access` is a 15-minute HS256 JWT, sent as `Authorization: Bearer`, checked without the database.
 `refresh` is opaque, kept hashed, valid 60 days. Codes are kept hashed with a server pepper.
@@ -56,7 +59,7 @@ The first device to analyse a song uploads it, and every other one downloads it 
 |---|---|
 | `POST /v1/sessions {mode}` | `remote`, `party` or `listen`. `{id, code, mode, host, closed}`; the code is 6 letters to share. |
 | `POST /v1/sessions/join {code}` | Joins. A `remote` session only takes the host's own devices (same account). |
-| `GET /v1/sessions/{id}` | The session, its members, who is online. |
+| `GET /v1/sessions/{id}` | The session, its members, who is online, and `names` (each member's chosen name, else the start of their email). |
 | `POST /v1/sessions/{id}/close` | Host only; everyone connected gets `{"t":"closed"}`. |
 | `GET /v1/sessions/{id}/ws?token=<access>` | The live channel. |
 

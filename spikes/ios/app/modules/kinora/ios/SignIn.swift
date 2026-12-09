@@ -5,7 +5,13 @@ import WebKit
 /// cookies are there, they are written as a Netscape cookies.txt (YouTube and Google only) for the
 /// core, which reads the account's Home and playlists with them. The phone gets a session of its
 /// own: nothing is taken from another device.
-final class SignInController: UIViewController, WKNavigationDelegate {
+///
+/// Google ends the sign-in on m.youtube.com, a universal link: left alone, iOS hands it to the
+/// YouTube app and the web view stays blank behind. So the web view never follows a YouTube page
+/// into the app (it checks the cookies instead, which Google's SetSID hop has written by then),
+/// a cookie observer finishes as soon as the signed-in cookies appear, and coming back to the app
+/// checks once more in case another app took over anyway.
+final class SignInController: UIViewController, WKNavigationDelegate, WKHTTPCookieStoreObserver {
   private let cookiesPath: String
   private let done: (Bool) -> Void
   private var webView: WKWebView!
@@ -43,7 +49,7 @@ final class SignInController: UIViewController, WKNavigationDelegate {
     title.translatesAutoresizingMaskIntoConstraints = false
     let cancel = UIButton(type: .system)
     cancel.setTitle("Cancel", for: .normal)
-    cancel.tintColor = UIColor(red: 0.96, green: 0.65, blue: 0.14, alpha: 1)
+    cancel.tintColor = .white
     cancel.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
     cancel.translatesAutoresizingMaskIntoConstraints = false
     bar.addSubview(title)
@@ -68,25 +74,72 @@ final class SignInController: UIViewController, WKNavigationDelegate {
     let allowed = CharacterSet.alphanumerics
     let url = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue="
       + (next.addingPercentEncoding(withAllowedCharacters: allowed) ?? next)
+    config.websiteDataStore.httpCookieStore.add(self)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(becameActive), name: UIApplication.didBecomeActiveNotification, object: nil)
     webView.load(URLRequest(url: URL(string: url)!))
+  }
+
+  deinit {
+    NotificationCenter.default.removeObserver(self)
   }
 
   @objc private func cancelTapped() { finish(false) }
 
-  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-    guard let host = webView.url?.host, host.hasSuffix("youtube.com") else { return }
+  /// Back from the YouTube app (or anything else that opened over the sign-in).
+  @objc private func becameActive() {
+    log("back in the app")
     checkCookies()
   }
 
-  private func checkCookies() {
-    webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
-      guard let self, !self.finished else { return }
-      let kept = cookies.filter { Self.keep($0.domain) }
-      let signedIn = kept.contains { $0.domain.hasSuffix("youtube.com") && Self.signedInNames.contains($0.name) }
-      guard signedIn else { return }
-      if self.write(kept) { self.finish(true) }
+  func cookiesDidChange(in cookieStore: WKHTTPCookieStore) { checkCookies() }
+
+  /// WebKit's private "allow, but never as an app link" policy (`_WKNavigationActionPolicyAllowWithoutTryingAppLink`).
+  private static let allowInPlace = WKNavigationActionPolicy(rawValue: WKNavigationActionPolicy.allow.rawValue + 2) ?? .allow
+
+  func webView(
+    _ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+    decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+  ) {
+    let url = action.request.url
+    let host = url?.host ?? ""
+    // Host and path only: the query of these pages carries sign-in tokens.
+    if action.targetFrame?.isMainFrame ?? true { log("open \(host)\(url?.path ?? "")") }
+    let youtubePage = (host == "youtube.com" || host.hasSuffix(".youtube.com")) && host != "accounts.youtube.com"
+    guard youtubePage else { return decisionHandler(.allow) }
+    // The end of the sign-in: Google's SetSID hop has written YouTube's cookies by now.
+    checkCookies { [weak self] signedIn in
+      guard let self else { return decisionHandler(.cancel) }
+      if signedIn {
+        decisionHandler(.cancel)
+      } else {
+        self.log("YouTube page without the signed-in cookies yet; opening it in place")
+        decisionHandler(Self.allowInPlace)
+      }
     }
   }
+
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    checkCookies()
+  }
+
+  private func checkCookies(then: ((Bool) -> Void)? = nil) {
+    webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+      guard let self else { return }
+      guard !self.finished else { then?(true); return }
+      let kept = cookies.filter { Self.keep($0.domain) }
+      let signedIn = kept.contains { $0.domain.hasSuffix("youtube.com") && Self.signedInNames.contains($0.name) }
+      let saved = signedIn && self.write(kept)
+      if saved {
+        self.log("signed in")
+        self.finish(true)
+      }
+      then?(saved)
+    }
+  }
+
+  /// In the device log: `pymobiledevice3 syslog live | grep 'Kinora sign-in'`.
+  private func log(_ text: String) { NSLog("Kinora sign-in: %@", text) }
 
   private static func keep(_ domain: String) -> Bool {
     let d = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
@@ -121,6 +174,7 @@ final class SignInController: UIViewController, WKNavigationDelegate {
   private func finish(_ ok: Bool) {
     guard !finished else { return }
     finished = true
+    webView.configuration.websiteDataStore.httpCookieStore.remove(self)
     DispatchQueue.main.async {
       self.dismiss(animated: true) { self.done(ok) }
     }

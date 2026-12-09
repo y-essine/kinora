@@ -253,6 +253,15 @@ async fn a_party_session_relays_events_in_order_and_catches_up() {
     let p = next(&mut h, "presence").await;
     assert_eq!(p["members"].as_array().unwrap().len(), 2);
 
+    // Names: the chosen one, else the start of the email.
+    let (s, me) = srv.req(M::PATCH, "/v1/me", &host.access, Some(json!({ "name": "DJ Host" }))).await;
+    assert_eq!((s, me["name"].as_str()), (StatusCode::OK, Some("DJ Host")));
+    assert_eq!(srv.req(M::PATCH, "/v1/me", &host.access, Some(json!({ "name": "  " }))).await.0, StatusCode::BAD_REQUEST);
+    let (_, info) = srv.req(M::GET, &format!("/v1/sessions/{id}"), &guest.access, None).await;
+    assert_eq!(info["names"][host.user.id.to_string()], "DJ Host");
+    let guest_local = guest.user.email.split('@').next().unwrap().to_string();
+    assert_eq!(info["names"][guest.user.id.to_string()], json!(guest_local));
+
     // The host plays; the guest adds a song; the guest may not skip.
     send(&mut h, json!({ "t": "event", "body": { "kind": "play", "track": "dQw4w9WgXcQ", "at_ms": 1 } })).await;
     let e1 = next(&mut g, "event").await;
