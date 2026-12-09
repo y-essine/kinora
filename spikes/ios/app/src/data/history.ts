@@ -28,6 +28,9 @@ export function noteSource(item: Item) {
   save({ ...history, sources: [item, ...history.sources.filter((s) => s.iid !== item.iid)].slice(0, MAX_SOURCES) });
 }
 
+/** Forgets everything played here (Home's "Played lately", Library's list, Search's artists). */
+export const clearHistory = () => save({ tracks: [], sources: [] });
+
 export function useHistory(): History {
   const [h, setH] = useState(history);
   useEffect(() => {

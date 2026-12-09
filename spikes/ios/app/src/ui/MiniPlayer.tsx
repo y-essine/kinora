@@ -9,6 +9,7 @@ import * as Kinora from "../../modules/kinora";
 import { Icon } from "../Icon";
 import { useSnap } from "../state/dj";
 import { CLOSE_MS, OPEN_MS, openPlayer, sheetProgress } from "../state/sheet";
+import { showSong } from "../state/songActions";
 import {
   handedOver,
   shownDuration,
@@ -80,6 +81,7 @@ export function MiniPlayer({ docked }: { docked?: boolean }) {
       >
         <Press
           onPress={open}
+          onLongPress={() => showSong(track, { kind: "playing" })}
           scale={0.985}
           style={styles.open}
           accessibilityLabel="Open the player"

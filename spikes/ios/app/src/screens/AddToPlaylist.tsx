@@ -11,6 +11,7 @@ import { Cover } from '../ui/Cover';
 import { ListCover } from '../ui/ListCover';
 import { Press } from '../ui/Press';
 import { toast } from '../ui/Toast';
+import { songAsk } from '../state/songActions';
 import { ink, radius, space, type } from '../ui/tokens';
 
 /** A sheet: keep a song in Liked songs or one of the user's playlists, or start a new playlist with it. */
@@ -20,7 +21,8 @@ export function AddToPlaylist({ trackId }: { trackId?: string }) {
   const snap = useSnap();
   const likes = useLikes();
   const playlists = usePlaylists();
-  const track = findTrack(trackId, snap ? [snap.current, snap.incoming, ...snap.queue] : [], likes.map((l) => l.track), playlists.flatMap((p) => p.tracks));
+  const asked = songAsk();
+  const track = findTrack(trackId, asked ? [asked.track] : [], snap ? [snap.current, snap.incoming, ...snap.queue] : [], likes.map((l) => l.track), playlists.flatMap((p) => p.tracks));
   const liked = useLiked(track?.id);
 
   if (!track) {

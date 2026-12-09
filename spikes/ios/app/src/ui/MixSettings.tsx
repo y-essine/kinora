@@ -1,5 +1,5 @@
 import * as Haptics from 'expo-haptics';
-import { StyleSheet, Switch, Text, View } from 'react-native';
+import { StyleSheet, Switch, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import Animated, { useAnimatedStyle, withTiming } from 'react-native-reanimated';
 import * as Kinora from '../../modules/kinora';
 import type { Energy, Snapshot, Transition } from '../../modules/kinora';
@@ -32,11 +32,11 @@ const WHAT: Record<Transition, string> = {
   echo: 'The song going out echoes out on its beat.',
 };
 
-/** How the DJ mixes: one card, segmented choices, the recommended ones marked. */
-export function MixSettings({ snap }: { snap: Snapshot }) {
+/** How the DJ mixes: one card, segmented choices, the recommended ones marked. `style` adjusts the card. */
+export function MixSettings({ snap, style }: { snap: Snapshot; style?: StyleProp<ViewStyle> }) {
   const on = snap.fade_bars > 0;
   return (
-    <View style={styles.card}>
+    <View style={[styles.card, style]}>
       <View style={styles.headRow}>
         <View style={{ flex: 1, gap: 2 }}>
           <Text style={[type.heading, { color: ink.text }]}>DJ</Text>

@@ -9,6 +9,9 @@ import type { TrackView } from '../../modules/kinora';
 import { registerPress } from '../dev/registry';
 import { clock } from '../theme';
 import { Cover } from './Cover';
+import { Press } from './Press';
+import { Icon } from '../Icon';
+import { showSong } from '../state/songActions';
 import { ease, ink, motion, space, type } from './tokens';
 
 const ROW = 60;
@@ -151,20 +154,26 @@ function Row({
     };
   });
   return (
-    <GestureDetector gesture={gesture}>
-      <Animated.View style={[styles.row, { top: index * ROW }, style]}>
-        <Cover url={track.cover} size={48} recyclingKey={track.id} />
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <Text style={[type.body, { color: ink.text }]} numberOfLines={1}>
-            {track.title}
-          </Text>
-          <Text style={[type.caption, { color: ink.dim, marginTop: 2 }]} numberOfLines={1}>
-            {track.artist}
-          </Text>
+    <Animated.View style={[styles.row, { top: index * ROW }, style]}>
+      {/* Tap: mix into it; hold and drag: move it. The ⋯ beside it opens the song's actions. */}
+      <GestureDetector gesture={gesture}>
+        <View style={styles.hit}>
+          <Cover url={track.cover} size={48} recyclingKey={track.id} />
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={[type.body, { color: ink.text }]} numberOfLines={1}>
+              {track.title}
+            </Text>
+            <Text style={[type.caption, { color: ink.dim, marginTop: 2 }]} numberOfLines={1}>
+              {track.artist}
+            </Text>
+          </View>
+          {track.duration ? <Text style={[type.caption, styles.length]}>{clock(track.duration)}</Text> : null}
         </View>
-        {track.duration ? <Text style={[type.caption, styles.length]}>{clock(track.duration)}</Text> : null}
-      </Animated.View>
-    </GestureDetector>
+      </GestureDetector>
+      <Press onPress={() => showSong(track, { kind: 'queue' })} accessibilityLabel={`More for ${track.title}`} style={styles.more} scale={0.9}>
+        <Icon name="ellipsis" size={16} tint={ink.dim} />
+      </Press>
+    </Animated.View>
   );
 }
 
@@ -177,9 +186,10 @@ const styles = StyleSheet.create({
     height: ROW,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: space.m,
-    paddingHorizontal: space.s,
+    paddingLeft: space.s,
     borderRadius: 10,
   },
+  hit: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: space.m, alignSelf: 'stretch' },
+  more: { width: 40, height: ROW, alignItems: 'center', justifyContent: 'center' },
   length: { color: ink.dim, fontVariant: ['tabular-nums'] },
 });

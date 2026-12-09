@@ -5,14 +5,13 @@ import * as Kinora from '../../modules/kinora';
 import type { TrackView } from '../../modules/kinora';
 import {
   deletePlaylist,
-  removeFromPlaylist,
   renamePlaylist,
-  toggleLike,
   useLikes,
   usePlaylist,
 } from '../data/library';
 import { Icon } from '../Icon';
-import { playTracks, trackItem } from '../play';
+import { playTracks } from '../play';
+import { showSong } from '../state/songActions';
 import { clock } from '../theme';
 import { Cover } from '../ui/Cover';
 import { ListCover } from '../ui/ListCover';
@@ -60,21 +59,7 @@ export function ListScreen({ id }: { id: string }) {
     );
 
   const rowMenu = (t: TrackView) =>
-    ActionSheetIOS.showActionSheetWithOptions(
-      {
-        title: t.title,
-        options: ['Play next', 'Add to queue', 'Add to a playlist', liked ? 'Remove from Liked songs' : 'Remove from this playlist', 'Cancel'],
-        destructiveButtonIndex: 3,
-        cancelButtonIndex: 4,
-        userInterfaceStyle: 'dark',
-      },
-      (i) => {
-        if (i === 0) Kinora.send({ cmd: 'playNext', item: trackItem(t) });
-        if (i === 1) Kinora.send({ cmd: 'enqueue', item: trackItem(t) });
-        if (i === 2) router.push({ pathname: '/add', params: { id: t.id, from: id } });
-        if (i === 3) (liked ? toggleLike(t) : removeFromPlaylist(id, t.id));
-      },
-    );
+    showSong(t, liked ? { kind: 'liked' } : { kind: 'playlist', id, name });
 
   return (
     <View style={styles.root}>

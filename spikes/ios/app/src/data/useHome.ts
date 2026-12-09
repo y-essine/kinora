@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert } from 'react-native';
 import * as Kinora from '../../modules/kinora';
-import { signInYouTube, signOutYouTube, useYouTubeSignedIn } from './youtube';
+import { signInYouTube, useYouTubeSignedIn } from './youtube';
 import type { Chip, FeedPage, Item } from '../../modules/kinora';
 
 /** The chip a first Home opens on, as on the desktop. */
@@ -107,8 +106,17 @@ export function useHome() {
     }
   }, []);
 
+  // Sign-in and sign-out happen in Settings too: signing out drops what that account's Home had, and the
+  // next sign-in starts from an empty one.
+  const wasSignedIn = useRef(signedIn);
   useEffect(() => {
-    if (signedIn && (home.saved === 0 || Date.now() - home.saved > FRESH_MS)) refresh();
+    const left = wasSignedIn.current && !signedIn;
+    wasSignedIn.current = signedIn;
+    if (left) {
+      ticket.current++;
+      setBusy(false);
+      save(EMPTY_HOME);
+    } else if (signedIn && (latest.current.saved === 0 || Date.now() - latest.current.saved > FRESH_MS)) refresh();
   }, [signedIn]);
 
   const pickChip = useCallback(async (index: number) => {
@@ -151,20 +159,5 @@ export function useHome() {
     }
   }, []);
 
-  const account = useCallback(() => {
-    if (!Kinora.signedIn()) return signIn();
-    Alert.alert('YouTube account', 'Kinora reads your Home, mixes and playlists with it.', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Sign out',
-        style: 'destructive',
-        onPress: async () => {
-          await signOutYouTube();
-          save(EMPTY_HOME);
-        },
-      },
-    ]);
-  }, []);
-
-  return { home, signedIn, busy, feedBusy, moreBusy, error, setError, refresh, pickChip, more, signIn, account };
+  return { home, signedIn, busy, feedBusy, moreBusy, error, setError, refresh, pickChip, more, signIn };
 }

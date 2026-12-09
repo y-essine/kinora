@@ -103,6 +103,34 @@ const glyphs: Record<string, { w?: number; body: ReactElement }> = {
       />
     ),
   },
+  'chevron.right': { body: <path d="M9 4.5l7.5 7.5L9 19.5" {...LINE} strokeWidth="2.8" /> },
+  gearshape: {
+    body: (
+      <g {...LINE} strokeWidth="1.8">
+        <circle cx="12" cy="12" r="3.2" />
+        <path d="M12 2.8l1.6 2.6 3-.6 1 2.9 2.9 1-.6 3 2.3 1.9-2.3 1.9.6 3-2.9 1-1 2.9-3-.6L12 23.2l-1.6-2.6-3 .6-1-2.9-2.9-1 .6-3L1.8 12.4l2.3-1.9-.6-3 2.9-1 1-2.9 3 .6z" transform="translate(1.2 1.2) scale(0.9)" />
+      </g>
+    ),
+  },
+  'play.rectangle.fill': {
+    body: (
+      <g>
+        <rect x="2.5" y="5" width="19" height="14" rx="3.2" {...FILL} />
+        <path d="M10 9v6l5.2-3z" fill="#0B0B0D" />
+      </g>
+    ),
+  },
+  'rectangle.portrait.and.arrow.right': {
+    body: <path d="M13 4H7.5A1.5 1.5 0 0 0 6 5.5v13A1.5 1.5 0 0 0 7.5 20H13M11 12h10M17.5 8.5L21 12l-3.5 3.5" {...LINE} strokeWidth="1.8" />,
+  },
+  iphone: {
+    body: (
+      <g {...LINE} strokeWidth="1.8">
+        <rect x="7" y="2.5" width="10" height="19" rx="2.6" />
+        <path d="M10.8 5.2h2.4" />
+      </g>
+    ),
+  },
   'person.crop.circle': {
     body: (
       <g {...LINE} strokeWidth="1.8">

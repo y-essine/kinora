@@ -36,6 +36,7 @@ export default function Root() {
     liked: () => router.navigate('/list/liked'),
     list: (p) => router.navigate({ pathname: '/list/[id]', params: { id: p.id ?? 'liked' } }),
     add: () => router.navigate('/add'),
+    settings: (p) => (closePlayer(), router.navigate({ pathname: '/settings', params: p })),
   });
   useDevNav();
   useLibrarySync();
@@ -55,7 +56,12 @@ export default function Root() {
               name="add"
               options={{ presentation: 'formSheet', sheetAllowedDetents: [0.6, 1], sheetGrabberVisible: false, contentStyle: { backgroundColor: ink.raised } }}
             />
+            <Stack.Screen
+              name="song"
+              options={{ presentation: 'formSheet', sheetAllowedDetents: 'fitToContents', sheetGrabberVisible: true, sheetCornerRadius: 24, contentStyle: { backgroundColor: ink.raised } }}
+            />
             <Stack.Screen name="list/[id]" />
+            <Stack.Screen name="settings" />
           </Stack>
           <PlayerSheet />
           <Toasts />

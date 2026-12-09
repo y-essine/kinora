@@ -9,6 +9,7 @@ import { createPlaylist, useLikes, usePlaylists } from "../data/library";
 import { Icon } from "../Icon";
 import type { HomeState } from "../data/useHome";
 import { playItem } from "../play";
+import { isSong, showSong } from "../state/songActions";
 import { Cover } from "../ui/Cover";
 import { GeneratedCover } from "../ui/GeneratedCover";
 import { ListCover } from "../ui/ListCover";
@@ -122,7 +123,17 @@ export function LibraryScreen() {
       }
       ListHeaderComponent={
         <View style={{ paddingTop: space.s }}>
-          <Text style={[type.display, styles.title]}>Library</Text>
+          <View style={styles.top}>
+            <Text style={[type.display, styles.title]}>Library</Text>
+            <Press
+              onPress={() => router.push("/settings")}
+              haptic="select"
+              accessibilityLabel="Settings"
+              style={styles.gear}
+            >
+              <Icon name="gearshape" size={20} />
+            </Press>
+          </View>
           <View style={styles.filters}>
             {(["playlists", "played"] as Filter[]).map((f) => (
               <Press
@@ -225,6 +236,7 @@ export function LibraryScreen() {
         return (
           <Press
             onPress={() => playItem(item)}
+            onLongPress={isSong(item) ? () => showSong(item) : undefined}
             scale={0.985}
             style={styles.row}
           >
@@ -265,7 +277,15 @@ export function LibraryScreen() {
 const lostSignIn = (error: string | null) => !!error && error.startsWith("Signing in to YouTube did not work");
 
 const styles = StyleSheet.create({
-  title: { color: ink.text, paddingHorizontal: space.l, marginTop: space.s },
+  top: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingLeft: space.l,
+    paddingRight: space.xs,
+    marginTop: space.s,
+  },
+  title: { flex: 1, color: ink.text },
+  gear: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
   filters: {
     flexDirection: "row",
     gap: space.s,

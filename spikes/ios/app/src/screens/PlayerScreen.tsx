@@ -26,6 +26,7 @@ import { Decks } from '../Decks';
 import { Icon } from '../Icon';
 import { useSnap } from '../state/dj';
 import { closePlayer, sheetProgress, useSheetLink } from '../state/sheet';
+import { showSong } from '../state/songActions';
 import { handedOver, shownDuration, shownTrack, useShownPosition } from '../state/handover';
 import { Cover } from '../ui/Cover';
 import { LyricsLines, LyricsNote } from '../ui/Lyrics';
@@ -256,10 +257,10 @@ function NowPlaying({
             {track.artist}
           </Text>
         </View>
-        <Press onPress={() => router.push('/add')} accessibilityLabel="Add to a playlist" style={styles.side} scale={0.88}>
-          <Icon name="plus.circle" size={26} tint={ink.dim} />
-        </Press>
         <LikeButton track={track} accent={palette.accent} />
+        <Press onPress={() => showSong(track, { kind: 'playing' })} accessibilityLabel="More for this song" style={styles.side} scale={0.88}>
+          <Icon name="ellipsis.circle" size={26} tint={ink.dim} />
+        </Press>
       </View>
 
       <View style={{ marginTop: space.l }}>

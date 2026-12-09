@@ -1,10 +1,12 @@
+import { useRouter } from 'expo-router';
 import { memo, useCallback, useMemo } from 'react';
 import { FlatList, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import type { Item, TrackView } from '../../modules/kinora';
 import { useHistory } from '../data/history';
 import { MY_MIX, useHome } from '../data/useHome';
 import { Icon } from '../Icon';
-import { playItem, queueItem } from '../play';
+import { showSong, isSong } from '../state/songActions';
+import { playItem } from '../play';
 import { Cover } from '../ui/Cover';
 import { GeneratedCover } from '../ui/GeneratedCover';
 import { Press } from '../ui/Press';
@@ -39,6 +41,7 @@ export const HomeScreen = memo(function HomeScreen({
   onSettings?: () => void;
 }) {
   const h = useHome();
+  const router = useRouter();
   const history = useHistory();
   const { home, signedIn } = h;
 
@@ -62,7 +65,7 @@ export const HomeScreen = memo(function HomeScreen({
   const header = (
     <View style={{ paddingTop: space.s }}>
       <View style={styles.top}>
-        <Press onPress={h.account} haptic="select" accessibilityLabel={signedIn ? 'YouTube account' : 'Sign in'} style={styles.avatar}>
+        <Press onPress={() => router.push('/settings')} haptic="select" accessibilityLabel="Settings" hitSlop={6} style={styles.avatar}>
           <Icon name={signedIn ? 'person.fill' : 'person'} size={15} tint={ink.bg} />
         </Press>
         <Text style={[type.display, styles.greeting]}>{greeting()}</Text>
@@ -186,7 +189,7 @@ function Shelf({
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={styles.shelfRow}
         renderItem={({ item }) => (
-          <Press onPress={() => onPlay(item)} haptic="select" scale={0.98} style={{ width: size }}>
+          <Press onPress={() => onPlay(item)} onLongPress={isSong(item) ? () => showSong(item) : undefined} haptic="select" scale={0.98} style={{ width: size }}>
             {item.cover ? (
               <Cover url={item.cover} size={size} radius={radius.card} recyclingKey={item.iid} />
             ) : (
@@ -231,7 +234,7 @@ const FeedRow = memo(function FeedRow({
 }) {
   const track = item.kind === 'song' || item.kind === 'video';
   return (
-    <Press onPress={() => onPlay(item)} onLongPress={() => track && queueItem(item)} scale={0.985} style={styles.row}>
+    <Press onPress={() => onPlay(item)} onLongPress={() => track && showSong(item)} scale={0.985} style={styles.row}>
       <Cover url={item.thumb || item.cover} size={52} recyclingKey={item.iid} />
       <View style={{ flex: 1, minWidth: 0 }}>
         <Text style={[type.body, { color: playing ? ink.text : ink.text }]} numberOfLines={1}>
@@ -243,8 +246,8 @@ const FeedRow = memo(function FeedRow({
         </Text>
       </View>
       {track ? (
-        <Press onPress={() => queueItem(item)} haptic="light" accessibilityLabel="Add to queue" style={styles.iconButton}>
-          <Icon name="text.badge.plus" size={18} tint={ink.dim} />
+        <Press onPress={() => showSong(item)} accessibilityLabel={`More for ${item.title}`} style={styles.iconButton} scale={0.9}>
+          <Icon name="ellipsis" size={16} tint={ink.dim} />
         </Press>
       ) : null}
     </Press>

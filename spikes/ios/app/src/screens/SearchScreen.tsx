@@ -4,8 +4,10 @@ import { FlatList, Platform, StyleSheet, Text, TextInput, View } from 'react-nat
 import type { SearchBarCommands } from 'react-native-screens';
 import * as Kinora from '../../modules/kinora';
 import type { Item } from '../../modules/kinora';
+import { clearRecentSearches, rememberSearch, useRecentSearches } from '../data/recents';
 import { Icon } from '../Icon';
-import { playItem, queueItem } from '../play';
+import { playItem } from '../play';
+import { showSong } from '../state/songActions';
 import { useSnap } from '../state/dj';
 import { clock } from '../theme';
 import { Cover } from '../ui/Cover';
@@ -14,7 +16,6 @@ import { SearchBrowse } from '../ui/SearchBrowse';
 import { Skeleton } from '../ui/Skeleton';
 import { ink, radius, space, type } from '../ui/tokens';
 
-const RECENT_MAX = 12;
 type Results = { tracks: Item[]; lists: Item[]; corrected: string };
 
 /** Search YouTube as you type: top result, songs, then albums and playlists. */
@@ -25,7 +26,7 @@ export function SearchScreen() {
   const [results, setResults] = useState<Results | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [recent, setRecent] = useState<string[]>(() => Kinora.kept<string[]>('recent-searches') ?? []);
+  const recent = useRecentSearches();
   const ticket = useRef(0);
   const bar = useRef<SearchBarCommands>(null);
 
@@ -63,12 +64,7 @@ export function SearchScreen() {
     setQuery(q);
     bar.current?.setText(q);
   };
-  const remember = (q: string) => {
-    if (!q) return;
-    const next = [q, ...recent.filter((r) => r.toLowerCase() !== q.toLowerCase())].slice(0, RECENT_MAX);
-    setRecent(next);
-    Kinora.keep('recent-searches', next);
-  };
+  const remember = rememberSearch;
   const play = async (item: Item) => {
     if (query.trim()) remember(query.trim());
     const err = await playItem(item);
@@ -156,7 +152,7 @@ export function SearchScreen() {
           ))
         : null}
       {!query.trim() ? (
-        <SearchBrowse recent={recent} onClearRecent={() => (setRecent([]), Kinora.keep('recent-searches', []))} onPick={pick} />
+        <SearchBrowse recent={recent} onClearRecent={clearRecentSearches} onPick={pick} />
       ) : null}
     </View>
   );
@@ -191,7 +187,7 @@ export function SearchScreen() {
         ListHeaderComponent={header}
         ListFooterComponent={<View style={{ height: 140 }} />}
         renderItem={({ item }) => (
-          <Press onPress={() => play(item)} onLongPress={() => queueItem(item)} scale={0.985} style={styles.row}>
+          <Press onPress={() => play(item)} onLongPress={() => showSong(item)} scale={0.985} style={styles.row}>
             <Cover url={item.thumb || item.cover} size={48} recyclingKey={item.iid} />
             <View style={{ flex: 1, minWidth: 0 }}>
               <Text style={[type.body, { color: ink.text }]} numberOfLines={1}>
@@ -203,8 +199,8 @@ export function SearchScreen() {
                 {item.seconds > 0 ? ` · ${clock(item.seconds)}` : ''}
               </Text>
             </View>
-            <Press onPress={() => queueItem(item)} haptic="light" accessibilityLabel="Add to queue" style={styles.add}>
-              <Icon name="text.badge.plus" size={18} tint={ink.dim} />
+            <Press onPress={() => showSong(item)} accessibilityLabel={`More for ${item.title}`} style={styles.add} scale={0.9}>
+              <Icon name="ellipsis" size={16} tint={ink.dim} />
             </Press>
           </Press>
         )}
