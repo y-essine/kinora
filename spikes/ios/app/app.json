@@ -4,7 +4,7 @@
     "slug": "kinora-ios",
     "version": "0.1.0",
     "orientation": "portrait",
-    "icon": "./assets/icon.png",
+    "icon": "./assets/brand/icon-mono.png",
     "userInterfaceStyle": "dark",
     "ios": {
       "bundleIdentifier": "dev.yessine.kinora",
@@ -14,8 +14,43 @@
           "audio"
         ],
         "ITSAppUsesNonExemptEncryption": false
+      },
+      "icon": {
+        "dark": "./assets/brand/icon-mono.png",
+        "light": "./assets/brand/icon-paper.png",
+        "tinted": "./assets/brand/icon-tinted.png"
       }
     },
-    "plugins": []
+    "plugins": [
+      "expo-router",
+      [
+        "expo-font",
+        {
+          "fonts": []
+        }
+      ],
+      [
+        "expo-alternate-app-icons",
+        [
+          {
+            "name": "Acid",
+            "ios": "./assets/brand/icon-acid.png",
+            "android": {
+              "foregroundImage": "./assets/brand/icon-acid.png",
+              "backgroundColor": "#0B0B0D"
+            }
+          },
+          {
+            "name": "Signal",
+            "ios": "./assets/brand/icon-signal.png",
+            "android": {
+              "foregroundImage": "./assets/brand/icon-signal.png",
+              "backgroundColor": "#0B0B0D"
+            }
+          }
+        ]
+      ]
+    ],
+    "scheme": "kinora"
   }
 }

@@ -1,4 +1,2 @@
-import { registerRootComponent } from 'expo';
-import App from './src/App';
-
-registerRootComponent(App);
+// The app's routes live in src/app (expo-router).
+import 'expo-router/entry';

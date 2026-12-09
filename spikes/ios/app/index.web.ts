@@ -1,7 +1,6 @@
 // Web entry (react-native-web, for the kdev previews): CanvasKit for Skia (the Decks) loads first,
 // with one font standing in for the system font manager (CanvasKit has none), then the app.
 // Native builds use index.ts.
-import { registerRootComponent } from 'expo';
 import { LoadSkiaWeb } from '@shopify/react-native-skia/lib/module/web';
 
 const w = window as unknown as { __kdevReady?: boolean; __kdevError?: string };
@@ -20,7 +19,7 @@ async function boot() {
   } catch (e) {
     w.__kdevError = `CanvasKit setup failed: ${e}`;
   }
-  registerRootComponent(require('./src/App').default);
+  require('expo-router/entry');
   w.__kdevReady = true;
 }
 

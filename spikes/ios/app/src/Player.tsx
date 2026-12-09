@@ -315,7 +315,7 @@ function Settings({ snap }: { snap: Snapshot }) {
   );
 }
 
-function SettingsBody({ snap }: { snap: Snapshot }) {
+export function SettingsBody({ snap }: { snap: Snapshot }) {
   return (
     <View style={{ gap: 8 }}>
       <Text style={styles.setting}>Length</Text>
@@ -364,7 +364,7 @@ function SettingsBody({ snap }: { snap: Snapshot }) {
 const ROW = 56;
 
 /** What comes next. Hold a row, then drag it to a new place; × takes it out. */
-const Queue = memo(
+export const Queue = memo(
   function Queue({
     queue,
     onDragging,

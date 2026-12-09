@@ -222,7 +222,15 @@ async function openApp(b, { screen, params = {}, fixture = 'playing', live = fal
   await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
   await page.evaluate(async () => {
     await document.fonts?.ready;
-    await Promise.all([...document.images].map((i) => (i.complete ? null : new Promise((r) => { i.onload = i.onerror = r; }))));
+    // Only images on screen (lazy ones off screen never load), and never more than 3 s.
+    const onScreen = [...document.images].filter((i) => {
+      const r = i.getBoundingClientRect();
+      return !i.complete && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+    });
+    await Promise.race([
+      Promise.all(onScreen.map((i) => new Promise((r) => { i.onload = i.onerror = r; }))),
+      new Promise((r) => setTimeout(r, 3000)),
+    ]);
   });
   await page.waitForTimeout(wait);
   return { page, context, problems };

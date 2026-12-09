@@ -1,6 +1,7 @@
 import * as Haptics from "expo-haptics";
 import * as Kinora from "../modules/kinora";
 import type { Item } from "../modules/kinora";
+import { noteSource } from "./data/history";
 import { hasSession } from "./useDj";
 
 /**
@@ -9,6 +10,7 @@ import { hasSession } from "./useDj";
  */
 export async function playItem(item: Item): Promise<string | null> {
   Haptics.selectionAsync();
+  noteSource(item);
   const snap = Kinora.snapshot();
   switch (item.kind) {
     case "song":

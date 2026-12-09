@@ -1,1 +1,1 @@
-{ "platforms": ["apple"], "apple": { "modules": ["KinoraModule"] } }
+{ "platforms": ["apple"], "apple": { "modules": ["KinoraModule", "KinoraPaletteModule"] } }
