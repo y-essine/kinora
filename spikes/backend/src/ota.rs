@@ -27,6 +27,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::{
     AppState,
+    auth::AuthUser,
     error::{ApiError, ApiResult},
 };
 
@@ -40,6 +41,7 @@ const MAX_MANIFEST: usize = 512 * 1024;
 pub fn routes() -> Router<AppState> {
     let small = Router::new()
         .route("/v1/app/update", get(latest))
+        .route("/v1/app/seen", axum::routing::post(seen))
         .route("/v1/app/updates", get(list).post(publish))
         .layer(RequestBodyLimitLayer::new(1024 * 1024));
     let blobs = Router::new()
@@ -131,6 +133,34 @@ struct Ask {
 }
 
 /// The newest update for this native build, or 204 when the phone has it (or there is none).
+#[derive(Deserialize)]
+struct Seen {
+    runtime: String,
+    #[serde(default)]
+    running: Option<String>,
+    #[serde(default)]
+    pending: Option<String>,
+}
+
+/// A signed-in phone says which update it runs and has waiting (so "did it reach them?" has an answer).
+async fn seen(State(s): State<AppState>, AuthUser(user): AuthUser, Json(b): Json<Seen>) -> ApiResult<StatusCode> {
+    let short = |v: &Option<String>| v.as_deref().filter(|x| name_ok(x, 64)).map(str::to_owned);
+    if !name_ok(&b.runtime, 64) {
+        return Err(ApiError::BadRequest("runtime"));
+    }
+    sqlx::query(
+        "insert into ota_seen (user_id, runtime, running, pending) values ($1, $2, $3, $4)
+         on conflict (user_id, runtime) do update set running = $3, pending = $4, seen_at = now()",
+    )
+    .bind(user)
+    .bind(&b.runtime)
+    .bind(short(&b.running))
+    .bind(short(&b.pending))
+    .execute(&s.db)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn latest(State(s): State<AppState>, Query(q): Query<Ask>) -> ApiResult<Response> {
     let row: Option<(String, String, String)> = sqlx::query_as(
         "select id, manifest, signature from ota_updates

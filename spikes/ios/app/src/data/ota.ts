@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AppState } from 'react-native';
 import * as Kinora from '../../modules/kinora';
-import { apiBase } from '../api/client';
+import { api, apiBase, currentUser } from '../api/client';
 
 /**
  * App updates over the air: new JS for a release build, from Kinora's server, without a cable.
@@ -53,9 +53,17 @@ export function checkForUpdate(force = false): Promise<CheckResult> {
       return 'failed';
     } finally {
       checking = null;
+      report();
     }
   })();
   return checking;
+}
+
+/** Signed in: tells the server which update this phone runs and has waiting (`select … from ota_seen`). */
+function report() {
+  const status = Kinora.otaStatus();
+  if (!status?.enabled || !currentUser()) return;
+  api('POST', '/v1/app/seen', { runtime: status.runtime, running: status.running?.id ?? null, pending: status.pending?.id ?? null }).catch(() => {});
 }
 
 /** Once, at the root: confirms the running update once the app is up, then checks now and on every return to the app. */
