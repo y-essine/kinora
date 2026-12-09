@@ -62,6 +62,8 @@ function Morph({
   useDevPress(label, onPress);
   return (
     <Pressable
+      // Morph only once it is clearly a press, not the start of a scroll.
+      unstable_pressDelay={100}
       disabled={disabled}
       accessibilityLabel={label}
       onPressIn={() => (r.value = withTiming(pressed, { duration: motion.press, easing: ease }))}
@@ -90,6 +92,7 @@ function PlayButton({ playing, accent, onPress }: { playing: boolean; accent: Sh
   const fill = useAnimatedStyle(() => ({ backgroundColor: accent.value, opacity: 0.28 + 0.72 * on.value }));
   return (
     <Pressable
+      unstable_pressDelay={100}
       accessibilityLabel={playing ? 'Pause' : 'Play'}
       onPressIn={() => (down.value = 1)}
       onPressOut={() => (down.value = 0)}

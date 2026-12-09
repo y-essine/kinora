@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert } from 'react-native';
 import * as Kinora from '../../modules/kinora';
+import { signInYouTube, signOutYouTube, useYouTubeSignedIn } from './youtube';
 import type { Chip, FeedPage, Item } from '../../modules/kinora';
 
 /** The chip a first Home opens on, as on the desktop. */
@@ -54,7 +55,7 @@ function feedOf(page: FeedPage, mixes: Item[]): Item[] {
 
 /** Home's data: YouTube's Home (chips, mixes, feed) and the account's playlists, kept between launches. */
 export function useHome() {
-  const [signedIn, setSignedIn] = useState(() => Kinora.signedIn());
+  const signedIn = useYouTubeSignedIn();
   const [home, setHome] = useState<HomeState>(() => Kinora.kept<HomeState>('home') ?? EMPTY_HOME);
   const [busy, setBusy] = useState(false);
   const [feedBusy, setFeedBusy] = useState(false);
@@ -142,9 +143,8 @@ export function useHome() {
   }, [moreBusy, feedBusy]);
 
   const signIn = useCallback(async () => {
-    const ok = await Kinora.signIn();
+    const ok = await signInYouTube();
     if (ok) {
-      setSignedIn(true);
       setHome(EMPTY_HOME);
       latest.current = EMPTY_HOME;
       refresh();
@@ -159,8 +159,7 @@ export function useHome() {
         text: 'Sign out',
         style: 'destructive',
         onPress: async () => {
-          await Kinora.signOut();
-          setSignedIn(false);
+          await signOutYouTube();
           save(EMPTY_HOME);
         },
       },

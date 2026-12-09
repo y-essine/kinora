@@ -5,7 +5,8 @@
  * - Only in dev: __DEV__, or a build whose bundle id ends in ".dev" ("Kinora Dev"), or on web a page
  *   opened with ?bridge=1. Anywhere else this does nothing at all.
  * - Commands: nav, state, press (a Press by its text), type (into a Field), tree (what can be pressed),
- *   reload (fresh JS from Metro), eval (dev builds only, from the laptop that runs the bridge).
+ *   reload (fresh JS from Metro), perf (timing spans, see perf.ts), eval (dev builds only, from the laptop
+ *   that runs the bridge).
  * - Zero cost while the server is absent: one quiet connection attempt now and then (not in the
  *   background); console mirroring is only wired while connected.
  */
@@ -14,6 +15,7 @@ import { AppState, NativeModules, Platform } from 'react-native';
 import * as Kinora from '../../modules/kinora';
 import { reloadAppAsync } from 'expo';
 import type { Params } from './devNav';
+import { markRoot, perfOp } from './perf';
 import { press, tree, type } from './registry';
 
 const PORT = 8093;
@@ -54,6 +56,8 @@ function text(arg: unknown): string {
 
 /** Starts (and keeps) the connection; returns how to stop it. */
 export function startBridge(navigate: (screen: string, params: Params) => boolean, screen: () => string | null): () => void {
+  // Called from the root's first effect: the end of "app start" for `kdev perf`.
+  markRoot();
   const url = target();
   if (!url) return () => {};
 
@@ -114,11 +118,12 @@ export function startBridge(navigate: (screen: string, params: Params) => boolea
       send({ t: 'state', id: m.id, state: state() });
     } else if (m.t === 'do') {
       const reply = (ok: boolean, value: unknown) => send({ t: 'result', id: m.id, ok, value });
-      const d = m as unknown as { op: string; label?: string; nth?: number; field?: string; text?: string; submit?: boolean; code?: string };
+      const d = m as unknown as { op: string; label?: string; nth?: number; field?: string; text?: string; submit?: boolean; code?: string; action?: string };
       try {
         if (d.op === 'press') reply(true, press(d.label ?? '', d.nth ?? 0));
         else if (d.op === 'type') reply(true, type(d.field ?? '', d.text ?? '', !!d.submit));
         else if (d.op === 'tree') reply(true, tree());
+        else if (d.op === 'perf') reply(true, perfOp(d.action));
         else if (d.op === 'reload') {
           reply(true, 'reloading');
           setTimeout(() => reloadAppAsync('kdev reload'), 50);

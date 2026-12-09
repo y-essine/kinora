@@ -1,6 +1,5 @@
 import { memo, useCallback, useMemo } from 'react';
 import { FlatList, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { Item, TrackView } from '../../modules/kinora';
 import { useHistory } from '../data/history';
 import { MY_MIX, useHome } from '../data/useHome';
@@ -39,7 +38,6 @@ export const HomeScreen = memo(function HomeScreen({
   current?: string;
   onSettings?: () => void;
 }) {
-  const insets = useSafeAreaInsets();
   const h = useHome();
   const history = useHistory();
   const { home, signedIn } = h;
@@ -62,7 +60,7 @@ export const HomeScreen = memo(function HomeScreen({
   const chipTitle = home.chips[home.chip]?.title;
 
   const header = (
-    <View style={{ paddingTop: insets.top + space.s }}>
+    <View style={{ paddingTop: space.s }}>
       <View style={styles.top}>
         <Press onPress={h.account} haptic="select" accessibilityLabel={signedIn ? 'YouTube account' : 'Sign in'} style={styles.avatar}>
           <Icon name={signedIn ? 'person.fill' : 'person'} size={15} tint={ink.bg} />

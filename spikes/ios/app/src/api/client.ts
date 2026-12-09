@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import * as Kinora from '../../modules/kinora';
+import { record, routeName, serverTime } from '../dev/perf';
 
 /**
  * Kinora's own account and backend (spikes/backend, https://kinora-api.yessine.xyz). Separate from the
@@ -56,7 +57,21 @@ export function useAccount(): User | null {
   return a?.user ?? null;
 }
 
+/** Times one request (dev only, see src/dev/perf.ts): name is METHOD path without ids, plus the server's own time. */
 async function raw(base: string, method: string, path: string, body?: unknown, token?: string): Promise<unknown> {
+  const t0 = Date.now();
+  const note: { server?: number } = {};
+  let ok = false;
+  try {
+    const out = await send(base, method, path, body, token, note);
+    ok = true;
+    return out;
+  } finally {
+    record(routeName(method, path), Date.now() - t0, ok, note.server);
+  }
+}
+
+async function send(base: string, method: string, path: string, body: unknown, token: string | undefined, note: { server?: number }): Promise<unknown> {
   let res: Response;
   try {
     res = await fetch(base + path, {
@@ -70,6 +85,7 @@ async function raw(base: string, method: string, path: string, body?: unknown, t
   } catch {
     throw new ApiError(0, 'offline', 'Kinora’s server can’t be reached');
   }
+  note.server = serverTime(res.headers?.get?.('server-timing'));
   if (res.status === 204) return null;
   const text = await res.text();
   const json = text ? safeJson(text) : null;

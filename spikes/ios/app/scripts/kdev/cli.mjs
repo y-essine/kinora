@@ -36,6 +36,9 @@ Device (the real "Kinora Dev" app, through the dev bridge)
   kdev press TEXT [--nth N]  press the Press whose text/label is (or contains) TEXT
   kdev type FIELD TEXT [--submit]   type into the Field named (or with placeholder) FIELD
   kdev eval 'CODE'           run JS in the app (async; Kinora and Platform in scope), print what it returns
+  kdev perf [report|clear|on|off] [--json]   timings from the app, slowest p95 first: native calls (native.*),
+        backend requests (METHOD /path, with the server's own time), JS stalls (frames over 50 ms), app start
+        (recording is on by default in dev builds; clear, do the thing, report)
   kdev do ACTION... [--wait MS]     any of the above, then a screenshot (e.g. kdev do press Lyrics)
   kdev reload                fresh JS: Kinora Dev reloads from Metro (Release too), else Metro's own reload
   kdev metro                 Metro on :${METRO_PORT} for the phone (LAN, watch mode), in the background
@@ -56,7 +59,7 @@ const die = (message, code = 1) => {
 function parse(argv) {
   const flags = {};
   const rest = [];
-  const boolean = new Set(['live', 'fg', 'f', 'compact', 'submit']);
+  const boolean = new Set(['live', 'fg', 'f', 'compact', 'submit', 'json']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--') || (a.startsWith('-') && a.length === 2)) {
@@ -432,6 +435,56 @@ async function action(rest, flags) {
   if (!r.ok) process.exitCode = 1;
 }
 
+const ago = (ms) => (ms < 1000 ? `${Math.round(ms)} ms` : ms < 60000 ? `${(ms / 1000).toFixed(0)} s` : `${(ms / 60000).toFixed(1)} min`) + ' ago';
+const num = (n) => (n >= 100 ? String(Math.round(n)) : n.toFixed(1));
+
+/** Plain text table: header row, then rows, each column padded (first column left, rest right). */
+function table(head, rows) {
+  const widths = head.map((h, i) => Math.max(h.length, ...rows.map((r) => String(r[i]).length)));
+  const line = (r) => r.map((c, i) => (i === 0 ? String(c).padEnd(widths[i]) : String(c).padStart(widths[i]))).join('  ');
+  return [line(head), ...rows.map(line)].join('\n');
+}
+
+function printPerf(r) {
+  const secs = (r.now - r.since) / 1000;
+  console.log(`perf: ${r.recording ? 'recording' : 'OFF'}, ${secs.toFixed(0)} s of data, ms (p50/p95 over the last 256 per name)`);
+  const a = r.app || {};
+  if (a.bundleToRootMs != null) console.log(`app start: JS loaded at ${num(a.jsLoadedAtMs)} ms, root rendered ${num(a.bundleToRootMs)} ms later (at ${num(a.rootRenderedAtMs)} ms since the JS runtime started)`);
+  else console.log('app start: root not rendered yet');
+  console.log('');
+  if (r.rows.length === 0) console.log('(no spans yet)');
+  else {
+    const srv = r.rows.some((x) => x.serverP95 !== undefined);
+    const head = ['name', 'n', 'p50', 'p95', 'max', 'mean', 'err', ...(srv ? ['srv p50', 'srv p95'] : [])];
+    const rows = r.rows.map((x) => [x.name, x.count, num(x.p50), num(x.p95), num(x.max), num(x.mean), x.errors || '', ...(srv ? [x.serverP50 === undefined ? '' : num(x.serverP50), x.serverP95 === undefined ? '' : num(x.serverP95)] : [])]);
+    console.log(table(head, rows));
+  }
+  if (r.worst.length) {
+    console.log('\nworst single spans');
+    console.log(table(['name', 'ms', 'srv', 'ok', 'when'], r.worst.map((w) => [w.name, num(w.ms), w.server === undefined ? '' : num(w.server), w.ok ? '' : 'FAIL', ago(r.now - w.at)])));
+  }
+  const st = r.stalls;
+  console.log(`\njs stalls (frames over ${st.thresholdMs} ms): ${st.count}${st.count ? `, total ${num(st.totalMs)} ms, p95 ${num(st.p95Ms)} ms, max ${num(st.maxMs)} ms` : ''}`);
+  if (st.worst.length) console.log(table(['ms', 'when'], st.worst.map((s) => [num(s.ms), ago(r.now - s.at)])));
+}
+
+async function perf(rest, flags) {
+  const action = rest[0] || 'report';
+  if (!['report', 'clear', 'on', 'off'].includes(action)) die('kdev perf [report|clear|on|off] [--json]');
+  let value;
+  if (flags.from) value = JSON.parse(fs.readFileSync(flags.from, 'utf8')); // a saved `--json` report
+  else {
+    const r = await bridgeDo({ op: 'perf', action });
+    if (!r.ok) die(`perf failed: ${typeof r.value === 'string' ? r.value : JSON.stringify(r.value)}`);
+    value = r.value;
+  }
+  if (flags.json || action !== 'report') {
+    console.log(JSON.stringify(value, null, flags.json ? 2 : 0));
+    return;
+  }
+  printPerf(value);
+}
+
 async function reload() {
   // Kinora Dev reloads itself (it fetches its JS from Metro when Metro is up, even in Release).
   const viaBridge = await fetch(`${bridge}/do`, {
@@ -559,6 +612,9 @@ switch (cmd) {
   case 'type':
   case 'eval':
     await action([cmd, ...rest], flags);
+    break;
+  case 'perf':
+    await perf(rest, flags);
     break;
   case 'do':
     await action(rest, flags);

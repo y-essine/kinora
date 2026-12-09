@@ -25,8 +25,13 @@ export async function playItem(item: Item): Promise<string | null> {
       if (Kinora.failed(found)) return found.error;
       return Kinora.send({ cmd: "start", seed: found.playlist });
     }
-    default:
-      return Kinora.send({ cmd: "start", seed: item.iid });
+    default: {
+      // "Mix - <song>" is YouTube's radio of that song (`RD` + its id): start it as the song's radio,
+      // which begins with that song, the one on the mix's cover. As a playlist, YouTube Music's first
+      // page of it often starts somewhere else.
+      const song = /^RD([\w-]{11})$/.exec(item.iid)?.[1];
+      return Kinora.send({ cmd: "start", seed: song ?? item.iid });
+    }
   }
 }
 

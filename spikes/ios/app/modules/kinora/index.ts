@@ -1,4 +1,5 @@
 import { requireOptionalNativeModule } from 'expo';
+import { timed } from '../../src/dev/perf';
 
 export type Phase = 'idle' | 'starting' | 'playing' | 'paused' | 'mixing' | 'error';
 export type Transition = 'auto' | 'blend' | 'filter' | 'echo';
@@ -147,18 +148,18 @@ export function startError(): string | null {
 }
 
 export function send(command: Command): string | null {
-  return native ? native.command(JSON.stringify(command)) : 'no engine';
+  return native ? timed(`native.command ${command.cmd}`, () => native.command(JSON.stringify(command))) : 'no engine';
 }
 
 export function snapshot(): Snapshot | null {
   if (!native) return null;
-  const parsed = JSON.parse(native.snapshot());
+  const parsed = timed('native.snapshot', () => JSON.parse(native.snapshot()));
   return parsed && 'phase' in parsed ? (parsed as Snapshot) : null;
 }
 
 export async function search(query: string): Promise<Found> {
   if (!native) return { error: 'no engine' };
-  return JSON.parse(await native.search(query)) as Found;
+  return timed('native.search', async () => JSON.parse(await native.search(query)) as Found);
 }
 
 /** Which LRCLIB record the lyrics are from. */
@@ -186,7 +187,7 @@ export async function lyrics(track: { title: string; artist: string; album?: str
   if (!native) return { status: 'error', message: 'no engine' };
   try {
     const request = JSON.stringify({ title: track.title, artist: track.artist, album: track.album ?? null, duration: track.duration ?? 0 });
-    return JSON.parse(await native.lyrics(request)) as LyricsResult;
+    return await timed('native.lyrics', async () => JSON.parse(await native.lyrics(request)) as LyricsResult);
   } catch (e) {
     return { status: 'error', message: String(e) };
   }
@@ -208,13 +209,13 @@ export function watchDecks(on: boolean) {
 
 export function decks(): Decks | null {
   if (!native) return null;
-  const parsed = JSON.parse(native.decks());
+  const parsed = timed('native.decks', () => JSON.parse(native.decks()));
   return parsed && Array.isArray(parsed.decks) ? (parsed as Decks) : null;
 }
 
 export async function waveform(id: string): Promise<Waveform | null> {
   if (!native) return null;
-  const raw = JSON.parse(await native.waveform(id)) as { id: string; bins: string; count: number; whole: boolean; per_second: number };
+  const raw = (await timed('native.waveform', async () => JSON.parse(await native.waveform(id)))) as { id: string; bins: string; count: number; whole: boolean; per_second: number };
   const text = raw.bins ? atob(raw.bins) : '';
   const bins = new Uint8Array(text.length);
   for (let i = 0; i < text.length; i++) bins[i] = text.charCodeAt(i);
@@ -225,22 +226,22 @@ type Answer<T> = T | { error: string };
 
 export async function home(chip: string | null): Promise<Answer<FeedPage>> {
   if (!native) return { error: 'no engine' };
-  return JSON.parse(await native.home(chip));
+  return timed('native.home', async () => JSON.parse(await native.home(chip)));
 }
 
 export async function homeMore(token: string): Promise<Answer<FeedPage>> {
   if (!native) return { error: 'no engine' };
-  return JSON.parse(await native.homeMore(token));
+  return timed('native.homeMore', async () => JSON.parse(await native.homeMore(token)));
 }
 
 export async function playlists(): Promise<Answer<{ items: Item[] }>> {
   if (!native) return { error: 'no engine' };
-  return JSON.parse(await native.playlists());
+  return timed('native.playlists', async () => JSON.parse(await native.playlists()));
 }
 
 export async function album(id: string): Promise<Answer<{ playlist: string }>> {
   if (!native) return { error: 'no engine' };
-  return JSON.parse(await native.album(id));
+  return timed('native.album', async () => JSON.parse(await native.album(id)));
 }
 
 export const signedIn = () => native?.signedIn() ?? false;

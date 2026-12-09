@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "expo-router";
 import { Alert, FlatList, StyleSheet, Text, View } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Kinora from "../../modules/kinora";
 import type { Item, TrackView } from "../../modules/kinora";
 import { useHistory } from "../data/history";
+import { signInYouTube, useYouTubeSignedIn } from "../data/youtube";
 import { createPlaylist, useLikes, usePlaylists } from "../data/library";
 import { Icon } from "../Icon";
 import type { HomeState } from "../data/useHome";
@@ -41,7 +41,6 @@ const asItem = (t: TrackView): Item => ({
 
 /** The account's playlists (YouTube's, Liked music first) and what was played on this phone. */
 export function LibraryScreen() {
-  const insets = useSafeAreaInsets();
   const history = useHistory();
   const [filter, setFilter] = useState<Filter>("playlists");
   const [playlists, setPlaylists] = useState<Item[]>(
@@ -52,12 +51,25 @@ export function LibraryScreen() {
   const mine = usePlaylists();
   const router = useRouter();
 
+  const signedIn = useYouTubeSignedIn();
+  const [attempt, setAttempt] = useState(0);
+  const retry = () => setAttempt((n) => n + 1);
   useEffect(() => {
-    if (!Kinora.signedIn()) return;
-    Kinora.playlists().then((r) =>
-      Kinora.failed(r) ? setError(r.error) : setPlaylists(r.items),
-    );
-  }, []);
+    setError(null);
+    if (!signedIn) {
+      setPlaylists([]);
+      return;
+    }
+    let live = true;
+    Kinora.playlists().then((r) => {
+      if (!live) return;
+      if (Kinora.failed(r)) setError(r.error);
+      else setPlaylists(r.items);
+    });
+    return () => {
+      live = false;
+    };
+  }, [signedIn, attempt]);
 
   const data = useMemo((): Row[] => {
     if (filter === "played")
@@ -109,7 +121,7 @@ export function LibraryScreen() {
         ("own" in r ? `own${r.own}` : r.item.kind + r.item.iid) + n
       }
       ListHeaderComponent={
-        <View style={{ paddingTop: insets.top + space.s }}>
+        <View style={{ paddingTop: space.s }}>
           <Text style={[type.display, styles.title]}>Library</Text>
           <View style={styles.filters}>
             {(["playlists", "played"] as Filter[]).map((f) => (
@@ -130,15 +142,34 @@ export function LibraryScreen() {
               </Press>
             ))}
           </View>
-          {error ? (
-            <Text
-              style={[
-                type.caption,
-                { color: ink.danger, paddingHorizontal: space.l },
-              ]}
-            >
-              {error}
-            </Text>
+          {filter === "playlists" && (!signedIn || error) ? (
+            <View style={styles.ytCard}>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={[type.label, { color: ink.text }]}>
+                  {!signedIn
+                    ? "Your YouTube playlists"
+                    : lostSignIn(error)
+                      ? "YouTube signed you out"
+                      : "YouTube playlists did not load"}
+                </Text>
+                <Text style={[type.caption, { color: ink.dim }]} numberOfLines={2}>
+                  {!signedIn
+                    ? "Sign in to see them here, Liked music first."
+                    : lostSignIn(error)
+                      ? "Sign in again to see your playlists."
+                      : error}
+                </Text>
+              </View>
+              <Press
+                haptic="light"
+                onPress={() => (signedIn && !lostSignIn(error) ? retry() : signInYouTube())}
+                style={styles.ytButton}
+              >
+                <Text style={[type.label, { color: ink.bg }]}>
+                  {signedIn && !lostSignIn(error) ? "Retry" : "Sign in"}
+                </Text>
+              </Press>
+            </View>
           ) : null}
         </View>
       }
@@ -146,9 +177,7 @@ export function LibraryScreen() {
         <Text style={[type.bodyMedium, styles.empty]}>
           {filter === "played"
             ? "What you play shows up here."
-            : Kinora.signedIn()
-              ? "No playlists yet."
-              : "Sign in on Home to see your playlists."}
+            : "No playlists yet."}
         </Text>
       }
       ListFooterComponent={<View style={{ height: 140 }} />}
@@ -232,6 +261,9 @@ export function LibraryScreen() {
   );
 }
 
+/** The core's words for a sign-in YouTube no longer takes (library.rs SIGN_IN_LOST). */
+const lostSignIn = (error: string | null) => !!error && error.startsWith("Signing in to YouTube did not work");
+
 const styles = StyleSheet.create({
   title: { color: ink.text, paddingHorizontal: space.l, marginTop: space.s },
   filters: {
@@ -255,6 +287,24 @@ const styles = StyleSheet.create({
     gap: space.m,
     paddingHorizontal: space.l,
     paddingVertical: 6,
+  },
+  ytCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.m,
+    marginHorizontal: space.l,
+    marginBottom: space.m,
+    padding: space.m,
+    paddingLeft: space.l,
+    borderRadius: radius.card,
+    backgroundColor: ink.tile,
+  },
+  ytButton: {
+    height: 36,
+    paddingHorizontal: space.l,
+    borderRadius: radius.pill,
+    backgroundColor: ink.text,
+    justifyContent: "center",
   },
   newCover: {
     width: 60,

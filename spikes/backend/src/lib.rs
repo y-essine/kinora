@@ -8,6 +8,7 @@ pub mod error;
 pub mod library;
 pub mod mail;
 pub mod sessions;
+pub mod timing;
 
 use std::sync::Arc;
 
@@ -38,6 +39,8 @@ pub fn app(state: AppState) -> Router {
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
+        // Outermost: times everything below it (see timing.rs).
+        .layer(axum::middleware::from_fn(timing::timing))
         .with_state(state)
 }
 

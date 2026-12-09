@@ -31,6 +31,7 @@ import {
   type SharedValue,
 } from "react-native-reanimated";
 import * as Kinora from "../modules/kinora";
+import { holdDecks } from "./state/handover";
 import type { Deck, Decks as DecksNow, Waveform } from "../modules/kinora";
 import { Icon } from "./Icon";
 import { clock, color } from "./theme";
@@ -98,7 +99,7 @@ export const Decks = memo(function Decks() {
   const width = screen - 24;
 
   useEffect(() => {
-    Kinora.watchDecks(true);
+    const release = holdDecks();
     let last = "";
     const tick = () => {
       const next = Kinora.decks();
@@ -132,7 +133,7 @@ export const Decks = memo(function Decks() {
     const timer = setInterval(tick, POLL_MS);
     return () => {
       clearInterval(timer);
-      Kinora.watchDecks(false);
+      release();
     };
   }, []);
 
