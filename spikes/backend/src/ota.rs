@@ -162,6 +162,20 @@ async fn seen(State(s): State<AppState>, AuthUser(user): AuthUser, Json(b): Json
 }
 
 async fn latest(State(s): State<AppState>, Query(q): Query<Ask>) -> ApiResult<Response> {
+    if name_ok(&q.runtime, 64) {
+        let current = q.current.as_deref().filter(|c| name_ok(c, 64)).unwrap_or("");
+        let channel = q.channel.as_deref().filter(|c| name_ok(c, 32)).unwrap_or("main");
+        // Best effort: a failure here never stops the answer.
+        let _ = sqlx::query(
+            "insert into ota_asks (runtime, channel, current) values ($1, $2, $3)
+             on conflict (runtime, channel, current) do update set asks = ota_asks.asks + 1, last_at = now()",
+        )
+        .bind(&q.runtime)
+        .bind(channel)
+        .bind(current)
+        .execute(&s.db)
+        .await;
+    }
     let row: Option<(String, String, String)> = sqlx::query_as(
         "select id, manifest, signature from ota_updates
          where channel = $1 and runtime = $2 and complete order by created_at desc, uploaded_at desc limit 1",
