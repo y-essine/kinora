@@ -30,7 +30,9 @@ const IDLE_TICK: Duration = Duration::from_millis(250);
 /// How often progress alone is told to the app.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 const START_VOLUME: f64 = 0.5;
-const START_FADE_BARS: u32 = 8;
+/// Blend over 4 bars: what mixes best on the phone so far (the user's pick, 2026-12-09).
+const START_FADE_BARS: u32 = 4;
+const START_TRANSITION: Transition = Transition::Blend;
 
 struct App {
     commands: Mutex<Sender<Command>>,
@@ -175,9 +177,7 @@ fn start(home: &str, listener: Option<Listener>) -> Result<App, String> {
     if let Some(on) = saved.start_on_beat {
         engine.command(Command::SetStartOnBeat(on));
     }
-    if let Some(transition) = saved.transition {
-        engine.command(Command::SetTransition(transition));
-    }
+    engine.command(Command::SetTransition(saved.transition.unwrap_or(START_TRANSITION)));
     if let Some(energy) = saved.energy {
         engine.command(Command::SetEnergy(energy));
     }

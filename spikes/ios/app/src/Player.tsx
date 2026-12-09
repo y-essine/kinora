@@ -262,7 +262,7 @@ function Segments<T extends string | number>({
   value,
   onPick,
 }: {
-  options: { value: T; label: string }[];
+  options: { value: T; label: string; recommended?: boolean }[];
   value: T;
   onPick: (v: T) => void;
 }) {
@@ -282,6 +282,9 @@ function Segments<T extends string | number>({
           >
             {o.label}
           </Text>
+          {o.recommended ? (
+            <Text style={[styles.recommended, o.value === value && styles.segmentTextOn]}>Recommended</Text>
+          ) : null}
         </Pressable>
       ))}
     </View>
@@ -322,7 +325,7 @@ export function SettingsBody({ snap }: { snap: Snapshot }) {
       <Segments
         options={[
           { value: 0, label: "Cut" },
-          { value: 4, label: "4 bars" },
+          { value: 4, label: "4 bars", recommended: true },
           { value: 8, label: "8 bars" },
           { value: 16, label: "16 bars" },
         ]}
@@ -333,7 +336,7 @@ export function SettingsBody({ snap }: { snap: Snapshot }) {
       <Segments<Transition>
         options={[
           { value: "auto", label: "Auto" },
-          { value: "blend", label: "Blend" },
+          { value: "blend", label: "Blend", recommended: true },
           { value: "filter", label: "Filter" },
           { value: "echo", label: "Echo" },
         ]}
@@ -655,6 +658,7 @@ const styles = StyleSheet.create({
   segmentOn: { backgroundColor: color.line },
   segmentText: { color: color.dim, fontSize: 13, fontWeight: "600" },
   segmentTextOn: { color: color.amber },
+  recommended: { color: color.dim, fontSize: 9, fontWeight: "700", letterSpacing: 0.3, marginTop: 1, opacity: 0.8 },
   switchRow: {
     flexDirection: "row",
     alignItems: "center",

@@ -6,6 +6,7 @@ import {
   useFonts,
 } from '@expo-google-fonts/figtree';
 import { Stack, useRouter } from 'expo-router';
+import { useEffect } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import { StyleSheet, Text } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
@@ -35,6 +36,7 @@ export default function Root() {
   });
   useDevNav();
   useLibrarySync();
+  useMixDefaults();
   const failed = Kinora.startError();
 
   return (
@@ -57,6 +59,19 @@ export default function Root() {
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );
+}
+
+/**
+ * Once per install: Blend over 4 bars, what mixes best so far. New installs get it from the engine; this
+ * moves phones that kept the older default (Auto, 8 bars). A later pick by the user is left alone.
+ */
+function useMixDefaults() {
+  useEffect(() => {
+    if (Kinora.kept<number>('mixDefaults') === 1) return;
+    Kinora.send({ cmd: 'fadeBars', bars: 4 });
+    Kinora.send({ cmd: 'transition', transition: 'blend' });
+    Kinora.keep('mixDefaults', 1);
+  }, []);
 }
 
 const styles = StyleSheet.create({
