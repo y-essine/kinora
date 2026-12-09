@@ -20,6 +20,8 @@ import type { Snapshot } from '../../modules/kinora';
 import { ApiError, pairCode, signOut as signOutKinora, useAccount, type User } from '../api/client';
 import { appIconSupported, setAppIcon, useAppIcon } from '../data/appIcon';
 import { clearHistory, useHistory } from '../data/history';
+import { clearPlays } from '../data/plays';
+import { openRecap, openWhatsNew } from '../recap/open';
 import { clearRecentSearches, useRecentSearches } from '../data/recents';
 import { EMPTY_HOME } from '../data/useHome';
 import { signInYouTube, signOutYouTube, useYouTubeSignedIn } from '../data/youtube';
@@ -95,6 +97,13 @@ export function SettingsScreen({ demo, startAt }: { demo?: boolean; startAt?: nu
         <Section title="Accounts">
           <YouTubeGroup />
           <KinoraGroup user={user} demo={demo} onPickName={() => router.dismissTo('/session')} />
+        </Section>
+
+        <Section title="Your listening">
+          <Group>
+            <Row icon="sparkles" tint="#B98CFF" title="Kinora Wrapped" sub="Your top songs, artists and mixes" chevron onPress={() => openRecap()} />
+            <Row icon="gift" tint="#FF9F5A" title="What's new" sub="This version's changes" chevron onPress={openWhatsNew} />
+          </Group>
         </Section>
 
         <Section title="Mixing" note="The same controls as in the player. Kinora keeps them as you leave them.">
@@ -365,8 +374,9 @@ function StorageSection() {
           sub={any ? `${plural(played, 'song')} played here` : 'Nothing played yet'}
           disabled={!any}
           onPress={() =>
-            confirm('Clear listening history?', 'Played lately empties, on Home and in Library, and Search forgets your artists.', 'Clear', () => {
+            confirm('Clear listening history?', 'Played lately empties, on Home and in Library, Search forgets your artists, and Wrapped starts over.', 'Clear', () => {
               clearHistory();
+              clearPlays();
               toast('Listening history cleared');
             })
           }

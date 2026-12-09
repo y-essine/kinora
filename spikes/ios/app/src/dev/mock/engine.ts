@@ -21,6 +21,7 @@ import type {
 } from '../../../modules/kinora/index';
 import { chips, feedOf, itemOf, mixes, playlists as playlistItems, songOfItem, songs, type Song } from './catalog';
 import { hash } from './art';
+import { dayOf, emptyDay, emptyMix, emptyMonth, monthKey, monthOf, PLAYS_INDEX, type MonthLog, type PlaysIndex } from '../../data/playsFormat';
 
 const query = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
 const fixture = query.get('fixture') ?? 'playing';
@@ -501,12 +502,67 @@ export const signOut = async () => {
   return true;
 };
 
+/**
+ * Seven weeks of listening for Kinora Wrapped's preview (the play log's format, src/data/playsFormat.ts):
+ * most evenings and nights, a few favourites played again and again, most songs mixed into by the DJ.
+ * The same on every load for a given day (seeded by hash, not Math.random).
+ */
+function seedPlays(): [string, string][] {
+  const logs = new Map<string, MonthLog>();
+  const now = new Date();
+  // Favourites first: the earlier a song is in this list, the more often it comes up.
+  const weights = songs.map((_, i) => 1 / (1 + i * 0.35));
+  const total = weights.reduce((a, b) => a + b, 0);
+  const pick = (n: number) => {
+    let at = ((n % 10000) / 10000) * total;
+    for (let i = 0; i < songs.length; i++) if ((at -= weights[i]) <= 0) return songs[i];
+    return songs[0];
+  };
+  for (let back = 48; back >= 0; back--) {
+    const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - back);
+    const seed = hash(`day-${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`);
+    if (seed % 5 === 0) continue;
+    const month = monthOf(date);
+    const log = logs.get(month) ?? emptyMonth(month);
+    logs.set(month, log);
+    const day = (log.days[dayOf(date)] = emptyDay());
+    const weekend = date.getDay() === 6 || date.getDay() === 5;
+    const plays = 4 + (seed % 9) + (weekend ? 14 : 0);
+    const mix = (day.mix = emptyMix());
+    for (let p = 0; p < plays; p++) {
+      const n = hash(`${seed}-${p}`);
+      const song = pick(n);
+      const heard = Math.round(song.seconds * (0.55 + ((n >>> 6) % 40) / 100));
+      // Late hours mostly: 9 PM to 2 AM, with some afternoons.
+      const hour = (n >>> 3) % 10 < 7 ? (21 + ((n >>> 9) % 6)) % 24 : 13 + ((n >>> 9) % 6);
+      const mixed = p > 0 && (n >>> 12) % 10 < 8;
+      log.meta[song.id] = [song.title, song.artist, song.cover];
+      const t = (day.t[song.id] ??= [0, 0, 0]);
+      t[0] += 1;
+      t[1] += heard;
+      day.h[hour] += heard;
+      if (mixed) {
+        t[2] += 1;
+        const style = (['blend', 'blend', 'blend', 'filter', 'echo', 'auto'] as const)[(n >>> 15) % 6];
+        mix.n += 1;
+        mix.matched += (n >>> 18) % 10 < 8 ? 1 : 0;
+        mix.bars += style === 'blend' ? 4 : 8;
+        mix.punchy += (n >>> 21) % 10 < 3 ? 1 : 0;
+        mix.styles[style] = (mix.styles[style] ?? 0) + 1;
+      }
+    }
+  }
+  const index: PlaysIndex = { v: 1, months: [...logs.keys()].sort(), since: now.getTime() - 48 * 86400000 };
+  return [[PLAYS_INDEX, JSON.stringify(index)], ...[...logs].map(([month, log]): [string, string] => [monthKey(month), JSON.stringify(log)])];
+}
+
 // Seeded so previews show a phone that has been used (Search's artists and recent searches); not `empty`.
 const kept_ = new Map<string, string>(
   query.get('fixture') === 'empty'
     ? []
     : [
         ['history', JSON.stringify({ tracks: songs.slice(0, 14), sources: [] })],
+        ...seedPlays(),
         ['recent-searches', JSON.stringify(['nova drift', 'deep house', 'slow burn dub'])],
       ],
 );

@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import * as Kinora from '../../modules/kinora';
 import type { Item, Snapshot, TrackView } from '../../modules/kinora';
+import { onPosition } from '../useDj';
+import { observePlay } from './plays';
 
 /** What was played on this phone, newest first: songs heard, and the mixes/playlists started. */
 type History = { tracks: TrackView[]; sources: Item[] };
@@ -48,4 +50,6 @@ export function useHistoryRecorder(snap: Snapshot | null) {
   useEffect(() => {
     if (snap?.current && (snap.phase === 'playing' || snap.phase === 'mixing')) noteTrack(snap.current);
   }, [id, snap?.phase === 'playing' || snap?.phase === 'mixing']);
+  // Every report, outside React: how long each song was heard and what the DJ mixed (plays.ts, for Wrapped).
+  useEffect(() => onPosition(observePlay), []);
 }

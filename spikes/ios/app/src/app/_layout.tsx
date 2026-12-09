@@ -15,6 +15,7 @@ import * as Kinora from '../../modules/kinora';
 import { useDevNav, useDevScreens } from '../dev/devNav';
 import { DjProvider } from '../state/dj';
 import { useLibrarySync } from '../data/library';
+import { useWhatsNew } from '../recap/open';
 import { PlayerSheet } from '../ui/PlayerSheet';
 import { closePlayer, openPlayer } from '../state/sheet';
 import { Toasts } from '../ui/Toast';
@@ -30,6 +31,8 @@ export default function Root() {
     library: () => (closePlayer(), router.navigate('/library')),
     session: () => (closePlayer(), router.navigate('/session')),
     player: () => openPlayer('player'),
+    recap: (p) => (closePlayer(), router.navigate({ pathname: '/recap', params: p })),
+    whatsnew: (p) => (closePlayer(), router.navigate({ pathname: '/whatsnew', params: p })),
     lyrics: () => openPlayer('lyrics'),
     decks: () => openPlayer('decks'),
     close: () => closePlayer(),
@@ -41,6 +44,7 @@ export default function Root() {
   useDevNav();
   useLibrarySync();
   useMixDefaults();
+  useWhatsNew();
   const failed = Kinora.startError();
 
   return (
@@ -62,6 +66,8 @@ export default function Root() {
             />
             <Stack.Screen name="list/[id]" />
             <Stack.Screen name="settings" />
+            <Stack.Screen name="recap" options={{ presentation: 'fullScreenModal', headerShown: false, animation: 'fade', gestureEnabled: false }} />
+            <Stack.Screen name="whatsnew" options={{ presentation: 'fullScreenModal', headerShown: false, animation: 'fade', gestureEnabled: false }} />
           </Stack>
           <PlayerSheet />
           <Toasts />

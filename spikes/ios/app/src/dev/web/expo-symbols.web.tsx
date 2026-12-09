@@ -76,6 +76,8 @@ const glyphs: Record<string, { w?: number; body: ReactElement }> = {
     ),
   },
   plus: { body: <path d="M12 4.5v15M4.5 12h15" {...LINE} strokeWidth="2.6" /> },
+  'square.and.arrow.up': { body: <g {...LINE} strokeWidth="2"><path d="M12 15V3.5M8 7l4-4 4 4" /><path d="M8 10.5H6.5A1.5 1.5 0 0 0 5 12v7a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19v-7a1.5 1.5 0 0 0-1.5-1.5H16" /></g> },
+  'arrow.counterclockwise': { body: <g {...LINE} strokeWidth="2.2"><path d="M5 12a7 7 0 1 0 2.2-5.1" /><path d="M4.5 4v3.6H8" /></g> },
   xmark: { body: <path d="M6 6l12 12M18 6L6 18" {...LINE} strokeWidth="2.6" /> },
   checkmark: { body: <path d="M5 12.5l4.5 4.5L19 7" {...LINE} strokeWidth="2.8" /> },
   'chevron.left': { body: <path d="M15 4.5L7.5 12l7.5 7.5" {...LINE} strokeWidth="2.8" /> },

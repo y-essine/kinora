@@ -19,7 +19,8 @@ const HELP = `kdev: the Kinora iOS dev loop
 
 Web preview (headless Chromium, iPhone 16 Pro: 402x874 @3x, dark; no phone, no engine)
   kdev web-shot SCREEN [k=v ...] [--fixture NAME] [-o out.png] [--live] [--wait MS]
-        SCREEN: home | search | player | decks | mini ... (search q=house, or search?q=house)
+        SCREEN: home | search | player | decks | mini ... (search q=house, or search?q=house),
+                or a route path: /recap slide=3, /whatsnew slide=1 (hold=1 stops the story's clock)
         fixtures: playing (default) | paused | mixing | empty | signedout | error
         --live: let the clock run (default freezes it so shots are repeatable)
   kdev web-shots [-o DIR]    the default set (home, search, player, mixing, decks ...) + contact.png
@@ -219,9 +220,11 @@ async function openApp(b, { screen, params = {}, fixture = 'playing', live = fal
     problems.push(`safe area override unavailable: ${e.message}`);
   }
   const query = new URLSearchParams({ fixture, ...params });
-  if (screen) query.set('screen', screen);
+  // A screen that starts with "/" is a route's own path (/recap, /whatsnew), not a dev screen name.
+  const route = screen && screen.startsWith('/') ? screen : '/';
+  if (screen && route === '/') query.set('screen', screen);
   if (!live) query.set('freeze', '1');
-  await page.goto(`${webUrl}/?${query}`, { waitUntil: 'load', timeout: 180000 });
+  await page.goto(`${webUrl}${route}?${query}`, { waitUntil: 'load', timeout: 180000 });
   await page.waitForFunction(
     () => window.__kdevError || (window.__kdevReady && (document.querySelector('#root')?.childElementCount ?? 0) > 0),
     null,
@@ -252,7 +255,7 @@ async function webShot(rest, flags) {
   const { screen, params } = screenArgs(rest);
   const fixture = flags.fixture || 'playing';
   if (!KNOWN.has(fixture)) die(`Unknown fixture "${fixture}" (${[...KNOWN].join(', ')})`);
-  const out = path.resolve(flags.out || path.join(SHOTS, `${screen}-${fixture}.png`));
+  const out = path.resolve(flags.out || path.join(SHOTS, `${screen.replace(/^\//, '').replace(/\//g, '-')}-${fixture}.png`));
   await webUp();
   const b = await browser();
   try {
