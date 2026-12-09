@@ -15,7 +15,7 @@ import * as Kinora from '../../modules/kinora';
  * slides change: every phone then sees them once more. JS can update without the app's version moving
  * (dev bundles), so this is its own constant rather than the version number.
  */
-export const WHATS_NEW_ID = '2026-12-player-sheet';
+export const WHATS_NEW_ID = '2026-12-tantoucha';
 
 const SEEN = 'whatsNewSeen';
 

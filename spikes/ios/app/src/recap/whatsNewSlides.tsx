@@ -92,6 +92,7 @@ const FEATURES: Feature[] = [
  */
 const PERSONAL: Record<string, { line: string; sub?: string }> = {
   // 'herName': { line: 'ahla bel tantoucha' },
+  bokbok: { line: 'ahla bel tantoucha' },
 };
 
 function personalSlide(): StorySlide | null {
