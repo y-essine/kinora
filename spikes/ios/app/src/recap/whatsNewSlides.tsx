@@ -1,6 +1,7 @@
 import Constants from 'expo-constants';
 import type { SymbolViewProps } from 'expo-symbols';
 import { StyleSheet, Text, View } from 'react-native';
+import { currentUser } from '../api/client';
 import { Icon } from '../Icon';
 import { Press } from '../ui/Press';
 import { BLOBS, FLOW, RINGS, STRIPES, type Palette } from '../ui/shader/shaders';
@@ -85,9 +86,43 @@ const FEATURES: Feature[] = [
   },
 ];
 
+/**
+ * A first slide for one person, by Kinora account name (lowercase). Shown only on their phone, before
+ * the features. Add a name, bump WHATS_NEW_ID (open.ts) and publish.
+ */
+const PERSONAL: Record<string, { line: string; sub?: string }> = {
+  // 'herName': { line: 'ahla bel tantoucha' },
+};
+
+function personalSlide(): StorySlide | null {
+  const name = currentUser()?.name?.toLowerCase();
+  const note = name ? PERSONAL[name] : undefined;
+  if (!note) return null;
+  return {
+    key: 'personal',
+    shader: BLOBS,
+    palette: ['#2A0612', '#FF3D6E', '#FF9DB5', '#5A0C2A'],
+    res: 0.34,
+    render: () => (
+      <View style={[story.content, { justifyContent: 'center' }]}>
+        <Rise>
+          <Text style={[story.giant, { fontSize: 64, lineHeight: 68 }]}>{note.line}</Text>
+        </Rise>
+        {note.sub ? (
+          <Rise i={1}>
+            <Text style={[type.title, { color: '#FFE3EA', marginTop: space.l }]}>{note.sub}</Text>
+          </Rise>
+        ) : null}
+      </View>
+    ),
+  };
+}
+
 export function whatsNewSlides(): StorySlide[] {
   const version = Constants.expoConfig?.version;
+  const personal = personalSlide();
   return [
+    ...(personal ? [personal] : []),
     {
       key: 'intro',
       shader: FLOW,
