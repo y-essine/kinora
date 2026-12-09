@@ -1,315 +1,218 @@
-import { useRef, useState } from 'react';
 import { Share, StyleSheet, Text, View } from 'react-native';
-import Animated, { FadeIn, FadeInDown, useAnimatedStyle } from 'react-native-reanimated';
-import type { Mode, Session, SessionEvent } from '../../api/session';
+import type { Mode, Session } from '../../api/session';
 import { Icon } from '../../Icon';
 import { useSnap } from '../../state/dj';
-import { Avatar, AvatarStack } from '../../ui/Avatar';
+import { shownTrack } from '../../state/handover';
+import { driftText, useSync, type Sync, type SyncState } from '../../sync/playbackSync';
+import { AvatarStack } from '../../ui/Avatar';
 import { Cover } from '../../ui/Cover';
-import { Fade } from '../../ui/Fade';
-import { Field } from '../../ui/Field';
 import { Press } from '../../ui/Press';
-import { ease, font, ink, motion, radius, space, type } from '../../ui/tokens';
-import { useAnimatedPalette } from '../../ui/usePalette';
+import { font, ink, radius, space, type } from '../../ui/tokens';
+import { Chat } from './Chat';
 import { useRoom, type Room } from './room';
 
-const MODE_NAME: Record<Mode, string> = { remote: 'Remote', party: 'Party', listen: 'Listen together' };
+export const MODE_NAME: Record<Mode, string> = { remote: 'Remote', party: 'Party', listen: 'Listen together' };
 const HERE: Record<Mode, (n: number) => string> = {
   listen: (n) => `${n} listening`,
-  party: (n) => `${n} in the party`,
+  party: (n) => `${n} here`,
   remote: (n) => (n === 1 ? '1 device' : `${n} devices`),
 };
-const REACTIONS = ['🔥', '🙌', '💀', '❤️'];
 const LIVE = '#50DC78';
-/** How much of the room's history the feed shows. */
-const FEED = 40;
+const WAIT = '#F5B63F';
+/** How much of the room's history the chat keeps. */
+const FEED = 200;
 
-const rise = FadeInDown.duration(motion.base).easing(ease);
-const fade = FadeIn.duration(motion.base).easing(ease);
-
-/** Inside a session: its code to share, who is here, what plays, and the room's chat. */
-export function LiveView({ session, room, me, onLeave }: { session: Session; room: Room; me: string | undefined; onLeave: (closeForAll: boolean) => void }) {
+/**
+ * Inside a session, top to bottom: who is here and the code to bring more in (alone: the code, large), what plays and how
+ * well this phone follows it, the chat. The tab's title above it is the session's mode.
+ */
+export function LiveView({
+  session,
+  room,
+  sync,
+  me,
+  onLeave,
+  startInChat,
+}: {
+  session: Session;
+  room: Room;
+  sync?: Sync | null;
+  me: string | undefined;
+  onLeave: (closeForAll: boolean) => void;
+  startInChat?: boolean;
+}) {
   const state = useRoom(room);
+  const following = useSync(sync);
   const snap = useSnap();
-  const [text, setText] = useState('');
-  const track = snap?.current;
-  const palette = useAnimatedPalette(track?.cover);
-  const tint = useAnimatedStyle(() => ({ backgroundColor: palette.background.value }));
-  // Only what arrives after opening the room animates in; its history is just there.
-  const seen = useRef(state.events.at(-1)?.seq ?? 0);
 
   const host = session.host === me;
   const live = state.status === 'live';
   const closed = state.status === 'closed';
-  const who = (id: string) => (id === me ? 'You' : state.names[id] ?? (id === session.host ? 'Host' : 'Guest'));
   const nameOf = (id: string) => state.names[id] ?? (id === session.host ? 'Host' : 'Guest');
-  const status = live ? 'Live' : closed ? 'Ended' : state.status === 'offline' ? 'Reconnecting…' : 'Connecting…';
-  const canSuggest = session.mode === 'party' || host;
+  const hostName = nameOf(session.host);
   // You first, then the host, then everyone else.
   const people = [...state.online]
     .sort((a, b) => Number(b === me) - Number(a === me) || Number(b === session.host) - Number(a === session.host))
     .map((id) => ({ id, name: nameOf(id) }));
-  const events = state.events.slice(-FEED);
-
-  const chat = () => {
-    if (text.trim() && room.send({ kind: 'chat', text: text.trim().slice(0, 500) })) setText('');
-  };
+  const alone = people.length <= 1;
+  const status = live ? HERE[session.mode](Math.max(1, people.length)) : closed ? 'Ended' : state.status === 'offline' ? 'Reconnecting…' : 'Connecting…';
   const share = () => Share.share({ message: `Join my Kinora session: ${session.code}` });
 
-  return (
-    <View style={{ gap: space.xl }}>
-      <Animated.View style={[styles.hero, tint]}>
-        <Fade colors={HERO_SHADE} to={[0.6, 1]} />
-        <View style={styles.heroTop}>
-          <Text style={[type.overline, { color: 'rgba(255,255,255,0.72)' }]}>{MODE_NAME[session.mode]}</Text>
-          <View style={styles.status}>
-            <View style={[styles.dot, { backgroundColor: live ? LIVE : ink.dim }]} />
-            <Text style={[type.micro, { color: ink.text }]}>{status}</Text>
-          </View>
-        </View>
-        <Press onPress={share} accessibilityLabel={`Share code ${session.code}`} scale={0.98} style={{ marginTop: space.xl }}>
-          <Text style={styles.code} numberOfLines={1} adjustsFontSizeToFit>
-            {session.code}
-          </Text>
+  // A guest who follows sees the host's song (its own engine may still be loading it); anyone else, their own.
+  const own = shownTrack(snap);
+  const track = following?.role === 'guest' && following.following && following.track ? following.track : own;
+  const line = following ? syncLine(following, hostName, alone) : null;
+
+  if (closed) {
+    return (
+      <View style={styles.ended}>
+        <Text style={[type.bodyMedium, { color: ink.dim }]}>{host ? 'You ended this session.' : `${hostName} ended this session.`}</Text>
+        <Press haptic="light" onPress={() => onLeave(false)} style={styles.primary}>
+          <Text style={[type.body, { color: ink.bg }]}>Done</Text>
         </Press>
-        <Text style={[type.bodyMedium, styles.heroHint]}>
-          {closed ? 'This session has ended.' : 'Friends join with this code, in Session.'}
-        </Text>
-        {!closed ? (
-          <Press haptic="light" onPress={share} style={styles.invite}>
-            <Icon name="square.and.arrow.up" size={16} tint={ink.bg} />
+      </View>
+    );
+  }
+
+  return (
+    <View>
+      {alone ? (
+        <View>
+          {live ? null : <Text style={[type.label, styles.offline]}>{status}</Text>}
+          <Press onPress={share} accessibilityLabel={`Share code ${session.code}`} scale={0.98}>
+            <Text style={styles.code} numberOfLines={1} adjustsFontSizeToFit>
+              {session.code}
+            </Text>
+          </Press>
+          <Text style={[type.bodyMedium, styles.inviteHint]}>Friends enter this code in Session to join you.</Text>
+          <Press haptic="light" onPress={share} style={styles.primary}>
             <Text style={[type.body, { color: ink.bg }]}>Share code</Text>
           </Press>
-        ) : null}
-        {state.error && live ? <Text style={[type.caption, styles.heroError]}>{state.error}</Text> : null}
-      </Animated.View>
-
-      <View style={styles.people}>
-        {people.length > 0 ? <AvatarStack people={people} size={40} /> : null}
-        <View style={{ flex: 1 }}>
-          <Text style={[type.body, { color: ink.text }]}>{people.length > 0 ? HERE[session.mode](people.length) : 'Nobody here yet'}</Text>
-          <Text style={[type.caption, { color: ink.dim, marginTop: 2 }]} numberOfLines={1}>
-            {people.length > 0 ? people.map((p) => who(p.id)).join(', ') : 'Share the code to bring people in'}
-          </Text>
         </View>
-        {state.rtt != null ? <Text style={[type.micro, { color: ink.faint }]}>{state.rtt} ms</Text> : null}
-      </View>
+      ) : (
+        <View style={styles.people}>
+          <AvatarStack people={people} size={36} max={4} />
+          <Text style={[type.body, { color: live ? ink.text : ink.dim, flex: 1 }]} numberOfLines={1}>
+            {status}
+          </Text>
+          <Press onPress={share} haptic="light" accessibilityLabel={`Share code ${session.code}`} style={styles.chip}>
+            <Text style={styles.chipCode}>{session.code}</Text>
+            <Icon name="square.and.arrow.up" size={13} tint={ink.dim} />
+          </Press>
+        </View>
+      )}
+      {state.error && live ? <Text style={[type.caption, { color: ink.danger, marginTop: space.s }]}>{state.error}</Text> : null}
 
-      {track ? (
+      {track || line ? (
         <View style={styles.playing}>
-          <Cover url={track.cover} size={48} />
-          <View style={{ flex: 1 }}>
-            <Text style={[type.overline, { color: ink.faint }]}>Playing here</Text>
-            <Text style={[type.body, { color: ink.text, marginTop: 2 }]} numberOfLines={1}>
-              {track.title}
-            </Text>
-            <Text style={[type.caption, { color: ink.dim }]} numberOfLines={1}>
-              {track.artist}
-            </Text>
+          {track ? <Cover url={track.cover} size={64} radius={radius.card} recyclingKey={track.id} /> : null}
+          <View style={{ flex: 1, minWidth: 0 }}>
+            {track ? (
+              <>
+                <Text style={styles.title} numberOfLines={1}>
+                  {track.title}
+                </Text>
+                <Text style={[type.bodyMedium, { color: ink.dim }]} numberOfLines={1}>
+                  {track.artist}
+                </Text>
+              </>
+            ) : null}
+            {line ? (
+              <View style={[styles.sync, track ? { marginTop: 6 } : null]}>
+                {line.dot ? <View style={[styles.dot, { backgroundColor: line.dot }]} /> : null}
+                <Text style={[type.label, { color: line.dot === LIVE ? ink.text : ink.dim, flexShrink: 1 }]} numberOfLines={1}>
+                  {line.text}
+                </Text>
+              </View>
+            ) : null}
           </View>
-          {live && canSuggest ? (
+          {following?.role === 'guest' && sync ? (
+            <Press
+              haptic="select"
+              accessibilityLabel={following.following ? 'Stop following' : 'Follow'}
+              onPress={() => sync.setFollowing(!following.following)}
+              style={[styles.follow, following.following && styles.followOn]}
+            >
+              <Text style={[type.label, { color: following.following ? ink.bg : ink.text }]}>{following.following ? 'Following' : 'Follow'}</Text>
+            </Press>
+          ) : session.mode === 'party' && track && live ? (
             <Press
               haptic="light"
               accessibilityLabel="Add playing song"
               onPress={() => room.send({ kind: 'queue.add', id: track.id, title: track.title, artist: track.artist, cover: track.cover })}
-              style={styles.add}
+              style={styles.follow}
             >
-              <Icon name="plus" size={14} />
-              <Text style={[type.label, { color: ink.text }]}>Add</Text>
+              <Text style={[type.label, { color: ink.text }]}>Add to queue</Text>
             </Press>
           ) : null}
         </View>
+      ) : host && session.mode !== 'remote' ? (
+        <Text style={[type.bodyMedium, styles.nothing]}>
+          {session.mode === 'listen' ? 'Play something. Everyone here hears it with you.' : 'Play something to get the party going.'}
+        </Text>
       ) : null}
 
-      <View style={{ gap: space.m }}>
-        <Text style={[type.overline, { color: ink.dim }]}>Room</Text>
-        {events.length === 0 ? (
-          <Text style={[type.bodyMedium, styles.quiet]}>Quiet so far. Say hi, or drop a reaction.</Text>
-        ) : (
-          <View>
-            {events.map((e, i) => (
-              <Animated.View key={e.seq} entering={e.seq > seen.current ? rise : undefined}>
-                <EventRow e={e} prev={events[i - 1]} next={events[i + 1]} mine={e.author === me} name={nameOf(e.author)} who={who(e.author)} />
-              </Animated.View>
-            ))}
-          </View>
-        )}
-
-        {live ? (
-          <Animated.View entering={fade} style={{ gap: space.m, marginTop: space.xs }}>
-            <View style={styles.reactions}>
-              {REACTIONS.map((r) => (
-                <Press key={r} haptic="select" scale={0.92} accessibilityLabel={`React ${r}`} onPress={() => room.send({ kind: 'reaction', emoji: r })} style={styles.reaction}>
-                  <Text style={styles.emoji}>{r}</Text>
-                </Press>
-              ))}
-            </View>
-            <View style={styles.composer}>
-              <Field
-                name="chat"
-                value={text}
-                onChangeText={setText}
-                placeholder="Say something"
-                returnKeyType="send"
-                submitBehavior="submit"
-                onSubmitEditing={chat}
-                style={styles.input}
-              />
-              <Press onPress={chat} haptic="light" disabled={!text.trim()} accessibilityLabel="Send" style={[styles.send, !text.trim() && styles.sendOff]}>
-                <Icon name="arrow.up" size={18} tint={text.trim() ? ink.bg : ink.faint} weight="bold" />
-              </Press>
-            </View>
-          </Animated.View>
-        ) : null}
+      <View style={styles.chat}>
+        <Chat events={state.events.slice(-FEED)} me={me} nameOf={nameOf} canWrite={live} onSend={(body) => room.send(body)} startOpen={startInChat} />
       </View>
 
-      <Press onPress={() => onLeave(host && !closed)} style={[styles.leave, closed && styles.done]}>
-        <Text style={[type.body, { color: closed ? ink.bg : ink.danger }]}>
-          {closed ? 'Done' : host ? 'End session for everyone' : 'Leave session'}
-        </Text>
+      <Press onPress={() => onLeave(host)} accessibilityLabel={host ? 'End session' : 'Leave session'} style={styles.leave}>
+        <Text style={[type.body, { color: ink.danger }]}>{host ? 'End session for everyone' : 'Leave session'}</Text>
       </Press>
     </View>
   );
 }
 
-const isChat = (e: SessionEvent | undefined, author: string) => e?.body.kind === 'chat' && e.author === author;
-
-function EventRow({ e, prev, next, mine, name, who }: { e: SessionEvent; prev?: SessionEvent; next?: SessionEvent; mine: boolean; name: string; who: string }) {
-  const b = e.body as Record<string, any>;
-  if (b.kind === 'chat') {
-    // Messages in a row from one person read as one group: the name once, the avatar at the end.
-    const first = !isChat(prev, e.author);
-    const last = !isChat(next, e.author);
-    if (mine) {
-      return (
-        <View style={[styles.line, styles.mine, { marginTop: first ? space.m : 3 }]}>
-          <View style={[styles.bubble, styles.bubbleMine, last && { borderBottomRightRadius: 6 }]}>
-            <Text style={[type.bodyMedium, styles.bubbleText, { color: ink.bg }]}>{String(b.text)}</Text>
-          </View>
-        </View>
-      );
-    }
-    return (
-      <View style={[styles.line, { marginTop: first ? space.m : 3 }]}>
-        <View style={styles.gutter}>{last ? <Avatar name={name} seed={e.author} size={28} /> : null}</View>
-        <View style={styles.theirs}>
-          {first ? <Text style={[type.caption, styles.author]}>{who}</Text> : null}
-          <View style={[styles.bubble, styles.bubbleTheirs, last && { borderBottomLeftRadius: 6 }]}>
-            <Text style={[type.bodyMedium, styles.bubbleText, { color: ink.text }]}>{String(b.text)}</Text>
-          </View>
-        </View>
-      </View>
-    );
+/** The one line that says how this phone and the host's go together. */
+function syncLine(s: SyncState, hostName: string, alone: boolean): { text: string; dot?: string } | null {
+  if (s.role === 'host') {
+    if (s.status === 'unsupported') return { text: 'Kinora’s server can’t sync playback yet' };
+    return s.track ? { text: alone ? 'Friends who join hear this with you' : 'Everyone hears this with you', dot: LIVE } : null;
   }
-  if (b.kind === 'queue.add') {
-    return (
-      <View style={styles.added}>
-        <Cover url={b.cover} size={44} />
-        <View style={{ flex: 1 }}>
-          <Text style={[type.body, { color: ink.text }]} numberOfLines={1}>
-            {b.title}
-          </Text>
-          <Text style={[type.caption, { color: ink.dim, marginTop: 2 }]} numberOfLines={1}>
-            {b.artist}
-          </Text>
-        </View>
-        <View style={styles.addedBy}>
-          <Avatar name={name} seed={e.author} size={20} />
-          <Text style={[type.caption, { color: ink.dim }]}>{who} added</Text>
-        </View>
-      </View>
-    );
+  if (s.role !== 'guest') return null;
+  const drift = s.driftMs;
+  switch (s.status) {
+    case 'off':
+      return { text: `Not following ${hostName}` };
+    case 'waiting':
+      return { text: `Waiting for ${hostName}…` };
+    case 'away':
+      return { text: `${hostName} is away`, dot: ink.faint };
+    case 'idle':
+      return { text: `${hostName} isn’t playing anything` };
+    case 'paused':
+      return { text: `${hostName} paused`, dot: ink.faint };
+    case 'loading':
+      return { text: 'Catching up…', dot: WAIT };
+    case 'catching':
+      return { text: drift == null || Math.abs(drift) < 300 ? 'Catching up…' : `Catching up… ${driftText(drift)} ${drift < 0 ? 'behind' : 'ahead'}`, dot: WAIT };
+    case 'synced':
+      return { text: drift == null ? `In sync with ${hostName}` : `In sync with ${hostName} · ±${driftText(Math.max(10, Math.abs(drift)))}`, dot: LIVE };
+    default:
+      return null;
   }
-  const reaction = b.kind === 'reaction';
-  return (
-    <View style={styles.note}>
-      <Text style={[type.caption, { color: ink.dim }]}>
-        {who}
-        {reaction ? '' : b.kind === 'vote' ? ' voted' : ` · ${b.kind}`}
-      </Text>
-      {reaction ? <Text style={styles.noteEmoji}>{String(b.emoji)}</Text> : null}
-    </View>
-  );
 }
 
-const HERO_SHADE = ['rgba(255,255,255,0.12)', 'rgba(11,11,13,0)', 'rgba(11,11,13,0.45)'];
-
 const styles = StyleSheet.create({
-  hero: { padding: space.xl, borderRadius: 24, overflow: 'hidden', borderWidth: StyleSheet.hairlineWidth, borderColor: 'rgba(255,255,255,0.14)' },
-  heroTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  status: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, height: 26, borderRadius: radius.pill, backgroundColor: 'rgba(0,0,0,0.28)' },
+  offline: { color: ink.dim, marginBottom: space.s },
   dot: { width: 7, height: 7, borderRadius: 4 },
-  code: { fontFamily: font.heavy, fontSize: 54, lineHeight: 60, letterSpacing: 7, color: ink.text },
-  heroHint: { color: 'rgba(255,255,255,0.72)', marginTop: space.xs },
-  heroError: { color: ink.danger, marginTop: space.m },
-  invite: {
-    marginTop: space.xl,
-    height: 48,
-    borderRadius: radius.pill,
-    backgroundColor: ink.text,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: space.s,
-  },
-  people: { flexDirection: 'row', alignItems: 'center', gap: space.m, paddingHorizontal: space.xs },
-  playing: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.m,
-    padding: space.m,
-    borderRadius: radius.sheet,
-    backgroundColor: 'rgba(255,255,255,0.06)',
-  },
-  add: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    height: 36,
-    paddingHorizontal: 14,
-    borderRadius: radius.pill,
-    backgroundColor: ink.press,
-  },
-  quiet: { color: ink.faint, textAlign: 'center', paddingVertical: space.xxl },
-  line: { flexDirection: 'row', alignItems: 'flex-end', gap: space.s },
-  mine: { justifyContent: 'flex-end' },
-  gutter: { width: 28 },
-  theirs: { flexShrink: 1, alignItems: 'flex-start', maxWidth: '78%' },
-  author: { color: ink.dim, marginLeft: space.m, marginBottom: 4 },
-  bubble: { paddingHorizontal: 14, paddingVertical: 9, borderRadius: 19 },
-  bubbleMine: { backgroundColor: ink.text, maxWidth: '78%' },
-  bubbleTheirs: { backgroundColor: 'rgba(255,255,255,0.1)' },
-  bubbleText: { lineHeight: 20 },
-  added: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.m,
-    marginTop: space.m,
-    padding: space.s,
-    paddingRight: space.m,
-    borderRadius: radius.button,
-    backgroundColor: 'rgba(255,255,255,0.06)',
-  },
-  addedBy: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  note: {
-    alignSelf: 'center',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    marginTop: space.m,
-    height: 30,
-    paddingHorizontal: space.m,
-    borderRadius: radius.pill,
-    backgroundColor: 'rgba(255,255,255,0.06)',
-  },
-  noteEmoji: { fontSize: 16 },
-  reactions: { flexDirection: 'row', gap: space.s },
-  reaction: { flex: 1, height: 48, borderRadius: radius.pill, backgroundColor: 'rgba(255,255,255,0.07)', alignItems: 'center', justifyContent: 'center' },
-  emoji: { fontSize: 22 },
-  composer: { flexDirection: 'row', alignItems: 'center', gap: space.s },
-  input: { flex: 1, height: 48, borderRadius: radius.pill, paddingHorizontal: space.xl, fontFamily: font.medium, fontSize: 16 },
-  send: { width: 48, height: 48, borderRadius: 24, backgroundColor: ink.text, alignItems: 'center', justifyContent: 'center' },
-  sendOff: { backgroundColor: 'rgba(255,255,255,0.1)' },
-  leave: { height: 52, borderRadius: radius.pill, backgroundColor: 'rgba(255,107,94,0.12)', alignItems: 'center', justifyContent: 'center' },
-  done: { backgroundColor: ink.text },
+  chip: { flexDirection: 'row', alignItems: 'center', gap: space.s, height: 32, paddingHorizontal: space.m, borderRadius: radius.pill, backgroundColor: ink.tile },
+  chipCode: { fontFamily: font.bold, fontSize: 13, letterSpacing: 1.6, color: ink.text },
+
+  code: { fontFamily: font.heavy, fontSize: 52, lineHeight: 58, letterSpacing: 6, color: ink.text },
+  inviteHint: { color: ink.dim, marginTop: space.xs },
+  primary: { height: 52, marginTop: space.xl, borderRadius: radius.pill, backgroundColor: ink.text, alignItems: 'center', justifyContent: 'center' },
+
+  people: { flexDirection: 'row', alignItems: 'center', gap: space.m, marginTop: space.xs },
+
+  playing: { flexDirection: 'row', alignItems: 'center', gap: space.m, marginTop: space.huge },
+  title: { fontFamily: font.heavy, fontSize: 17, letterSpacing: -0.2, color: ink.text, marginBottom: 1 },
+  sync: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  follow: { height: 36, paddingHorizontal: space.l, borderRadius: radius.pill, backgroundColor: ink.press, alignItems: 'center', justifyContent: 'center' },
+  followOn: { backgroundColor: ink.text },
+  nothing: { color: ink.dim, marginTop: space.huge },
+
+  chat: { marginTop: space.huge, paddingTop: space.l, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: ink.line },
+  leave: { alignSelf: 'center', height: 44, marginTop: space.huge, paddingHorizontal: space.l, justifyContent: 'center' },
+  ended: { marginTop: space.s },
 });

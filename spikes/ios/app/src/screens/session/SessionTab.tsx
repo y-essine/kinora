@@ -1,6 +1,6 @@
 import type { SymbolViewProps } from 'expo-symbols';
 import { useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
-import { ActivityIndicator, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Animated, { FadeIn, useAnimatedStyle } from 'react-native-reanimated';
 import { enterCode, leaveSession, resumeSession, startSession, useActiveSession } from '../../api/activeSession';
 import { pairCode, signOut, useAccount } from '../../api/client';
@@ -8,6 +8,7 @@ import type { Mode } from '../../api/session';
 import { useDevScreens } from '../../dev/devNav';
 import { Icon } from '../../Icon';
 import { useSnap } from '../../state/dj';
+import { shownTrack } from '../../state/handover';
 import { Avatar } from '../../ui/Avatar';
 import { CodeCells, CodeField } from '../../ui/CodeField';
 import { Fade } from '../../ui/Fade';
@@ -16,11 +17,20 @@ import { ease, font, ink, motion, radius, space, type } from '../../ui/tokens';
 import { useAnimatedPalette, usePalette } from '../../ui/usePalette';
 import { AccountCard, message } from './AccountCard';
 import { DEMO_USER, demoOf, demoSession, type Demo } from './demo';
-import { LiveView } from './LiveView';
+import { LiveView, MODE_NAME } from './LiveView';
+
+/** Leaving: a guest just goes; the host ends it for everyone, after a confirmation. */
+function leave(all: boolean) {
+  if (!all) return void leaveSession(false);
+  Alert.alert('End the session?', 'Everyone in it is let go.', [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'End for everyone', style: 'destructive', onPress: () => void leaveSession(true) },
+  ]);
+}
 
 const MODES: { mode: Mode; icon: SymbolViewProps['name']; title: string; body: string }[] = [
-  { mode: 'listen', icon: 'headphones', title: 'Listen together', body: 'Everyone hears the same mix at the same time, each on their own phone.' },
-  { mode: 'party', icon: 'person.3', title: 'Party', body: 'Friends add songs to one queue and vote; this phone plays the mix.' },
+  { mode: 'listen', icon: 'headphones', title: 'Listen together', body: 'Everyone hears the same thing, each on their own phone.' },
+  { mode: 'party', icon: 'person.3', title: 'Party', body: 'Friends add songs and vote. This phone plays.' },
   { mode: 'remote', icon: 'appletvremote.gen4', title: 'Remote', body: 'Run this phone’s Kinora from another of your devices.' },
 ];
 
@@ -30,7 +40,7 @@ const fade = FadeIn.duration(motion.base).easing(ease);
 export function SessionTab() {
   const account = useAccount();
   const real = useActiveSession();
-  const cover = useSnap()?.current?.cover;
+  const cover = shownTrack(useSnap())?.cover;
   const accent = usePalette(cover).accent;
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
   const [busy, setBusy] = useState<Mode | 'join' | null>(null);
@@ -39,9 +49,11 @@ export function SessionTab() {
 
   // Dev: `?screen=session&demo=live` (or `kdev nav session demo=live`) shows a state without a server.
   const [demo, setDemo] = useState<Demo | null>(null);
+  const [demoChat, setDemoChat] = useState(false);
   useDevScreens({
     session: (p) => {
       if (!__DEV__) return;
+      setDemoChat(!!p.chat);
       setDemo(demoOf(p.demo));
       if (p.y) setTimeout(() => scroll.current?.scrollTo({ y: Number(p.y), animated: false }), 300);
     },
@@ -49,7 +61,7 @@ export function SessionTab() {
   const demoRoom = useMemo(() => (demo && !['signedout', 'code', 'lobby', 'pair'].includes(demo) ? demoSession(demo) : null), [demo]);
 
   const user = demo ? (demo === 'signedout' || demo === 'code' ? null : DEMO_USER) : account;
-  const active = demo ? demoRoom : real ? { session: real.session, room: real.live } : null;
+  const active = demo ? demoRoom : real ? { session: real.session, room: real.live, sync: real.sync } : null;
 
   useEffect(() => {
     if (account) void resumeSession();
@@ -68,8 +80,8 @@ export function SessionTab() {
       setBusy(null);
     }
   };
-  const join = () => {
-    if (code.length === 6) void run('join', () => enterCode(code));
+  const join = (c = code) => {
+    if (c.length === 6) void run('join', () => enterCode(c));
   };
 
   return (
@@ -85,9 +97,20 @@ export function SessionTab() {
       contentContainerStyle={styles.content}
     >
       <Glow cover={cover} />
-      <View style={styles.top}>
-        <Text style={[type.display, { color: ink.text, flex: 1 }]}>Session</Text>
-        {user ? <Avatar name={user.name ?? user.email ?? 'you'} seed={user.id} size={32} /> : null}
+      <View style={[styles.top, styles.topRow]}>
+        <Text style={[type.display, { color: ink.text, flex: 1 }]} numberOfLines={1}>
+          {user && active ? MODE_NAME[active.session.mode] : 'Session'}
+        </Text>
+        {user && active ? (
+          <Press
+            haptic="light"
+            onPress={() => (demo ? setDemo('lobby') : leave(active.session.host === user.id))}
+            accessibilityLabel={active.session.host === user.id ? 'End session' : 'Leave session'}
+            style={styles.leaveTop}
+          >
+            <Text style={[type.label, { color: ink.danger }]}>{active.session.host === user.id ? 'End' : 'Leave'}</Text>
+          </Press>
+        ) : null}
       </View>
 
       <View style={styles.body}>
@@ -96,67 +119,63 @@ export function SessionTab() {
         ) : active ? (
           <Animated.View key="live" entering={fade}>
             <LiveView
+              key={`${demo}${demoChat}`}
               session={active.session}
               room={active.room}
+              sync={active.sync}
               me={user.id}
-              onLeave={(all) => (demo ? setDemo('lobby') : void leaveSession(all))}
+              startInChat={demo ? demoChat : false}
+              onLeave={(all) => (demo ? setDemo('lobby') : leave(all))}
             />
           </Animated.View>
         ) : (
-          <Animated.View key="lobby" entering={fade} style={{ gap: space.xxl }}>
-            <View style={styles.join}>
-              <Text style={[type.heading, { color: ink.text }]}>Join a session</Text>
-              <Text style={[type.bodyMedium, { color: ink.dim, marginTop: space.xs, marginBottom: space.l }]}>
-                Enter the code a friend shared with you.
-              </Text>
-              <CodeField
-                name="join"
-                value={code}
-                onChange={(c) => {
-                  setCode(c);
-                  setError(null);
-                }}
-                onSubmit={join}
-              />
-              {error ? (
-                <Animated.Text entering={fade} style={[type.caption, { color: ink.danger, marginTop: space.m }]}>
+          <Animated.View key="lobby" entering={fade}>
+            {/* Joining needs no button: the sixth character joins. */}
+            <Text style={[type.bodyMedium, styles.lead]}>Got a code from a friend? Enter it to join their session.</Text>
+            <CodeField
+              name="join"
+              value={code}
+              onChange={(c) => {
+                setCode(c);
+                setError(null);
+                if (c.length === 6 && c !== code) join(c);
+              }}
+              onSubmit={() => join()}
+            />
+            <View style={styles.joinFoot}>
+              {busy === 'join' ? (
+                <>
+                  <ActivityIndicator color={ink.dim} size="small" />
+                  <Text style={[type.caption, { color: ink.dim }]}>Joining…</Text>
+                </>
+              ) : error ? (
+                <Animated.Text entering={fade} style={[type.caption, { color: ink.danger }]}>
                   {error}
                 </Animated.Text>
               ) : null}
-              <Press haptic="light" disabled={code.length !== 6 || busy !== null} onPress={join} style={[styles.primary, code.length !== 6 && styles.primaryOff]}>
-                {busy === 'join' ? (
-                  <ActivityIndicator color={ink.bg} />
-                ) : (
-                  <Text style={[type.body, { color: code.length === 6 ? ink.bg : ink.faint }]}>Join</Text>
-                )}
-              </Press>
             </View>
 
-            <View style={{ gap: space.m }}>
-              <Text style={[type.overline, styles.over]}>Start a session</Text>
-              {MODES.map((m) => (
-                <Press
-                  key={m.mode}
-                  haptic="light"
-                  scale={0.98}
-                  disabled={busy !== null}
-                  accessibilityLabel={m.title}
-                  onPress={() => run(m.mode, () => startSession(m.mode))}
-                  style={styles.mode}
-                >
-                  <View style={styles.modeIcon}>
-                    <Icon name={m.icon} size={22} />
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.modeTitle}>{m.title}</Text>
-                    <Text style={[type.caption, styles.modeBody]}>{m.body}</Text>
-                  </View>
-                  <View style={styles.start}>
-                    {busy === m.mode ? <ActivityIndicator color={ink.text} /> : <Text style={[type.label, { color: ink.text }]}>Start</Text>}
-                  </View>
-                </Press>
-              ))}
-            </View>
+            <Text style={[type.heading, styles.section]}>Start one</Text>
+            {MODES.map((m, i) => (
+              <Press
+                key={m.mode}
+                haptic="light"
+                scale={0.99}
+                disabled={busy !== null}
+                accessibilityLabel={m.title}
+                onPress={() => run(m.mode, () => startSession(m.mode))}
+                style={[styles.mode, i > 0 && styles.ruled]}
+              >
+                <View style={styles.modeIcon}>
+                  <Icon name={m.icon} size={22} />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.modeTitle}>{m.title}</Text>
+                  <Text style={[type.caption, styles.modeBody]}>{m.body}</Text>
+                </View>
+                {busy === m.mode ? <ActivityIndicator color={ink.dim} size="small" /> : <Icon name="chevron.right" size={13} tint={ink.faint} />}
+              </Press>
+            ))}
 
             <AccountRow id={user.id} name={user.name ?? user.email ?? 'you'} demo={demo} />
           </Animated.View>
@@ -206,51 +225,41 @@ function AccountRow({ id, name, demo }: { id: string; name: string; demo: Demo |
   };
   const open = pair !== null && pair.until > now;
   return (
-    <View style={{ gap: space.m }}>
-      <Text style={[type.overline, styles.over]}>Account</Text>
-      <View style={styles.card}>
-        <View style={styles.who}>
-          <Avatar name={name} seed={id} size={44} />
-          <View style={{ flex: 1 }}>
-            <Text style={styles.modeTitle} numberOfLines={1}>
-              {name}
-            </Text>
-            <Text style={[type.caption, { color: ink.dim, marginTop: 2 }]}>Your Kinora account</Text>
-          </View>
-        </View>
-        {open ? (
-          <Animated.View entering={fade} style={styles.pair}>
-            <Text style={[type.body, { color: ink.text }]}>Sign in another device</Text>
-            <Text style={[type.caption, { color: ink.dim, marginTop: space.xs, marginBottom: space.l, lineHeight: 17 }]}>
-              On it, open Session, tap “Already have an account? Use a code” and enter:
-            </Text>
-            <CodeCells value={pair.code} />
-            <View style={styles.pairFoot}>
-              <Text style={[type.caption, { color: ink.faint, flex: 1 }]}>Works once · expires in {clock(pair.until - now)}</Text>
-              <Press onPress={() => setPair(null)} style={styles.textButton}>
-                <Text style={[type.label, { color: ink.dim }]}>Hide</Text>
-              </Press>
-            </View>
-          </Animated.View>
-        ) : (
-          <View style={styles.actions}>
-            <Press haptic="light" onPress={show} style={[styles.action, { flex: 1 }]}>
-              <Icon name="plus" size={14} />
-              <Text style={[type.label, { color: ink.text }]}>Add a device</Text>
-            </Press>
-            <Press onPress={() => signOut()} style={styles.action}>
-              <Text style={[type.label, { color: ink.dim }]}>Sign out</Text>
-            </Press>
-          </View>
+    <View style={styles.account}>
+      <View style={styles.who}>
+        <Avatar name={name} seed={id} size={36} />
+        <Text style={[type.body, { color: ink.text, flex: 1 }]} numberOfLines={1}>
+          {name}
+        </Text>
+        {open ? null : (
+          <Press haptic="light" onPress={show} style={styles.textButton}>
+            <Text style={[type.label, { color: ink.text }]}>Add a device</Text>
+          </Press>
         )}
-        {error ? <Text style={[type.caption, { color: ink.danger, marginTop: space.m }]}>{error}</Text> : null}
+        <Press onPress={() => signOut()} style={styles.textButton}>
+          <Text style={[type.label, { color: ink.dim }]}>Sign out</Text>
+        </Press>
       </View>
+      {open ? (
+        <Animated.View entering={fade} style={{ marginTop: space.m }}>
+          <Text style={[type.bodyMedium, styles.pairHint]}>
+            On the other device, open Session, tap “Already have an account? Use a code” and enter:
+          </Text>
+          <CodeCells value={pair.code} />
+          <View style={styles.pairFoot}>
+            <Text style={[type.caption, { color: ink.faint, flex: 1 }]}>Works once · expires in {clock(pair.until - now)}</Text>
+            <Press onPress={() => setPair(null)} style={styles.textButton}>
+              <Text style={[type.label, { color: ink.dim }]}>Hide</Text>
+            </Press>
+          </View>
+        </Animated.View>
+      ) : null}
+      {error ? <Text style={[type.caption, { color: ink.danger, marginTop: space.s }]}>{error}</Text> : null}
     </View>
   );
 }
 
 const fill = { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 } as const;
-const GLASS = 'rgba(255,255,255,0.06)';
 /** The glow reaches this far above the content (overscroll, status bar) and this far into it. */
 const GLOW_ABOVE = 400;
 const GLOW_BELOW = 460;
@@ -260,40 +269,26 @@ const GLOW_STOPS = [0, GLOW_ABOVE / (GLOW_ABOVE + GLOW_BELOW), 0.82, 1];
 const TOP = Platform.OS === 'web' ? 72 : space.s;
 
 const styles = StyleSheet.create({
+  topRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  leaveTop: { height: 34, paddingHorizontal: 14, borderRadius: radius.pill, backgroundColor: 'rgba(255,107,94,0.14)', justifyContent: 'center' },
   root: { flex: 1, backgroundColor: ink.bg },
   content: { paddingTop: TOP, paddingBottom: 160 },
   glow: { position: 'absolute', top: -GLOW_ABOVE, left: 0, right: 0, height: GLOW_ABOVE + GLOW_BELOW },
-  top: { flexDirection: 'row', alignItems: 'center', gap: space.m, paddingHorizontal: space.l, height: 44 },
-  body: { paddingHorizontal: space.l, paddingTop: space.l },
-  over: { color: ink.dim, marginLeft: space.xs },
-  card: { padding: space.l, borderRadius: radius.sheet + 4, backgroundColor: GLASS },
-  join: {
-    padding: space.xl,
-    borderRadius: 24,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.12)',
-  },
-  primary: { height: 52, marginTop: space.l, borderRadius: radius.pill, backgroundColor: ink.text, alignItems: 'center', justifyContent: 'center' },
-  primaryOff: { backgroundColor: 'rgba(255,255,255,0.1)' },
-  mode: { flexDirection: 'row', alignItems: 'center', gap: space.m, padding: space.l, borderRadius: radius.sheet + 4, backgroundColor: GLASS },
-  modeIcon: { width: 48, height: 48, borderRadius: 24, backgroundColor: ink.tile, alignItems: 'center', justifyContent: 'center' },
+  top: { justifyContent: 'center', paddingHorizontal: space.l, height: 44 },
+  body: { paddingHorizontal: space.l, paddingTop: space.s },
+
+  lead: { color: ink.dim, marginBottom: space.l, lineHeight: 21 },
+  joinFoot: { flexDirection: 'row', alignItems: 'center', gap: space.s, minHeight: 20, marginTop: space.m },
+  section: { color: ink.text, marginTop: space.m, marginBottom: space.xs },
+  mode: { flexDirection: 'row', alignItems: 'center', gap: space.l, paddingVertical: space.l },
+  ruled: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: ink.line },
+  modeIcon: { width: 28, alignItems: 'center' },
   modeTitle: { fontFamily: font.heavy, fontSize: 17, letterSpacing: -0.2, color: ink.text },
   modeBody: { color: ink.dim, marginTop: 3, lineHeight: 16 },
-  start: { minWidth: 62, height: 34, paddingHorizontal: 14, borderRadius: radius.pill, backgroundColor: ink.press, alignItems: 'center', justifyContent: 'center' },
+
+  account: { marginTop: space.xl, paddingTop: space.l, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: ink.line },
   who: { flexDirection: 'row', alignItems: 'center', gap: space.m },
-  actions: { flexDirection: 'row', gap: space.s, marginTop: space.l },
-  action: {
-    height: 44,
-    paddingHorizontal: space.l,
-    borderRadius: radius.pill,
-    backgroundColor: ink.tile,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-  },
-  pair: { marginTop: space.l, paddingTop: space.l, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: ink.line },
-  pairFoot: { flexDirection: 'row', alignItems: 'center', marginTop: space.s },
-  textButton: { height: 36, paddingLeft: space.m, justifyContent: 'center' },
+  textButton: { height: 44, paddingLeft: space.m, justifyContent: 'center' },
+  pairHint: { color: ink.dim, marginBottom: space.l, lineHeight: 21 },
+  pairFoot: { flexDirection: 'row', alignItems: 'center', marginTop: space.xs },
 });

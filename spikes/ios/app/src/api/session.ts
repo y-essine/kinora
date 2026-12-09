@@ -17,6 +17,25 @@ export const joinSession = (code: string) => api<Session>('POST', '/v1/sessions/
 export const sessionInfo = (id: string) => api<SessionInfo>('GET', `/v1/sessions/${id}`);
 export const closeSession = (id: string) => api<Session>('POST', `/v1/sessions/${id}/close`);
 
+/** A song as the host's state names it (the engine's TrackView). */
+export type HostTrack = { id: string; title: string; artist: string; cover: string | null; duration: number | null };
+/**
+ * What the host's engine plays, as it publishes it every couple of seconds (and at once on a track
+ * change, seek or pause). Relayed by the server, never stored. `at` is the server time (ms) at which
+ * `position` was true; a guest's expected position now is `position + (serverNow - at) * rate`.
+ */
+export type HostPlayback = {
+  track: HostTrack | null;
+  /** Seconds into `track`. */
+  position: number;
+  playing: boolean;
+  /** The track's speed (1, except while the host's DJ stretches it through a mix). */
+  rate: number;
+  /** The host is in the middle of a mix (positions are looser there). */
+  mixing: boolean;
+  at: number;
+};
+
 export type LiveState = {
   status: 'connecting' | 'live' | 'offline' | 'closed';
   you: string | null;
@@ -36,8 +55,12 @@ export type LiveState = {
 };
 
 const KEEP_EVENTS = 500;
-// Cloudflare drops a quiet WebSocket after 100 s; a ping every 25 s also keeps the clock fresh.
-const PING_EVERY = 25_000;
+// Cloudflare drops a quiet WebSocket after 100 s; a ping every 10 s also keeps the clock fresh
+// (phones' clocks wander by a few ms a minute, and playback sync wants them within ~20 ms).
+const PING_EVERY = 10_000;
+/** The clock comes from the quickest of the recent pings: the less time on the wire, the less it can be off. */
+const CLOCK_SAMPLES = 12;
+const CLOCK_SAMPLE_AGE = 120_000;
 
 /**
  * One session's live channel: reconnects by itself (catching up from the last seq), drops events seen
@@ -62,9 +85,17 @@ export class LiveSession {
   private retry = 0;
   private timers: ReturnType<typeof setTimeout>[] = [];
   private pinger: ReturnType<typeof setInterval> | null = null;
-  private samples: { offset: number; rtt: number }[] = [];
+  private samples: { offset: number; rtt: number; at: number }[] = [];
   private listeners = new Set<(s: LiveState) => void>();
   private eventListeners = new Set<(e: SessionEvent) => void>();
+  private hostListeners = new Set<(p: HostPlayback) => void>();
+  private stateSentAt = 0;
+  /** The host's newest playback state (kept out of `state`: it changes every two seconds). */
+  hostPlayback: HostPlayback | null = null;
+  /** When it arrived, on this phone's clock (ms). */
+  hostPlaybackAt = 0;
+  /** False once the server said it does not know playback states (an older server). */
+  playbackSupported = true;
 
   constructor(readonly id: string) {
     void this.connect();
@@ -79,6 +110,28 @@ export class LiveSession {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
     this.ws.send(JSON.stringify({ t: 'event', body }));
     return true;
+  }
+
+  /** The host publishes what its engine plays (relayed to everyone, not stored). */
+  sendPlayback(body: HostPlayback): boolean {
+    if (!this.playbackSupported || this.ws?.readyState !== WebSocket.OPEN) return false;
+    this.stateSentAt = Date.now();
+    this.ws.send(JSON.stringify({ t: 'state', body }));
+    return true;
+  }
+
+  /** Every playback state of the host as it arrives (and the one given at connect). */
+  onHostPlayback(l: (p: HostPlayback) => void): () => void {
+    this.hostListeners.add(l);
+    return () => this.hostListeners.delete(l);
+  }
+
+  private takePlayback(frame: unknown) {
+    const body = (frame as { body?: HostPlayback } | null)?.body;
+    if (!body || typeof body.position !== 'number' || typeof body.at !== 'number') return;
+    this.hostPlayback = body;
+    this.hostPlaybackAt = Date.now();
+    this.hostListeners.forEach((l) => l(body));
   }
 
   subscribe(l: (s: LiveState) => void): () => void {
@@ -138,7 +191,7 @@ export class LiveSession {
       this.retry = 0;
       ws.send(JSON.stringify({ t: 'hello', after: this.lastSeq }));
       // A quick burst for a good first clock estimate, then a steady ping.
-      for (let i = 0; i < 5; i++) this.timers.push(setTimeout(() => this.ping(), i * 150));
+      for (let i = 0; i < 6; i++) this.timers.push(setTimeout(() => this.ping(), i * 150));
       this.pinger = setInterval(() => this.ping(), PING_EVERY);
     };
     ws.onmessage = (m) => this.receive(String(m.data));
@@ -183,8 +236,12 @@ export class LiveSession {
           events: [...this.state.events, ...fresh].slice(-KEEP_EVENTS),
         });
         void this.learnNames([...m.members, ...fresh.map((e) => e.author)]);
+        if (m.state) this.takePlayback(m.state);
         break;
       }
+      case 'state':
+        this.takePlayback(m);
+        break;
       case 'event': {
         const e: SessionEvent = { seq: m.seq, author: m.author, body: m.body, at: m.at };
         if (e.seq <= this.lastSeq) return;
@@ -200,13 +257,19 @@ export class LiveSession {
       case 'pong': {
         const now = Date.now();
         const rtt = now - m.c;
-        this.samples = [...this.samples, { rtt, offset: m.s - (m.c + rtt / 2) }].slice(-8);
+        if (rtt < 0 || rtt > 5000) break; // the phone's clock was set meanwhile, or the answer is too old to mean much
+        this.samples = [...this.samples, { rtt, offset: m.s - (m.c + rtt / 2), at: now }]
+          .filter((s) => now - s.at < CLOCK_SAMPLE_AGE)
+          .slice(-CLOCK_SAMPLES);
         const best = this.samples.reduce((a, b) => (b.rtt < a.rtt ? b : a));
-        this.set({ offset: Math.round(best.offset), rtt: best.rtt });
+        const offset = Math.round(best.offset);
+        if (offset !== this.state.offset || best.rtt !== this.state.rtt) this.set({ offset, rtt: best.rtt });
         break;
       }
       case 'error':
-        this.set({ error: m.message });
+        // A server from before playback states answers them with this: stop sending, say nothing.
+        if (m.message === 'unknown message' && Date.now() - this.stateSentAt < 3000) this.playbackSupported = false;
+        else this.set({ error: m.message });
         break;
       case 'closed':
         this.set({ status: 'closed' });

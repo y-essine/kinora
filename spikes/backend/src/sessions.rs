@@ -11,8 +11,12 @@
 //!   {"t":"hello","after":<seq>}            catch up from <seq> (0 = everything)
 //!   {"t":"event","body":{"kind":...,...}}  append an event (checked against the mode)
 //!   {"t":"ping","c":<client ms>}           clock sync
+//!   {"t":"state","body":{...}}             host only: its playback now (what plays, where, at which
+//!                                          server time). Relayed to everyone, never stored: only the
+//!                                          newest matters, and it comes every couple of seconds.
 //! server to client:
-//!   {"t":"welcome","you","host","mode","seq","events":[...],"members":[...]}
+//!   {"t":"welcome","you","host","mode","seq","events":[...],"members":[...],"state":<last state or null>}
+//!   {"t":"state","author","body","s":<server ms when relayed>}
 //!   {"t":"event","seq","author","body","at"}
 //!   {"t":"presence","members":[...]}
 //!   {"t":"pong","c":<client ms>,"s":<server ms>}
@@ -51,6 +55,7 @@ use crate::{
 pub const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_EVENT: usize = 16 * 1024;
 const CATCH_UP: i64 = 500;
+const MAX_STATE: usize = 2 * 1024;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -105,6 +110,8 @@ pub struct Room {
     tx: broadcast::Sender<Arc<str>>,
     /// Connections per user.
     present: DashMap<Uuid, usize>,
+    /// The host's newest playback state (the relayed frame), for whoever connects next.
+    state: std::sync::Mutex<Option<Arc<str>>>,
 }
 
 impl Room {
@@ -130,6 +137,7 @@ impl Hub {
             last: Mutex::new(last),
             tx: broadcast::channel(256).0,
             present: DashMap::new(),
+            state: Default::default(),
         });
         Ok(self.rooms.entry(s.id).or_insert(room).clone())
     }
@@ -282,6 +290,7 @@ enum ClientMsg {
     Hello { after: Option<i64> },
     Event { body: Value },
     Ping { c: f64 },
+    State { body: Value },
 }
 
 fn now_ms() -> i64 {
@@ -325,6 +334,18 @@ async fn run(s: AppState, id: Uuid, room: Arc<Room>, user: Uuid, socket: WebSock
         let answer = match serde_json::from_str::<ClientMsg>(&text) {
             Err(_) => Some(json!({"t": "error", "message": "unknown message"})),
             Ok(ClientMsg::Ping { c }) => Some(json!({"t": "pong", "c": c, "s": now_ms()})),
+            Ok(ClientMsg::State { body }) => {
+                if !is_host {
+                    Some(json!({"t": "error", "message": "only the host sends its playback state"}))
+                } else if !body.is_object() || body.to_string().len() > MAX_STATE {
+                    Some(json!({"t": "error", "message": "a state is an object under 2 KB"}))
+                } else {
+                    let frame: Arc<str> = json!({"t": "state", "author": user, "body": body, "s": now_ms()}).to_string().into();
+                    *room.state.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame.clone());
+                    let _ = room.tx.send(frame);
+                    None
+                }
+            }
             Ok(ClientMsg::Hello { after }) => Some(welcome(&s, id, &room, user, after.unwrap_or(0)).await),
             Ok(ClientMsg::Event { body }) => {
                 let kind = body.get("kind").and_then(Value::as_str).unwrap_or_default();
@@ -362,6 +383,7 @@ async fn welcome(s: &AppState, id: Uuid, room: &Room, user: Uuid, after: i64) ->
     .await
     .unwrap_or_default();
     let seq = *room.last.lock().await;
+    let state: Option<Value> = room.state.lock().unwrap_or_else(|e| e.into_inner()).as_deref().and_then(|f| serde_json::from_str(f).ok());
     json!({
         "t": "welcome",
         "you": user,
@@ -371,6 +393,7 @@ async fn welcome(s: &AppState, id: Uuid, room: &Room, user: Uuid, after: i64) ->
         "server_ms": now_ms(),
         "events": events.into_iter().map(|(seq, author, body, at)| json!({"seq": seq, "author": author, "body": body, "at": at})).collect::<Vec<_>>(),
         "members": room.members(),
+        "state": state,
     })
 }
 

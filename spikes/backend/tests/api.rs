@@ -301,6 +301,52 @@ async fn a_party_session_relays_events_in_order_and_catches_up() {
 }
 
 #[tokio::test]
+async fn the_hosts_playback_state_is_relayed_but_never_stored() {
+    let srv = server().await;
+    let host = srv.sign_in("host@example.com").await;
+    let guest = srv.sign_in("guest@example.com").await;
+    let late = srv.sign_in("late@example.com").await;
+    use reqwest::Method as M;
+
+    let (_, session) = srv.req(M::POST, "/v1/sessions", &host.access, Some(json!({ "mode": "listen" }))).await;
+    let id = session["id"].as_str().unwrap().to_string();
+    for t in [&guest, &late] {
+        srv.req(M::POST, "/v1/sessions/join", &t.access, Some(json!({ "code": session["code"] }))).await;
+    }
+    let mut h = connect(&srv, &id, &host.access).await;
+    send(&mut h, json!({ "t": "hello", "after": 0 })).await;
+    assert_eq!(next(&mut h, "welcome").await["state"], Value::Null);
+    let mut g = connect(&srv, &id, &guest.access).await;
+    send(&mut g, json!({ "t": "hello", "after": 0 })).await;
+    next(&mut g, "welcome").await;
+
+    // The host's state reaches everyone, stamped with the server's clock.
+    let first = json!({ "track": { "id": "dQw4w9WgXcQ" }, "position": 12.5, "playing": true, "at": 1 });
+    send(&mut h, json!({ "t": "state", "body": first })).await;
+    let got = next(&mut g, "state").await;
+    assert_eq!(got["body"], first);
+    assert_eq!(got["author"], json!(host.user.id));
+    assert!(got["s"].as_i64().unwrap() > 1_700_000_000_000);
+
+    // A guest's is refused, and so is anything that is not a small object.
+    send(&mut g, json!({ "t": "state", "body": { "position": 99 } })).await;
+    assert!(next(&mut g, "error").await["message"].as_str().unwrap().contains("only the host"));
+    send(&mut h, json!({ "t": "state", "body": "x".repeat(3000) })).await;
+    assert!(next(&mut h, "error").await["message"].as_str().unwrap().contains("under 2 KB"));
+
+    // Only the newest is kept, for whoever connects next; the event log never sees it.
+    let second = json!({ "track": { "id": "dQw4w9WgXcQ" }, "position": 14.5, "playing": false, "at": 2 });
+    send(&mut h, json!({ "t": "state", "body": second })).await;
+    assert_eq!(next(&mut g, "state").await["body"], second);
+    let mut l = connect(&srv, &id, &late.access).await;
+    send(&mut l, json!({ "t": "hello", "after": 0 })).await;
+    let w = next(&mut l, "welcome").await;
+    assert_eq!(w["state"]["body"], second);
+    assert_eq!(w["seq"], 0);
+    assert_eq!(w["events"], json!([]));
+}
+
+#[tokio::test]
 async fn a_remote_session_is_only_for_the_hosts_devices() {
     let srv = server().await;
     let host = srv.sign_in("me@example.com").await;

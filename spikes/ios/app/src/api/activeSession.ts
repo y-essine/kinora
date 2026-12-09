@@ -1,15 +1,17 @@
 import { useEffect, useState } from 'react';
 import * as Kinora from '../../modules/kinora';
 import { ApiError } from './client';
+import { PlaybackSync } from '../sync/playbackSync';
 import { LiveSession, closeSession, createSession, joinSession, sessionInfo, type Mode, type Session } from './session';
 
 /** The session this phone is in (one at a time), kept across restarts so the app rejoins by itself. */
-type Active = { session: Session; live: LiveSession } | null;
+type Active = { session: Session; live: LiveSession; sync: PlaybackSync } | null;
 
 let active: Active = null;
 const listeners = new Set<(a: Active) => void>();
 
 function set(next: Active) {
+  active?.sync.stop();
   active?.live.stop();
   active = next;
   Kinora.keep('session', next?.session ?? null);
@@ -17,7 +19,9 @@ function set(next: Active) {
 }
 
 function enter(session: Session) {
-  set({ session, live: new LiveSession(session.id) });
+  const live = new LiveSession(session.id);
+  // In a listen session the host's playback is published and guests follow it (src/sync).
+  set({ session, live, sync: new PlaybackSync(live, session) });
   return session;
 }
 
