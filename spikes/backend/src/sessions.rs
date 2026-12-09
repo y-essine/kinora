@@ -48,7 +48,7 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
-const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+pub const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_EVENT: usize = 16 * 1024;
 const CATCH_UP: i64 = 500;
 
@@ -145,7 +145,7 @@ impl Hub {
     }
 }
 
-fn new_code() -> String {
+pub fn new_code() -> String {
     (0..6).map(|_| CODE_ALPHABET[OsRng.gen_range(0..CODE_ALPHABET.len())] as char).collect()
 }
 

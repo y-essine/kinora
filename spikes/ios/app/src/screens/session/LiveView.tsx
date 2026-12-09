@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { Share, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Share, StyleSheet, Text, View } from 'react-native';
+import { Field } from '../../ui/Field';
 import { leaveSession } from '../../api/activeSession';
 import { currentUser } from '../../api/client';
 import { useLiveSession, type LiveSession, type Mode, type Session, type SessionEvent } from '../../api/session';
@@ -83,14 +84,15 @@ export function LiveView({ session, live }: { session: Session; live: LiveSessio
 
       {state.status === 'live' && (
         <View style={{ flexDirection: 'row', gap: space.s }}>
-          <TextInput
+          <Field
+            name="chat"
             value={text}
             onChangeText={setText}
             placeholder="Say something"
             placeholderTextColor={ink.faint}
             returnKeyType="send"
             onSubmitEditing={chat}
-            style={styles.input}
+            style={{ flex: 1, height: 44 }}
           />
           <Press onPress={chat} style={styles.send}>
             <Icon name="arrow.up" size={18} tint={ink.bg} />

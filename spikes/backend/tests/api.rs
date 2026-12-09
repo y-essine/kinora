@@ -81,7 +81,7 @@ async fn sign_in_with_a_code_and_rotate_refresh_tokens() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
     let t = srv.sign_in("ana@example.com").await;
-    assert_eq!(t.user.email, "ana@example.com");
+    assert_eq!(t.user.email.as_deref(), Some("ana@example.com"));
     let (s, me) = srv.req(reqwest::Method::GET, "/v1/me", &t.access, None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(me["email"], "ana@example.com");
@@ -254,12 +254,12 @@ async fn a_party_session_relays_events_in_order_and_catches_up() {
     assert_eq!(p["members"].as_array().unwrap().len(), 2);
 
     // Names: the chosen one, else the start of the email.
-    let (s, me) = srv.req(M::PATCH, "/v1/me", &host.access, Some(json!({ "name": "DJ Host" }))).await;
-    assert_eq!((s, me["name"].as_str()), (StatusCode::OK, Some("DJ Host")));
+    let (s, me) = srv.req(M::PATCH, "/v1/me", &host.access, Some(json!({ "name": "DJ_Host" }))).await;
+    assert_eq!((s, me["name"].as_str()), (StatusCode::OK, Some("DJ_Host")));
     assert_eq!(srv.req(M::PATCH, "/v1/me", &host.access, Some(json!({ "name": "  " }))).await.0, StatusCode::BAD_REQUEST);
     let (_, info) = srv.req(M::GET, &format!("/v1/sessions/{id}"), &guest.access, None).await;
-    assert_eq!(info["names"][host.user.id.to_string()], "DJ Host");
-    let guest_local = guest.user.email.split('@').next().unwrap().to_string();
+    assert_eq!(info["names"][host.user.id.to_string()], "DJ_Host");
+    let guest_local = guest.user.email.as_deref().unwrap().split('@').next().unwrap().to_string();
     assert_eq!(info["names"][guest.user.id.to_string()], json!(guest_local));
 
     // The host plays; the guest adds a song; the guest may not skip.
@@ -313,4 +313,32 @@ async fn a_remote_session_is_only_for_the_hosts_devices() {
     let phone = srv.sign_in("me@example.com").await;
     let (s, _) = srv.req(M::POST, "/v1/sessions/join", &phone.access, Some(json!({ "code": session["code"] }))).await;
     assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn name_only_accounts_and_pairing_a_second_device() {
+    use reqwest::Method as M;
+    let srv = server().await;
+    let (s, t) = srv.post("/v1/auth/register", None, json!({ "name": "yessine", "device": "phone" })).await;
+    assert_eq!(s, StatusCode::OK);
+    let t: Tokens = serde_json::from_value(t).unwrap();
+    assert_eq!((t.user.name.as_deref(), t.user.email.as_deref()), (Some("yessine"), None));
+    // Names are unique whatever the case, and checked.
+    let (s, body) = srv.post("/v1/auth/register", None, json!({ "name": "Yessine" })).await;
+    assert_eq!((s, body["current"]["taken"].as_bool()), (StatusCode::CONFLICT, Some(true)));
+    assert_eq!(srv.post("/v1/auth/register", None, json!({ "name": "a" })).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(srv.post("/v1/auth/register", None, json!({ "name": "no spaces" })).await.0, StatusCode::BAD_REQUEST);
+    let other = srv.post("/v1/auth/register", None, json!({ "name": "other" })).await.1;
+    let other: Tokens = serde_json::from_value(other).unwrap();
+    assert_eq!(srv.req(M::PATCH, "/v1/me", &other.access, Some(json!({ "name": "YESSINE" }))).await.0, StatusCode::CONFLICT);
+
+    // A second device: the first shows a code, the second claims it once.
+    let (s, pair) = srv.req(M::POST, "/v1/auth/pair", &t.access, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let code = pair["code"].as_str().unwrap().to_lowercase();
+    let (s, second) = srv.post("/v1/auth/pair/claim", None, json!({ "code": code, "device": "ipad" })).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(second["user"]["id"], json!(t.user.id));
+    assert_eq!(srv.post("/v1/auth/pair/claim", None, json!({ "code": code })).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(srv.post("/v1/auth/pair/claim", None, json!({ "code": "ZZZZZZ" })).await.0, StatusCode::UNAUTHORIZED);
 }

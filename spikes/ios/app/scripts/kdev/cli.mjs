@@ -32,7 +32,14 @@ Device (the real "Kinora Dev" app, through the dev bridge)
   kdev state [--to ios|web]  the DJ snapshot (and decks) as JSON
   kdev logs [-f] [-n N]      the app's console, mirrored
   kdev shot [-o out.png]     screenshot of the iPhone, downscaled to 1/3 (pymobiledevice3)
-  kdev reload                reload the JS over Metro (:${METRO_PORT}) without stopping audio
+  kdev tree                  what can be pressed and typed into on the screen now
+  kdev press TEXT [--nth N]  press the Press whose text/label is (or contains) TEXT
+  kdev type FIELD TEXT [--submit]   type into the Field named (or with placeholder) FIELD
+  kdev eval 'CODE'           run JS in the app (async; Kinora and Platform in scope), print what it returns
+  kdev do ACTION... [--wait MS]     any of the above, then a screenshot (e.g. kdev do press Lyrics)
+  kdev reload                fresh JS: Kinora Dev reloads from Metro (Release too), else Metro's own reload
+  kdev metro                 Metro on :${METRO_PORT} for the phone (LAN, watch mode), in the background
+  kdev syslog [-f] [-n N] [PATTERN]  the phone's own log (NSLog etc.) for Kinora, default pattern 'Kinora'
 
   kdev status                what is running
   kdev stop                  stop the bridge server and the web dev server
@@ -49,7 +56,7 @@ const die = (message, code = 1) => {
 function parse(argv) {
   const flags = {};
   const rest = [];
-  const boolean = new Set(['live', 'fg', 'f', 'compact']);
+  const boolean = new Set(['live', 'fg', 'f', 'compact', 'submit']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--') || (a.startsWith('-') && a.length === 2)) {
@@ -400,7 +407,46 @@ function deviceShot(flags) {
   console.log(out);
 }
 
+async function bridgeDo(op) {
+  const { ok, json } = await bridgeCall('/do', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(op),
+  });
+  return { ok: ok && json.ok !== false, value: json.value ?? json.error };
+}
+
+async function action(rest, flags) {
+  const [op, ...args] = rest;
+  let r;
+  if (op === 'tree') r = await bridgeDo({ op: 'tree' });
+  else if (op === 'press') r = await bridgeDo({ op: 'press', label: args.join(' '), nth: Number(flags.nth || 0) });
+  else if (op === 'type') r = await bridgeDo({ op: 'type', field: args[0], text: args.slice(1).join(' '), submit: !!flags.submit });
+  else if (op === 'eval') r = await bridgeDo({ op: 'eval', code: args.join(' ') });
+  else if (op === 'nav') return nav(args, flags);
+  else die(`kdev do: unknown action ${op}`);
+  if (op === 'tree' && r.ok) {
+    console.log('press:', r.value.presses.map((x) => JSON.stringify(x)).join('  '));
+    console.log('type: ', r.value.fields.map((x) => JSON.stringify(x)).join('  '));
+  } else console.log(typeof r.value === 'string' ? r.value : JSON.stringify(r.value, null, 2));
+  if (!r.ok) process.exitCode = 1;
+}
+
 async function reload() {
+  // Kinora Dev reloads itself (it fetches its JS from Metro when Metro is up, even in Release).
+  const viaBridge = await fetch(`${bridge}/do`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ op: 'reload' }),
+    signal: AbortSignal.timeout(4000),
+  }).then((r) => r.ok).catch(() => false);
+  if (viaBridge) return console.log('Kinora Dev is reloading (JS from Metro)');
+  // No bridge: restart Kinora Dev over USB; at launch it takes its JS from Metro (stops the audio).
+  const bundle = 'XTL-HQH877F4J9.dev.yessine.kinora.dev';
+  const pid = spawnSync(PYMOBILE, ['developer', 'dvt', 'process-id-for-bundle-id', bundle], { encoding: 'utf8' }).stdout.trim().split('\n').pop();
+  if (pid && pid !== '0' && /^\d+$/.test(pid)) spawnSync(PYMOBILE, ['developer', 'dvt', 'kill', pid]);
+  const launched = spawnSync(PYMOBILE, ['developer', 'dvt', 'launch', bundle], { encoding: 'utf8' });
+  if (launched.status === 0) return console.log('No bridge: restarted Kinora Dev over USB (JS from Metro)');
   const { default: WebSocket } = await import('ws');
   await new Promise((resolve) => {
     const ws = new WebSocket(`ws://127.0.0.1:${METRO_PORT}/message`);
@@ -424,17 +470,48 @@ async function reload() {
   });
 }
 
+async function metro() {
+  if (await ping(`http://127.0.0.1:${METRO_PORT}/status`)) return console.log(`Metro already running on :${METRO_PORT}`);
+  // CI=1 would turn off watching.
+  launch('metro', 'npx', ['expo', 'start', '--lan', '--port', String(METRO_PORT)], { CI: '', EXPO_NO_TELEMETRY: '1' });
+  if (!(await until(() => ping(`http://127.0.0.1:${METRO_PORT}/status`), 60000, 500))) die(`Metro did not start; see ${path.join(DIR, 'metro.log')}`);
+  console.log(`Metro on :${METRO_PORT} (log ${path.join(DIR, 'metro.log')}). First bundle for the phone takes ~30 s.`);
+}
+
+function syslog(rest, flags) {
+  const pattern = rest.join(' ') || 'Kinora';
+  // The live log only (there is no history over USB): start it, then do the thing to watch.
+  const child = spawn(PYMOBILE, ['syslog', 'live'], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let buf = '';
+  let shown = 0;
+  const max = Number(flags.n || (flags.f ? Infinity : 200));
+  const ms = flags.f ? Infinity : Number(flags.wait || 15000);
+  if (ms !== Infinity) setTimeout(() => child.kill(), ms);
+  child.stdout.on('data', (d) => {
+    buf += d;
+    const lines = buf.split('\n');
+    buf = lines.pop();
+    for (const l of lines) {
+      if (!l.includes(pattern)) continue;
+      console.log(l.slice(0, 400));
+      if (++shown >= max) child.kill();
+    }
+  });
+}
+
 async function status() {
   const web = await ping(`${webUrl}/`);
   console.log(`web dev server  :${WEB_PORT}  ${web ? 'running' : 'stopped'}${readPid('web') ? ` (pid ${readPid('web')})` : ''}`);
   const s = await fetch(`${bridge}/status`).then((r) => r.json()).catch(() => null);
   console.log(`bridge server   :${BRIDGE_PORT}  ${s ? 'running' : 'stopped'}`);
+  console.log(`metro           :${METRO_PORT}  ${(await ping(`http://127.0.0.1:${METRO_PORT}/status`)) ? 'running' : 'stopped'}`);
   if (s) for (const c of s.clients) console.log(`  app: ${c.platform} from ${c.from}`);
 }
 
 function stop() {
   console.log(killGroup('web') ? 'web dev server stopped' : 'web dev server was not running');
   console.log(killGroup('serve') ? 'bridge server stopped' : 'bridge server was not running');
+  console.log(killGroup('metro') ? 'metro stopped' : 'metro was not running');
 }
 
 // ------------------------------------------------------------------ main
@@ -476,6 +553,23 @@ switch (cmd) {
     break;
   case 'reload':
     await reload();
+    break;
+  case 'tree':
+  case 'press':
+  case 'type':
+  case 'eval':
+    await action([cmd, ...rest], flags);
+    break;
+  case 'do':
+    await action(rest, flags);
+    await new Promise((r) => setTimeout(r, Number(flags.wait || 700)));
+    deviceShot({});
+    break;
+  case 'metro':
+    await metro();
+    break;
+  case 'syslog':
+    syslog(rest, flags);
     break;
   case 'status':
     await status();

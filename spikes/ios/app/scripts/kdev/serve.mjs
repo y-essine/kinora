@@ -79,6 +79,14 @@ const server = http.createServer(async (req, res) => {
       const answer = await ask(client, { t: 'state' }, 5000);
       return answer ? reply(200, answer.state) : reply(504, { error: 'the app did not answer' });
     }
+    if (url.pathname === '/do' && req.method === 'POST') {
+      const { to, ...op } = await body(req);
+      const targets = pick(to);
+      const client = targets[targets.length - 1];
+      if (!client) return reply(404, { error: 'no app connected' });
+      const answer = await ask(client, { t: 'do', ...op }, op.op === 'eval' ? 30000 : 5000);
+      return answer ? reply(answer.ok ? 200 : 500, { ok: answer.ok, value: answer.value }) : reply(504, { error: 'the app did not answer' });
+    }
     reply(404, { error: 'not found' });
   } catch (e) {
     reply(500, { error: String(e) });
@@ -101,7 +109,7 @@ wss.on('connection', (ws, req) => {
       write(`[bridge] ${client.platform} connected from ${client.from}`);
     } else if (m.t === 'log') {
       write(`${client.platform} ${String(m.level || 'log').toUpperCase()} ${m.msg}`);
-    } else if ((m.t === 'ack' || m.t === 'state') && waiting.has(m.id)) {
+    } else if ((m.t === 'ack' || m.t === 'state' || m.t === 'result') && waiting.has(m.id)) {
       waiting.get(m.id)(m);
     }
   });

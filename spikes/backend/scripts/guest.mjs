@@ -3,10 +3,11 @@
 //   node scripts/guest.mjs ABCDEF                  join the session with that code and print what happens
 //   node scripts/guest.mjs ABCDEF --chatty         ...and send a chat line and a reaction every few seconds
 //   node scripts/guest.mjs --create party          start a session (prints its code) for the phone to join
-// Options: --base URL (default https://kinora-api.yessine.xyz), --as NAME (guest account, default "guest").
-// Sign-in codes are read from the server's log (KINORA_LOG_CODES=1) through `~/vps/bin/kinora codes`, or
-// from --code-cmd "<shell command printing log lines>" for a local server.
-import { execSync } from 'node:child_process';
+// Options: --base URL (default https://kinora-api.yessine.xyz), --as NAME (a name-only account, made the
+// first time and kept in ~/.cache/kdev/guest-NAME.json).
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const args = process.argv.slice(2);
 const opt = (name, fallback) => {
@@ -23,7 +24,6 @@ const flag = (name) => {
 };
 const base = opt('--base', 'https://kinora-api.yessine.xyz');
 const as = opt('--as', 'guest');
-const codeCmd = opt('--code-cmd', `${process.env.HOME}/vps/bin/kinora codes 50`);
 const create = opt('--create', null);
 const chatty = flag('--chatty');
 const code = args[0];
@@ -31,7 +31,6 @@ if (!create && !code) {
   console.error('usage: guest.mjs CODE [--chatty] | --create party|listen|remote  [--base URL] [--as NAME]');
   process.exit(1);
 }
-const email = `${as}@kinora.test`;
 const log = (...a) => console.log(new Date().toISOString().slice(11, 23), ...a);
 
 async function call(method, path, body, token) {
@@ -46,23 +45,21 @@ async function call(method, path, body, token) {
 }
 
 async function signIn() {
-  let tried = null;
-  await call('POST', '/v1/auth/code', { email });
-  for (let i = 0; i < 30; i++) {
-    await new Promise((r) => setTimeout(r, 1000));
-    const lines = execSync(codeCmd, { encoding: 'utf8' }).split('\n').filter((l) => l.includes(email));
-    const m = lines.at(-1)?.match(/code[=: "]+(\d{6})/);
-    if (m && m[1] !== tried) {
-      tried = m[1];
-      // An older code from a previous run may still be last in the log: then wait for the new one.
-      const t = await call('POST', '/v1/auth/verify', { email, code: m[1], device: 'guest.mjs' }).catch(() => null);
-      if (!t) continue;
-      await call('PATCH', '/v1/me', { name: as }, t.access).catch(() => {});
-      log(`signed in as ${email} (${t.user.id.slice(0, 8)})`);
+  const file = path.join(os.homedir(), '.cache', 'kdev', `guest-${as}.json`);
+  try {
+    const kept = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (kept.base === base) {
+      const t = await call('POST', '/v1/auth/refresh', { refresh: kept.refresh });
+      fs.writeFileSync(file, JSON.stringify({ base, refresh: t.refresh }), { mode: 0o600 });
+      log(`signed in as ${as} (${t.user.id.slice(0, 8)})`);
       return t;
     }
-  }
-  throw new Error('no sign-in code in the log after 30 s');
+  } catch {}
+  const t = await call('POST', '/v1/auth/register', { name: as, device: 'guest.mjs' });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ base, refresh: t.refresh }), { mode: 0o600 });
+  log(`new account ${as} (${t.user.id.slice(0, 8)})`);
+  return t;
 }
 
 const t = await signIn();

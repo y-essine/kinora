@@ -5,7 +5,7 @@
 use axum::{
     Json, Router,
     extract::{FromRequestParts, State},
-    http::{StatusCode, request::Parts},
+    http::{HeaderMap, StatusCode, request::Parts},
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -26,6 +26,9 @@ pub const REFRESH_TTL: Duration = Duration::days(60);
 const CODE_TTL: Duration = Duration::minutes(10);
 const CODE_TRIES: i32 = 5;
 const CODES_PER_HOUR: i64 = 5;
+const PAIR_TTL: Duration = Duration::minutes(5);
+/// New accounts and pairing claims per client IP per hour (Cloudflare's `cf-connecting-ip`).
+const OPEN_PER_HOUR: u32 = 20;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -33,6 +36,9 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/auth/verify", post(verify))
         .route("/v1/auth/refresh", post(refresh))
         .route("/v1/auth/logout", post(logout))
+        .route("/v1/auth/register", post(register))
+        .route("/v1/auth/pair", post(pair))
+        .route("/v1/auth/pair/claim", post(claim))
         .route("/v1/me", get(me).patch(rename))
 }
 
@@ -105,7 +111,7 @@ pub struct Tokens {
 #[derive(Serialize, Deserialize, Debug, sqlx::FromRow)]
 pub struct UserView {
     pub id: Uuid,
-    pub email: String,
+    pub email: Option<String>,
     pub name: Option<String>,
 }
 
@@ -251,19 +257,122 @@ struct Rename {
     name: String,
 }
 
-/// The name other people see in a session (1 to 40 characters).
+/// The name other people see in a session (see `valid_name`), unique.
 async fn rename(State(s): State<AppState>, AuthUser(id): AuthUser, Json(req): Json<Rename>) -> ApiResult<Json<UserView>> {
-    let name = req.name.trim();
-    if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
-        return Err(ApiError::BadRequest("a name is 1 to 40 characters"));
-    }
+    let name = valid_name(&req.name)?;
     let user = sqlx::query_as("update users set name = $2 where id = $1 returning id, email, name")
         .bind(id)
-        .bind(name)
+        .bind(&name)
         .fetch_optional(&s.db)
-        .await?
+        .await
+        .map_err(|e| taken(e, &name))?
         .ok_or(ApiError::Unauthorized)?;
     Ok(Json(user))
+}
+
+/// A name: 2 to 24 letters, digits, `_` or `.` (unique, whatever the case).
+pub fn valid_name(raw: &str) -> ApiResult<String> {
+    let name = raw.trim();
+    let n = name.chars().count();
+    if !(2..=24).contains(&n) || !name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.') {
+        return Err(ApiError::BadRequest("a name is 2 to 24 letters, digits, _ or ."));
+    }
+    Ok(name.to_string())
+}
+
+/// A unique-name violation is a 409 for that name; anything else stays an error.
+fn taken(e: sqlx::Error, name: &str) -> ApiError {
+    match &e {
+        sqlx::Error::Database(d) if d.is_unique_violation() => ApiError::Conflict(serde_json::json!({ "name": name, "taken": true })),
+        _ => e.into(),
+    }
+}
+
+/// Counts opens (new accounts, pairing claims) per client IP in this process; Cloudflare tells the IP.
+fn open_allowed(headers: &HeaderMap) -> bool {
+    static SEEN: std::sync::OnceLock<dashmap::DashMap<String, (i64, u32)>> = std::sync::OnceLock::new();
+    let ip = headers
+        .get("cf-connecting-ip")
+        .or_else(|| headers.get("x-forwarded-for"))
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(',').next().unwrap_or("").trim().to_string())
+        .unwrap_or_default();
+    let hour = Utc::now().timestamp() / 3600;
+    let seen = SEEN.get_or_init(Default::default);
+    let mut e = seen.entry(ip).or_insert((hour, 0));
+    if e.0 != hour {
+        *e = (hour, 0);
+    }
+    e.1 += 1;
+    e.1 <= OPEN_PER_HOUR
+}
+
+#[derive(Deserialize)]
+struct RegisterRequest {
+    name: String,
+    device: Option<String>,
+}
+
+/// A new account with just a name; this device gets its tokens.
+async fn register(State(s): State<AppState>, headers: HeaderMap, Json(req): Json<RegisterRequest>) -> ApiResult<Json<Tokens>> {
+    let name = valid_name(&req.name)?;
+    if !open_allowed(&headers) {
+        return Err(ApiError::TooMany);
+    }
+    let mut tx = s.db.begin().await?;
+    let user: UserView = sqlx::query_as("insert into users (id, name) values ($1, $2) returning id, email, name")
+        .bind(Uuid::new_v4())
+        .bind(&name)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| taken(e, &name))?;
+    let tokens = issue(&s, &mut tx, user, Uuid::new_v4(), req.device.as_deref()).await?;
+    tx.commit().await?;
+    Ok(Json(tokens))
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PairCode {
+    pub code: String,
+    pub expires_in: i64,
+}
+
+/// A signed-in device asks for a code to show; another device claims it within 5 minutes.
+async fn pair(State(s): State<AppState>, AuthUser(user): AuthUser) -> ApiResult<Json<PairCode>> {
+    let code = crate::sessions::new_code();
+    sqlx::query("insert into pair_codes (code_hash, user_id, expires_at) values ($1, $2, $3)")
+        .bind(sha256_hex(&[&s.cfg.code_pepper, "pair", &code]))
+        .bind(user)
+        .bind(Utc::now() + PAIR_TTL)
+        .execute(&s.db)
+        .await?;
+    Ok(Json(PairCode { code, expires_in: PAIR_TTL.num_seconds() }))
+}
+
+#[derive(Deserialize)]
+struct ClaimRequest {
+    code: String,
+    device: Option<String>,
+}
+
+async fn claim(State(s): State<AppState>, headers: HeaderMap, Json(req): Json<ClaimRequest>) -> ApiResult<Json<Tokens>> {
+    if !open_allowed(&headers) {
+        return Err(ApiError::TooMany);
+    }
+    let code = req.code.trim().to_uppercase();
+    let mut tx = s.db.begin().await?;
+    let user: Option<UserView> = sqlx::query_as(
+        "with c as (update pair_codes set used = true
+                    where code_hash = $1 and not used and expires_at > now() returning user_id)
+         select u.id, u.email, u.name from users u join c on c.user_id = u.id",
+    )
+    .bind(sha256_hex(&[&s.cfg.code_pepper, "pair", &code]))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let user = user.ok_or(ApiError::Unauthorized)?;
+    let tokens = issue(&s, &mut tx, user, Uuid::new_v4(), req.device.as_deref()).await?;
+    tx.commit().await?;
+    Ok(Json(tokens))
 }
 
 /// The signed-in user, from `Authorization: Bearer <access token>`.

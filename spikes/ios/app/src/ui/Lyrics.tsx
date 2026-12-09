@@ -1,11 +1,11 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import { ScrollView, StyleSheet, Text, View, type LayoutChangeEvent, type ScrollViewInstance } from 'react-native';
-import { useAnimatedReaction, type SharedValue } from 'react-native-reanimated';
+import Animated, { useAnimatedReaction, useAnimatedStyle, useSharedValue, withTiming, type SharedValue } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
 import * as Kinora from '../../modules/kinora';
 import { lineAt } from '../data/lyrics';
 import { Press } from './Press';
-import { space, type } from './tokens';
+import { ease, space, type } from './tokens';
 
 /** Light a line a touch early: the eye needs a moment, and the scroll takes one. */
 const LEAD = 0.25;
@@ -84,30 +84,45 @@ export const LyricsLines = memo(function LyricsLines({
   );
 });
 
-/** The few lines around the one playing, for a card under the player. */
+/**
+ * A window on the lyrics for a card under the player: every line is laid out once, and the column
+ * glides (no jumps) so the line playing sits second from the top.
+ */
 export const LyricsPeek = memo(function LyricsPeek({
   lines,
   pos,
   colors,
+  height = 168,
 }: {
   lines: Line[];
   pos: SharedValue<number>;
   colors: { past: string; now: string; next: string };
+  height?: number;
 }) {
   const index = useLineIndex(lines, pos);
-  const from = Math.max(0, index - 1);
-  const shown = lines.slice(from, from + 5);
+  const tops = useRef<number[]>([]);
+  const y = useSharedValue(0);
+  useEffect(() => {
+    const at = tops.current[Math.max(0, index - 1)] ?? 0;
+    y.value = withTiming(-at, { duration: 420, easing: ease });
+  }, [index]);
+  const column = useAnimatedStyle(() => ({ transform: [{ translateY: y.value }] }));
   return (
-    <View style={{ gap: 10 }}>
-      {shown.map(([, text], k) => {
-        const i = from + k;
-        const tone = i === index ? colors.now : i < index ? colors.past : colors.next;
-        return (
-          <Text key={i} style={[type.heading, { color: tone, lineHeight: 27 }]} numberOfLines={2}>
-            {isGap(text) ? '• • •' : text}
-          </Text>
-        );
-      })}
+    <View style={{ height, overflow: 'hidden' }}>
+      <Animated.View style={[{ gap: 10 }, column]}>
+        {lines.map(([, text], i) => {
+          const tone = i === index ? colors.now : i < index ? colors.past : colors.next;
+          return (
+            <Text
+              key={i}
+              onLayout={(e) => (tops.current[i] = e.nativeEvent.layout.y)}
+              style={[type.heading, { color: tone, lineHeight: 27 }]}
+            >
+              {isGap(text) ? '• • •' : text}
+            </Text>
+          );
+        })}
+      </Animated.View>
     </View>
   );
 });

@@ -1,9 +1,10 @@
 import type { SymbolViewProps } from 'expo-symbols';
 import { useEffect, useState } from 'react';
-import { ActivityIndicator, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Field } from '../../ui/Field';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { enterCode, resumeSession, startSession, useActiveSession } from '../../api/activeSession';
-import { signOut, useAccount } from '../../api/client';
+import { pairCode, signOut, useAccount } from '../../api/client';
 import type { Mode } from '../../api/session';
 import { Icon } from '../../Icon';
 import { Press } from '../../ui/Press';
@@ -51,7 +52,7 @@ export function SessionTab() {
       contentContainerStyle={{ paddingTop: insets.top + space.s, paddingHorizontal: space.l, paddingBottom: 160 }}
     >
       <Text style={[type.display, { color: ink.text, marginTop: space.s }]}>Session</Text>
-      <Text style={[type.bodyMedium, { color: ink.dim, marginTop: space.s, marginBottom: space.xl }]}>Mix with other people.</Text>
+      {user && <Text style={[type.bodyMedium, { color: ink.dim, marginTop: space.s, marginBottom: space.xl }]}>Mix with other people.</Text>}
 
       {!user ? (
         <AccountCard />
@@ -62,7 +63,8 @@ export function SessionTab() {
           <View style={[styles.card, { gap: space.m }]}>
             <Text style={[type.heading, { color: ink.text, fontSize: 18 }]}>Join with a code</Text>
             <View style={{ flexDirection: 'row', gap: space.s }}>
-              <TextInput
+              <Field
+                name="join"
                 value={code}
                 onChangeText={(t) => setCode(t.toUpperCase().replace(/[^A-Z2-9]/g, '').slice(0, 6))}
                 placeholder="K7M2QX"
@@ -71,7 +73,7 @@ export function SessionTab() {
                 autoCorrect={false}
                 returnKeyType="join"
                 onSubmitEditing={() => code.length === 6 && run('join', () => enterCode(code))}
-                style={styles.code}
+                style={{ flex: 1, letterSpacing: 6, fontFamily: 'Figtree_800ExtraBold', fontSize: 22 }}
               />
               <Press
                 haptic="light"
@@ -96,21 +98,62 @@ export function SessionTab() {
               </View>
             </Press>
           ))}
-          <View style={[styles.mode, { alignItems: 'center', backgroundColor: 'transparent', paddingHorizontal: 0 }]}>
-            <Text style={[type.caption, { color: ink.dim, flex: 1 }]} numberOfLines={1}>
-              Signed in as {user.email}
-            </Text>
-            <Press onPress={() => signOut()}>
-              <Text style={[type.label, { color: ink.text }]}>Sign out</Text>
-            </Press>
-          </View>
+          <AccountRow name={user.name ?? user.email ?? 'you'} />
         </View>
       )}
     </ScrollView>
   );
 }
 
+/** Who is signed in, a code to sign in another device, and signing out. */
+function AccountRow({ name }: { name: string }) {
+  const [pair, setPair] = useState<{ code: string; until: number } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const show = async () => {
+    setError(null);
+    try {
+      const p = await pairCode();
+      setPair({ code: p.code, until: Date.now() + p.expires_in * 1000 });
+    } catch (e) {
+      setError(message(e));
+    }
+  };
+  return (
+    <View style={[styles.card, { marginTop: space.l, gap: space.m }]}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: space.m }}>
+        <View style={styles.avatar}>
+          <Text style={[type.body, { color: ink.text }]}>{name.slice(0, 1).toUpperCase()}</Text>
+        </View>
+        <View style={{ flex: 1 }}>
+          <Text style={[type.body, { color: ink.text }]} numberOfLines={1}>
+            {name}
+          </Text>
+          <Text style={[type.caption, { color: ink.dim }]}>Your Kinora account</Text>
+        </View>
+        <Press onPress={() => signOut()} style={styles.chip}>
+          <Text style={[type.label, { color: ink.dim }]}>Sign out</Text>
+        </Press>
+      </View>
+      {pair && pair.until > Date.now() ? (
+        <View style={{ alignItems: 'center', paddingVertical: space.s }}>
+          <Text style={[type.caption, { color: ink.dim }]}>On the other device: Session → “Already have an account? Use a code”</Text>
+          <Text style={styles.pair}>{pair.code}</Text>
+          <Text style={[type.caption, { color: ink.faint }]}>Works once, for 5 minutes</Text>
+        </View>
+      ) : (
+        <Press onPress={show} style={[styles.chip, { alignSelf: 'flex-start' }]}>
+          <Text style={[type.label, { color: ink.text }]}>Add a device</Text>
+        </Press>
+      )}
+      {error && <Text style={[type.caption, { color: ink.danger }]}>{error}</Text>}
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
+  avatar: { width: 40, height: 40, borderRadius: 20, backgroundColor: ink.elevated, alignItems: 'center', justifyContent: 'center' },
+  chip: { height: 34, paddingHorizontal: space.m, borderRadius: radius.pill, backgroundColor: ink.tile, alignItems: 'center', justifyContent: 'center' },
+  pair: { fontFamily: 'Figtree_800ExtraBold', fontSize: 40, letterSpacing: 8, color: ink.text, marginVertical: space.s },
   card: { padding: space.l, borderRadius: radius.sheet, backgroundColor: ink.raised },
   mode: { flexDirection: 'row', gap: space.l, padding: space.l, borderRadius: radius.sheet, backgroundColor: ink.raised },
   icon: { width: 44, height: 44, borderRadius: 22, backgroundColor: ink.tile, alignItems: 'center', justifyContent: 'center' },

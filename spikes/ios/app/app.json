@@ -49,7 +49,8 @@
             }
           }
         ]
-      ]
+      ],
+      "./plugins/with-dev-bundle"
     ],
     "scheme": "kinora"
   }

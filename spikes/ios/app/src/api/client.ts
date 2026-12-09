@@ -11,7 +11,7 @@ import * as Kinora from '../../modules/kinora';
 
 export const DEFAULT_BASE = 'https://kinora-api.yessine.xyz';
 
-export type User = { id: string; email: string; name: string | null };
+export type User = { id: string; email: string | null; name: string | null };
 type Account = { base: string; access: string; accessExp: number; refresh: string; user: User };
 type Tokens = { access: string; refresh: string; expires_in: number; user: User };
 
@@ -92,7 +92,26 @@ function adopt(base: string, t: Tokens) {
   save({ base, access: t.access, accessExp: Date.now() + t.expires_in * 1000, refresh: t.refresh, user: t.user });
 }
 
-/** Step 1 of signing in: mails (for now: logs, `bin/kinora codes`) a 6-digit code. */
+/** A new account with just a name (unique; 409 `taken` when someone has it). */
+export async function register(name: string): Promise<User> {
+  const base = apiBase();
+  const t = (await raw(base, 'POST', '/v1/auth/register', { name: name.trim(), device: 'iPhone' })) as Tokens;
+  adopt(base, t);
+  return t.user;
+}
+
+/** On a signed-in device: a 6-character code that signs another device in (5 minutes, once). */
+export const pairCode = () => api<{ code: string; expires_in: number }>('POST', '/v1/auth/pair');
+
+/** On the new device: the code shown on the signed-in one. */
+export async function claimPair(code: string): Promise<User> {
+  const base = apiBase();
+  const t = (await raw(base, 'POST', '/v1/auth/pair/claim', { code: code.trim().toUpperCase(), device: 'iPhone' })) as Tokens;
+  adopt(base, t);
+  return t.user;
+}
+
+/** Step 1 of signing in with an email (no mailer yet: unused by the app): mails (for now: logs, `bin/kinora codes`) a 6-digit code. */
 export async function requestCode(email: string): Promise<void> {
   await raw(apiBase(), 'POST', '/v1/auth/code', { email: email.trim() });
 }

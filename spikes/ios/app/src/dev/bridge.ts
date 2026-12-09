@@ -4,14 +4,17 @@
  *
  * - Only in dev: __DEV__, or a build whose bundle id ends in ".dev" ("Kinora Dev"), or on web a page
  *   opened with ?bridge=1. Anywhere else this does nothing at all.
- * - No code runs from the server: it can only ask for a screen by name (devNav) and for the state.
+ * - Commands: nav, state, press (a Press by its text), type (into a Field), tree (what can be pressed),
+ *   reload (fresh JS from Metro), eval (dev builds only, from the laptop that runs the bridge).
  * - Zero cost while the server is absent: one quiet connection attempt now and then (not in the
  *   background); console mirroring is only wired while connected.
  */
 import { requireOptionalNativeModule } from 'expo';
 import { AppState, NativeModules, Platform } from 'react-native';
 import * as Kinora from '../../modules/kinora';
+import { reloadAppAsync } from 'expo';
 import type { Params } from './devNav';
+import { press, tree, type } from './registry';
 
 const PORT = 8093;
 const RETRY_MS = [2000, 4000, 8000, 15000];
@@ -109,6 +112,27 @@ export function startBridge(navigate: (screen: string, params: Params) => boolea
       send({ t: 'ack', id: m.id, ok: navigate(m.screen, params) });
     } else if (m.t === 'state') {
       send({ t: 'state', id: m.id, state: state() });
+    } else if (m.t === 'do') {
+      const reply = (ok: boolean, value: unknown) => send({ t: 'result', id: m.id, ok, value });
+      const d = m as unknown as { op: string; label?: string; nth?: number; field?: string; text?: string; submit?: boolean; code?: string };
+      try {
+        if (d.op === 'press') reply(true, press(d.label ?? '', d.nth ?? 0));
+        else if (d.op === 'type') reply(true, type(d.field ?? '', d.text ?? '', !!d.submit));
+        else if (d.op === 'tree') reply(true, tree());
+        else if (d.op === 'reload') {
+          reply(true, 'reloading');
+          setTimeout(() => reloadAppAsync('kdev reload'), 50);
+        } else if (d.op === 'eval') {
+          // eslint-disable-next-line no-new-func
+          const f = new Function('Kinora', 'Platform', `return (async () => { ${d.code} })()`);
+          Promise.resolve(f(Kinora, Platform)).then(
+            (v) => reply(true, v === undefined ? null : JSON.parse(JSON.stringify(v) ?? 'null')),
+            (e) => reply(false, String(e?.stack ?? e)),
+          );
+        } else reply(false, `unknown op ${d.op}`);
+      } catch (e) {
+        reply(false, String((e as Error)?.stack ?? e));
+      }
     } else if (m.t === 'ping') {
       send({ t: 'pong' });
     }

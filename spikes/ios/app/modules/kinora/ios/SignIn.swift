@@ -7,10 +7,11 @@ import WebKit
 /// own: nothing is taken from another device.
 ///
 /// Google ends the sign-in on m.youtube.com, a universal link: left alone, iOS hands it to the
-/// YouTube app and the web view stays blank behind. So the web view never follows a YouTube page
-/// into the app (it checks the cookies instead, which Google's SetSID hop has written by then),
-/// a cookie observer finishes as soon as the signed-in cookies appear, and coming back to the app
-/// checks once more in case another app took over anyway.
+/// YouTube app and the web view stays blank behind. So YouTube pages always open inside the web view
+/// (WebKit's "allow without trying an app link"); the sign-in is done once a YouTube page has loaded
+/// with the signed-in cookies (it sets the last of them itself, e.g. LOGIN_INFO). Coming back to the
+/// app checks again, in case another app took over anyway. Every page opened is logged (host and path
+/// only): `kdev syslog 'Kinora sign-in'`.
 final class SignInController: UIViewController, WKNavigationDelegate, WKHTTPCookieStoreObserver {
   private let cookiesPath: String
   private let done: (Bool) -> Void
@@ -105,40 +106,43 @@ final class SignInController: UIViewController, WKNavigationDelegate, WKHTTPCook
     let host = url?.host ?? ""
     // Host and path only: the query of these pages carries sign-in tokens.
     if action.targetFrame?.isMainFrame ?? true { log("open \(host)\(url?.path ?? "")") }
-    let youtubePage = (host == "youtube.com" || host.hasSuffix(".youtube.com")) && host != "accounts.youtube.com"
-    guard youtubePage else { return decisionHandler(.allow) }
-    // The end of the sign-in: Google's SetSID hop has written YouTube's cookies by now.
-    checkCookies { [weak self] signedIn in
-      guard let self else { return decisionHandler(.cancel) }
-      if signedIn {
-        decisionHandler(.cancel)
-      } else {
-        self.log("YouTube page without the signed-in cookies yet; opening it in place")
-        decisionHandler(Self.allowInPlace)
-      }
-    }
+    let youtube = host == "youtube.com" || host.hasSuffix(".youtube.com")
+    decisionHandler(youtube ? Self.allowInPlace : .allow)
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-    checkCookies()
+    let host = webView.url?.host ?? ""
+    log("loaded \(host)\(webView.url?.path ?? "")")
+    // A YouTube page (not Google's accounts.youtube.com hop) that loaded: YouTube has set its cookies.
+    if (host == "youtube.com" || host.hasSuffix(".youtube.com")) && host != "accounts.youtube.com" { checkCookies(final: true) }
   }
 
-  private func checkCookies(then: ((Bool) -> Void)? = nil) {
+  func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    log("failed: \(error.localizedDescription)")
+  }
+
+  func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+    log("failed to open: \(error.localizedDescription)")
+  }
+
+  /// `final`: a YouTube page has loaded, so SAPISID is enough. Otherwise (the cookie observer, coming
+  /// back to the app) wait for LOGIN_INFO too, which YouTube's page sets last.
+  private func checkCookies(final: Bool = false) {
     webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
-      guard let self else { return }
-      guard !self.finished else { then?(true); return }
+      guard let self, !self.finished else { return }
       let kept = cookies.filter { Self.keep($0.domain) }
-      let signedIn = kept.contains { $0.domain.hasSuffix("youtube.com") && Self.signedInNames.contains($0.name) }
-      let saved = signedIn && self.write(kept)
-      if saved {
+      let names = Set(kept.filter { $0.domain.hasSuffix("youtube.com") }.map(\.name))
+      let signedIn = !names.isDisjoint(with: Self.signedInNames) && (final || names.contains("LOGIN_INFO"))
+      self.log("cookies: \(kept.count) kept, signed in \(signedIn) (final \(final), LOGIN_INFO \(names.contains("LOGIN_INFO")))")
+      guard signedIn else { return }
+      if self.write(kept) {
         self.log("signed in")
         self.finish(true)
       }
-      then?(saved)
     }
   }
 
-  /// In the device log: `pymobiledevice3 syslog live | grep 'Kinora sign-in'`.
+  /// In the device log: `kdev syslog 'Kinora sign-in'`.
   private func log(_ text: String) { NSLog("Kinora sign-in: %@", text) }
 
   private static func keep(_ domain: String) -> Bool {

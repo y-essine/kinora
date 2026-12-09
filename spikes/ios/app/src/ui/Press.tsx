@@ -1,7 +1,8 @@
 import * as Haptics from 'expo-haptics';
-import type { ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import { Pressable, type PressableProps, type StyleProp, type ViewStyle } from 'react-native';
 import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+import { registerPress, textOf } from '../dev/registry';
 import { ease, motion, PRESS_SCALE } from './tokens';
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
@@ -21,6 +22,19 @@ export function Press({
   haptic?: 'select' | 'light' | 'medium';
 }) {
   const s = useSharedValue(1);
+  // The dev bridge presses by text (`kdev press TEXT`): keep the latest label and handler reachable.
+  const latest = useRef({ children, onPress, label: rest.accessibilityLabel, disabled: rest.disabled });
+  latest.current = { children, onPress, label: rest.accessibilityLabel, disabled: rest.disabled };
+  useEffect(
+    () =>
+      registerPress({
+        label: () => latest.current.label ?? textOf(latest.current.children),
+        press: () => {
+          if (!latest.current.disabled) latest.current.onPress?.({} as never);
+        },
+      }),
+    [],
+  );
   const animated = useAnimatedStyle(() => ({ transform: [{ scale: s.value }] }));
   return (
     <AnimatedPressable

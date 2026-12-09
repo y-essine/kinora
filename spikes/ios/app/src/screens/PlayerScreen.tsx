@@ -1,20 +1,24 @@
 import { useRouter } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
-import Animated, { useAnimatedStyle, type SharedValue } from 'react-native-reanimated';
+import Animated, { useAnimatedStyle, useDerivedValue, type SharedValue } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Kinora from '../../modules/kinora';
 import type { Snapshot } from '../../modules/kinora';
 import { prefetchLyrics, useLyrics } from '../data/lyrics';
 import { Decks } from '../Decks';
 import { Icon } from '../Icon';
-import { Queue, SettingsBody } from '../Player';
+import { SettingsBody } from '../Player';
 import { useSnap } from '../state/dj';
 import { usePosition } from '../state/position';
-import { clock } from '../theme';
 import { Cover } from '../ui/Cover';
 import { LyricsLines, LyricsNote, LyricsPeek } from '../ui/Lyrics';
+import { Ambient } from '../ui/Ambient';
+import { PlayControls } from '../ui/PlayControls';
 import { Press } from '../ui/Press';
+import { Turntable } from '../ui/Turntable';
+import { UpNext } from '../ui/UpNext';
+import { WavyBar } from '../ui/WavyBar';
 import { ink, radius, space, type } from '../ui/tokens';
 import { useAnimatedPalette, type AnimatedPalette } from '../ui/usePalette';
 import { playing } from '../useDj';
@@ -37,9 +41,8 @@ export function PlayerScreen({ initial = 'player' }: { initial?: PlayerView }) {
   const track = snap?.current;
   const palette = useAnimatedPalette(track?.cover);
   const pos = usePosition(snap);
-  const bg = useAnimatedStyle(() => ({
-    backgroundColor: view === 'lyrics' ? palette.surface.value : view === 'decks' ? ink.bg : palette.background.value,
-  }));
+  const { height } = useWindowDimensions();
+  const bg = useAnimatedStyle(() => ({ backgroundColor: view === 'lyrics' ? palette.surface.value : ink.bg }));
   // The next song's lyrics, ready for when the mix hands over.
   useEffect(() => prefetchLyrics(snap?.incoming ?? snap?.queue[0]), [snap?.incoming?.id, snap?.queue[0]?.id]);
 
@@ -53,7 +56,7 @@ export function PlayerScreen({ initial = 'player' }: { initial?: PlayerView }) {
 
   return (
     <Animated.View style={[styles.root, bg]}>
-      {view === 'player' ? <View pointerEvents="none" style={styles.shade} /> : null}
+      {view === 'player' ? <Ambient cover={track.cover} height={height * 0.95} /> : null}
       <View style={[styles.header, { paddingTop: Math.max(insets.top - 34, 12) }]}>
         <Press onPress={() => router.back()} accessibilityLabel="Close the player" style={styles.headerButton}>
           <Icon name="chevron.down" size={20} />
@@ -92,14 +95,17 @@ function NowPlaying({
   palette: AnimatedPalette;
   onLyrics: () => void;
 }) {
-  const { width } = useWindowDimensions();
+  const { width, height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const track = snap.current!;
   const next = snap.incoming ?? snap.queue[0];
-  const side = Math.min(width - space.xl * 2, 420);
-  const muted = useAnimatedStyle(() => ({ color: palette.muted.value }));
+  // As wide as the column, at most 44 % of the screen's height: the buttons and the queue's top stay in view.
+  const deck = Math.min(width - space.xl * 2, height * 0.44, 420);
+  const duration = snap.duration ?? track.duration ?? 0;
+  const progress = useDerivedValue(() => (duration > 0 ? pos.value / duration : 0), [duration]);
   const surface = useAnimatedStyle(() => ({ backgroundColor: palette.surface.value }));
   const [dragging, setDragging] = useState(false);
+  const isPlaying = playing(snap);
 
   return (
     <ScrollView
@@ -107,50 +113,62 @@ function NowPlaying({
       showsVerticalScrollIndicator={false}
       contentContainerStyle={{ paddingHorizontal: space.xl, paddingBottom: insets.bottom + 40 }}
     >
-      <Cover url={track.cover} size={side} radius={radius.button} recyclingKey={track.id} style={styles.cover} />
+      <View style={styles.deck}>
+        <Turntable
+          size={deck}
+          cover={track.cover}
+          trackId={track.id}
+          playing={isPlaying}
+          progress={progress}
+          accent={palette.accent}
+          onPress={() => Kinora.send({ cmd: 'toggle' })}
+        />
+      </View>
 
       <View style={styles.names}>
-        <Text style={[type.title, { color: ink.text }]} numberOfLines={2}>
+        <Text style={[type.title, styles.centered, { color: ink.text, fontSize: 24 }]} numberOfLines={2}>
           {track.title}
         </Text>
-        <Animated.Text style={[type.bodyMedium, { fontSize: 16 }, muted]} numberOfLines={1}>
+        <Text style={[type.bodyMedium, styles.centered, { color: ink.dim, fontSize: 16 }]} numberOfLines={1}>
           {track.artist}
-        </Animated.Text>
+        </Text>
       </View>
 
-      <Seek snap={snap} pos={pos} muted={muted} />
-
-      <View style={styles.controls}>
-        <View style={styles.side} />
-        <Press onPress={() => Kinora.send({ cmd: 'previous' })} haptic="light" accessibilityLabel="Previous" disabled={!snap.can_go_back} style={[styles.skip, !snap.can_go_back && { opacity: 0.4 }]}>
-          <Icon name="backward.fill" size={30} />
-        </Press>
-        <Press onPress={() => Kinora.send({ cmd: 'toggle' })} haptic="medium" scale={0.94} accessibilityLabel={playing(snap) ? 'Pause' : 'Play'} style={styles.play}>
-          <Icon name={playing(snap) ? 'pause.fill' : 'play.fill'} size={30} tint="#111113" />
-        </Press>
-        <Press onPress={() => Kinora.send({ cmd: 'next' })} haptic="light" accessibilityLabel="Mix into the next song now" style={styles.skip}>
-          <Icon name="forward.fill" size={30} />
-        </Press>
-        <View style={styles.side} />
+      <View style={{ marginTop: space.l }}>
+        <WavyBar
+          pos={pos}
+          duration={duration}
+          playing={isPlaying}
+          accent={palette.accent}
+          onSeek={(seconds) => Kinora.send({ cmd: 'seek', seconds })}
+        />
       </View>
 
-      {next ? (
+      <View style={{ marginTop: space.m }}>
+        <PlayControls
+          playing={isPlaying}
+          accent={palette.accent}
+          canGoBack={snap.can_go_back}
+          onPrevious={() => Kinora.send({ cmd: 'previous' })}
+          onToggle={() => Kinora.send({ cmd: 'toggle' })}
+          onNext={() => Kinora.send({ cmd: 'next' })}
+        />
+      </View>
+
+      {snap.phase === 'mixing' && next ? (
         <View style={styles.next}>
           <Cover url={next.cover} size={40} recyclingKey={next.id} />
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text style={[type.label, { color: ink.text }]} numberOfLines={1}>
-              {snap.phase === 'mixing' ? 'Mixing into ' : 'Next: '}
-              {next.title}
+              Mixing into {next.title}
             </Text>
-            <Animated.Text style={[type.caption, muted]} numberOfLines={1}>
-              {snap.phase === 'mixing' ? `${Math.round(snap.mix * 100)}% through the mix` : mixLine(snap)}
-            </Animated.Text>
+            <Text style={[type.caption, { color: ink.dim }]} numberOfLines={1}>
+              {Math.round(snap.mix * 100)}% through · {mixLine(snap)}
+            </Text>
           </View>
-          {snap.phase === 'mixing' ? (
-            <View style={styles.mixTrack}>
-              <View style={[styles.mixFill, { width: `${Math.round(snap.mix * 100)}%` }]} />
-            </View>
-          ) : null}
+          <View style={styles.mixTrack}>
+            <View style={[styles.mixFill, { width: `${Math.round(snap.mix * 100)}%` }]} />
+          </View>
         </View>
       ) : null}
 
@@ -163,8 +181,7 @@ function NowPlaying({
 
       {snap.queue.length > 0 ? (
         <View style={styles.section}>
-          <Text style={[type.heading, styles.sectionTitle]}>Up next</Text>
-          <Queue queue={snap.queue} onDragging={setDragging} />
+          <UpNext queue={snap.queue} onDragging={setDragging} />
         </View>
       ) : null}
 
@@ -180,39 +197,6 @@ function mixLine(snap: Snapshot): string {
   const bars = snap.fade_bars > 0 ? `${snap.fade_bars}-bar ${snap.transition === 'auto' ? 'mix' : snap.transition}` : 'Cut';
   const bpm = snap.beat.bpm_out && snap.beat.bpm_in ? ` · ${Math.round(snap.beat.bpm_out)} → ${Math.round(snap.beat.bpm_in)} BPM` : '';
   return bars + bpm;
-}
-
-function Seek({ snap, pos, muted }: { snap: Snapshot; pos: SharedValue<number>; muted: object }) {
-  const duration = snap.duration ?? snap.current?.duration ?? 0;
-  const [width, setWidth] = useState(1);
-  const fill = useAnimatedStyle(() => ({ width: `${duration > 0 ? Math.min(100, (pos.value / duration) * 100) : 0}%` }));
-  const knob = useAnimatedStyle(() => ({
-    transform: [{ translateX: duration > 0 ? Math.min(1, pos.value / duration) * width - 6 : -6 }],
-  }));
-  return (
-    <View style={styles.seek}>
-      <Press
-        scale={1}
-        onLayout={(e) => setWidth(e.nativeEvent.layout.width)}
-        onPress={(e) => {
-          if (duration > 0) Kinora.send({ cmd: 'seek', seconds: (e.nativeEvent.locationX / width) * duration });
-        }}
-        style={styles.seekHit}
-        accessibilityLabel="Seek"
-      >
-        <View style={styles.seekTrack}>
-          <Animated.View style={[styles.seekFill, fill]} />
-        </View>
-        <Animated.View style={[styles.knob, knob]} />
-      </Press>
-      <View style={styles.times}>
-        <Animated.Text style={[type.caption, muted, styles.tabular]}>{clock(snap.position)}</Animated.Text>
-        <Animated.Text style={[type.caption, muted, styles.tabular]}>
-          {duration > 0 ? `-${clock(Math.max(0, duration - snap.position))}` : ''}
-        </Animated.Text>
-      </View>
-    </View>
-  );
 }
 
 function PeekLyrics({ snap, pos }: { snap: Snapshot; pos: SharedValue<number> }) {
@@ -281,8 +265,9 @@ const styles = StyleSheet.create({
   segments: { flex: 1, flexDirection: 'row', justifyContent: 'center', gap: 4 },
   segment: { height: 30, paddingHorizontal: 12, borderRadius: radius.pill, justifyContent: 'center' },
   segmentOn: { backgroundColor: ink.text },
-  cover: { alignSelf: 'center', marginTop: space.l, shadowColor: '#000', shadowOpacity: 0.45, shadowRadius: 24, shadowOffset: { width: 0, height: 16 } },
-  names: { marginTop: 28, gap: 4 },
+  deck: { alignItems: 'center', marginTop: space.m },
+  centered: { textAlign: 'center' },
+  names: { marginTop: space.xl, gap: 4, alignItems: 'center' },
   seek: { marginTop: space.l },
   seekHit: { height: 24, justifyContent: 'center' },
   seekTrack: { height: 4, borderRadius: 2, backgroundColor: 'rgba(255,255,255,0.25)', overflow: 'hidden' },

@@ -90,7 +90,11 @@ public final class KinoraModule: Module {
     OnCreate {
       KinoraModule.current = self
       self.startOnce()
-      DispatchQueue.main.async { self.setUpRemote() }
+      DispatchQueue.main.async {
+        self.setUpRemote()
+        // Kinora Dev keeps the screen on while it is open (the phone stays reachable for kdev shot/press).
+        if Bundle.main.bundleIdentifier?.hasSuffix(".dev") == true { UIApplication.shared.isIdleTimerDisabled = true }
+      }
       let center = NotificationCenter.default
       self.observers = [
         center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in
