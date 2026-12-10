@@ -8,6 +8,7 @@ import Animated, {
   useAnimatedStyle,
   useSharedValue,
   withTiming,
+  ReduceMotion,
   type SharedValue,
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -84,7 +85,9 @@ export function Story({
     cancelAnimation(progress);
     progress.value = from;
     if (hold) return;
-    progress.value = withTiming(1, { duration: (1 - from) * (slide.ms ?? SLIDE_MS), easing: Easing.linear }, (done) => {
+    // A clock, not decoration: with Reduce Motion on, Reanimated would finish it at once and the story
+    // would run straight to its last slide (it did, on an iPhone with Reduce Motion).
+    progress.value = withTiming(1, { duration: (1 - from) * (slide.ms ?? SLIDE_MS), easing: Easing.linear, reduceMotion: ReduceMotion.Never }, (done) => {
       if (done) scheduleOnRN(advance);
     });
   };

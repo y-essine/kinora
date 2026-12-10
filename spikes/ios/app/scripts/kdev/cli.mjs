@@ -204,6 +204,8 @@ async function openApp(b, { screen, params = {}, fixture = 'playing', live = fal
     isMobile: true,
     hasTouch: true,
     colorScheme: 'dark',
+    // KDEV_REDUCED_MOTION=1: as with Settings > Accessibility > Motion > Reduce Motion on the iPhone.
+    reducedMotion: process.env.KDEV_REDUCED_MOTION ? 'reduce' : 'no-preference',
     userAgent:
       'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1',
   });
