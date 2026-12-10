@@ -1,3 +1,22 @@
 #!/usr/bin/env bash
 # kinora-publish: sign and publish new JS for the installed Kinora iOS app (over the air). `scripts/kinora-publish --help`.
-exec node "$(dirname "$(readlink -f "$0")")/../app/scripts/ota/publish.mjs" "$@"
+#
+#   kinora-publish --everyone [--note …]   publish for every native build that asked for updates in the last
+#                                          30 days (yours, and ones built on other machines, like Mariem's),
+#                                          read from the server's ota_asks table through ~/vps/bin/kinora psql.
+set -euo pipefail
+PUBLISH="$(dirname "$(readlink -f "$0")")/../app/scripts/ota/publish.mjs"
+
+if [[ " $* " == *" --everyone "* ]]; then
+  args=()
+  for a in "$@"; do [[ $a == --everyone ]] || args+=("$a"); done
+  runtimes=$(echo "select distinct runtime from ota_asks where channel = 'main' and last_at > now() - interval '30 days';" \
+    | "$HOME/vps/bin/kinora" psql 2>/dev/null | grep -E '^ *[0-9a-f]{16} *$' | tr -d ' ')
+  [[ -n $runtimes ]] || { echo "no build asked for updates in 30 days (or ~/vps/bin/kinora psql failed)" >&2; exit 1; }
+  for r in $runtimes; do
+    echo "== native build $r"
+    node "$PUBLISH" --runtime "$r" "${args[@]}"
+  done
+  exit 0
+fi
+exec node "$PUBLISH" "$@"

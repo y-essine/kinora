@@ -53,6 +53,7 @@ no AI attribution. The backend has its own skill: `kinora-backend`.
 
 ## Updates over the air (JS only, release builds; README "Updates over the air")
 
+- `scripts/kinora-publish --everyone --note TEXT` publishes for every native build that asked in 30 days (yours and Mariem's, built on her laptop: runtime 1f56d3b4…); `bin/kinora seen` shows who runs what.
 - `scripts/kinora-publish [--note TEXT]` bundles this checkout's JS (export:embed + hermesc), signs the manifest
   (Ed25519, `~/.config/kinora/ota-key`: never print or commit it) and uploads it to kinora-server; `--list`,
   `--rollback [ID|builtin]`, `--runtime-id`, `--dry-run --out DIR`, `--base URL`.
