@@ -52,3 +52,15 @@ half is `KINORA_OTA_PUBKEY` (ConfigMap in `~/vps/k8s/kinora/kinora.yaml`). Publi
   then type `pause | play | seek 90 | track VIDEOID | quit`.
 - Follow and print drift: `node scripts/guest.mjs CODE --follow --as bob`.
 - `--base http://127.0.0.1:PORT` targets a local server. Tokens are cached in `~/.cache/kdev/guest-NAME.json`.
+
+## Social (docs/social.md) and a fake friend: scripts/social.mjs
+
+Profiles are private by default; follows of private profiles are requests; messages from non-followers
+are message requests; blocks hide both ways. Contract in `docs/social.md` (single source for app and server).
+
+- Fake friend that stays connected and prints socket events, commands on stdin:
+  `node scripts/social.mjs --as mira --auto-accept --echo "public on" "follow yessine"`
+  then `msg yessine hi`, `track yessine VIDEOID Title - Artist`, `now VIDEOID Title - Artist`, `like …`,
+  `playlist NAME VIDEOID…`, `requests`, `accept all`, `block NAME`… (`--exit` runs and leaves).
+- The account it creates is real on prod (shows in search/suggestions when public): use a name that
+  reads as a test account and delete it after (`delete from users where name = '…'` via bin/kinora psql).
