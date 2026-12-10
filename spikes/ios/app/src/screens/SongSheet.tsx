@@ -10,6 +10,7 @@ import { Icon } from '../Icon';
 import { trackItem } from '../play';
 import { useSnap } from '../state/dj';
 import { closePlayer } from '../state/sheet';
+import { sendSong } from '../state/socialActions';
 import { songAsk, type SongAsk } from '../state/songActions';
 import { Cover } from '../ui/Cover';
 import { Press } from '../ui/Press';
@@ -64,6 +65,7 @@ export function SongSheet() {
 
   const rows: { icon: SymbolViewProps['name']; label: string; run: () => void }[] = [
     { icon: 'text.badge.plus', label: 'Add to a playlist', run: () => router.replace(`/add?id=${encodeURIComponent(track.id)}`) },
+    { icon: 'paperplane', label: 'Send to a friend', run: () => sendSong(track, true) },
     {
       icon: 'dot.radiowaves.left.and.right',
       label: 'Start a mix from this song',

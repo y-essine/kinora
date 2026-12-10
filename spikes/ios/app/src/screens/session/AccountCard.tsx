@@ -14,6 +14,7 @@ const fade = FadeIn.duration(motion.base).easing(ease);
 const out = FadeOut.duration(motion.fast).easing(ease);
 
 const PERKS: { icon: SymbolViewProps['name']; title: string; body: string }[] = [
+  { icon: 'paperplane', title: 'Friends', body: 'See what they play and send each other songs.' },
   { icon: 'headphones', title: 'Listen together', body: 'The same mix, on everyone’s phone at once.' },
   { icon: 'person.3', title: 'Party', body: 'Friends add songs to one queue.' },
   { icon: 'appletvremote.gen4', title: 'Remote', body: 'Run Kinora from another device.' },
@@ -52,7 +53,7 @@ export function AccountCard({ initialMode = 'name', accent = ink.text }: { initi
       <Text style={[type.bodyMedium, styles.center, styles.body]}>
         {mode === 'name'
           ? 'Pick a name. That’s your Kinora account: no email, no password.'
-          : 'On a device that’s signed in, open Session and tap “Add a device”. Enter the code it shows.'}
+          : 'On a device that’s signed in, open Friends and tap “Add a device”. Enter the code it shows.'}
       </Text>
 
       <Animated.View key={mode} entering={fade} exiting={out} style={styles.form}>

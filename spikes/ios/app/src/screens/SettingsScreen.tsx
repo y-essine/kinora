@@ -25,6 +25,8 @@ import { clearPlays } from '../data/plays';
 import { openRecap, openWhatsNew } from '../recap/open';
 import { clearRecentSearches, useRecentSearches } from '../data/recents';
 import { EMPTY_HOME } from '../data/useHome';
+import { PublicRow, ShareRow } from './social/Privacy';
+import { useMe } from '../social/hooks';
 import { signInYouTube, signOutYouTube, useYouTubeSignedIn } from '../data/youtube';
 import { Icon } from '../Icon';
 import { useSnap } from '../state/dj';
@@ -100,6 +102,8 @@ export function SettingsScreen({ demo, startAt }: { demo?: boolean; startAt?: nu
           <KinoraGroup user={user} demo={demo} onPickName={() => router.dismissTo('/session')} />
         </Section>
 
+        {user ? <PrivacySection /> : null}
+
         <Section title="Your listening">
           <Group>
             <Row icon="sparkles" tint="#B98CFF" title="Kinora Wrapped" sub="Your top songs, artists and mixes" chevron onPress={() => openRecap()} />
@@ -134,6 +138,21 @@ export function SettingsScreen({ demo, startAt }: { demo?: boolean; startAt?: nu
         <View style={styles.backSpace} />
       </View>
     </View>
+  );
+}
+
+/** Who sees my music and what I play, and the accounts I blocked (the same switches as Edit profile). */
+function PrivacySection() {
+  const router = useRouter();
+  const me = useMe();
+  return (
+    <Section title="Privacy" note="A private profile can still be found by name. People ask to follow, and you decide.">
+      <Group>
+        <PublicRow me={me} />
+        <ShareRow me={me} />
+        <Row icon="hand.raised" title="Blocked accounts" chevron onPress={() => router.push('/blocked')} />
+      </Group>
+    </Section>
   );
 }
 
@@ -181,6 +200,7 @@ function YouTubeGroup() {
 
 /** Kinora's own account (a name): sessions with friends, and the same library on every device. */
 function KinoraGroup({ user, demo, onPickName }: { user: User | null; demo?: boolean; onPickName: () => void }) {
+  const router = useRouter();
   const [pairing, setPairing] = useState(!!demo);
 
   if (!user) {
@@ -199,7 +219,14 @@ function KinoraGroup({ user, demo, onPickName }: { user: User | null; demo?: boo
   const name = user.name ?? user.email ?? 'You';
   return (
     <Group>
-      <Row leading={<Avatar name={name} seed={user.id} size={30} />} title={name} sub="Kinora account" />
+      <Row
+        leading={<Avatar name={name} seed={user.id} size={30} />}
+        title={name}
+        sub="Kinora account · your profile"
+        label="Your profile"
+        chevron
+        onPress={user.name ? () => router.push({ pathname: '/user/[name]', params: { name: user.name! } }) : undefined}
+      />
       <View>
         <Row
           icon="iphone"
@@ -283,7 +310,7 @@ function PairCode({ demo }: { demo?: boolean }) {
             <Animated.View style={[styles.trackFill, bar]} />
           </View>
           <View style={styles.pairFoot}>
-            <Text style={[type.caption, { color: ink.dim, flex: 1 }]}>On the other device: Session, then “Use a code”.</Text>
+            <Text style={[type.caption, { color: ink.dim, flex: 1 }]}>On the other device: Friends, then “Use a code”.</Text>
             <Text style={[type.label, styles.clock]}>
               {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
             </Text>

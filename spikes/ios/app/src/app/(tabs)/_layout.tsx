@@ -26,7 +26,7 @@ export default function Tabs() {
         </NativeTabs.Trigger>
         <NativeTabs.Trigger name="session">
           <NativeTabs.Trigger.Icon sf={{ default: 'person.2', selected: 'person.2.fill' }} />
-          <NativeTabs.Trigger.Label>Session</NativeTabs.Trigger.Label>
+          <NativeTabs.Trigger.Label>Friends</NativeTabs.Trigger.Label>
         </NativeTabs.Trigger>
         <NativeTabs.Trigger name="search" role="search">
           <NativeTabs.Trigger.Icon sf="magnifyingglass" />

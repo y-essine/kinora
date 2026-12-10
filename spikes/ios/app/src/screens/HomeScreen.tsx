@@ -7,6 +7,7 @@ import { MY_MIX, useHome } from '../data/useHome';
 import { Icon } from '../Icon';
 import { showSong, isSong } from '../state/songActions';
 import { playItem } from '../play';
+import { useUnread } from '../social/hooks';
 import { Cover } from '../ui/Cover';
 import { GeneratedCover } from '../ui/GeneratedCover';
 import { Press } from '../ui/Press';
@@ -68,7 +69,10 @@ export const HomeScreen = memo(function HomeScreen({
         <Press onPress={() => router.push('/settings')} haptic="select" accessibilityLabel="Settings" hitSlop={6} style={styles.avatar}>
           <Icon name={signedIn ? 'person.fill' : 'person'} size={15} tint={ink.bg} />
         </Press>
-        <Text style={[type.display, styles.greeting]}>{greeting()}</Text>
+        <Text style={[type.display, styles.greeting]} numberOfLines={1}>
+          {greeting()}
+        </Text>
+        <Inbox />
         {onSettings ? (
           <Press onPress={onSettings} accessibilityLabel="Settings" style={styles.iconButton}>
             <Icon name="slider.horizontal.3" size={20} />
@@ -165,6 +169,19 @@ export const HomeScreen = memo(function HomeScreen({
     />
   );
 });
+
+/** The way to Messages, with a dot when something is unread or someone new wrote. */
+function Inbox() {
+  const router = useRouter();
+  const unread = useUnread();
+  const fresh = unread.messages + unread.requests > 0;
+  return (
+    <Press onPress={() => router.push('/messages')} haptic="select" accessibilityLabel={fresh ? 'Messages, unread' : 'Messages'} hitSlop={6} style={styles.inbox}>
+      <Icon name="paperplane" size={21} />
+      {fresh ? <View style={styles.inboxDot} /> : null}
+    </Press>
+  );
+}
 
 function Shelf({
   title,
@@ -265,6 +282,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   greeting: { flex: 1, color: ink.text },
+  inbox: { width: 40, height: 44, alignItems: 'flex-end', justifyContent: 'center' },
+  inboxDot: { position: 'absolute', top: 9, right: -5, width: 8, height: 8, borderRadius: 4, backgroundColor: ink.text },
   iconButton: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   signIn: {
     marginHorizontal: space.l,

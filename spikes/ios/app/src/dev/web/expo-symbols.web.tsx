@@ -133,6 +133,28 @@ const glyphs: Record<string, { w?: number; body: ReactElement }> = {
       </g>
     ),
   },
+  shuffle: { body: <path d="M3 7h3.5c5 0 6 10 11 10H21M3 17h3.5c1.6 0 2.8-1 3.8-2.4M21 7h-3.5c-1.6 0-2.8 1-3.8 2.4M18 4l3 3-3 3M18 14l3 3-3 3" {...LINE} strokeWidth="1.9" /> },
+  // Social
+  paperplane: { body: <path d="M21 3.5L10.5 14M21 3.5l-6.6 17-3.9-6.5L4 10.1z" {...LINE} strokeWidth="1.9" /> },
+  'paperplane.fill': { body: <path d="M21.6 2.9a.6.6 0 0 0-.8-.5L2.9 9.5a.6.6 0 0 0 0 1.1l6.9 3 3 6.9a.6.6 0 0 0 1.1 0zM10.6 13.4l6.1-6.1" {...FILL} /> },
+  'person.badge.plus': { body: <g {...LINE} strokeWidth="1.8"><circle cx="10" cy="8" r="4" /><path d="M2.5 20.5c0-4.2 3.3-7 7.5-7 1.4 0 2.7.3 3.8.9M19 14v6M16 17h6" /></g> },
+  'person.2': { body: <g {...LINE} strokeWidth="1.8"><circle cx="9" cy="8.5" r="3.5" /><path d="M2.5 19.5c0-3.6 2.9-6 6.5-6s6.5 2.4 6.5 6" /><circle cx="17" cy="9.5" r="2.7" /><path d="M17.5 14c2.5.2 4.2 2 4.2 4.8" /></g> },
+  'person.slash': { body: <g {...LINE} strokeWidth="1.8"><circle cx="12" cy="8" r="4" /><path d="M4 20.5c0-4.4 3.6-7 8-7s8 2.6 8 7M4 3l16 18" /></g> },
+  'lock.fill': { body: <g><rect x="5" y="10.5" width="14" height="10.5" rx="2.6" {...FILL} /><path d="M8 11V7.5a4 4 0 0 1 8 0V11" {...LINE} strokeWidth="2.2" /></g> },
+  globe: { body: <g {...LINE} strokeWidth="1.7"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3c2.8 3 2.8 15 0 18M12 3c-2.8 3-2.8 15 0 18" /></g> },
+  'music.note': { body: <g><path d="M10 17.5V5.2l9-2v11.3" {...LINE} strokeWidth="2" /><ellipse cx="7.3" cy="17.8" rx="3" ry="2.4" {...FILL} /><ellipse cx="16.3" cy="14.8" rx="3" ry="2.4" {...FILL} /></g> },
+  'arrow.up': { body: <path d="M12 20V4.5M5.5 11L12 4.5l6.5 6.5" {...LINE} strokeWidth="2.8" /> },
+  'text.append': { body: <g {...LINE} strokeWidth="2"><path d="M4 6.5h16M4 11.5h16M4 16.5h8M18 14.5v6M15 17.5h6" /></g> },
+  'text.line.first.and.arrowtriangle.forward': { body: <g><path d="M10 6.5h10M4 12h16M4 17.5h16" {...LINE} strokeWidth="2" /><path d="M3.5 3.8v5.4l4.3-2.7z" {...FILL} /></g> },
+  ellipsis: { body: <g {...FILL}><circle cx="5" cy="12" r="1.9" /><circle cx="12" cy="12" r="1.9" /><circle cx="19" cy="12" r="1.9" /></g> },
+  waveform: { body: <path d="M4 10v4M8 6.5v11M12 3.5v17M16 7.5v9M20 10v4" {...LINE} strokeWidth="2.2" /> },
+  tray: { body: <g {...LINE} strokeWidth="1.8"><path d="M3.5 13.5l2.6-7.6A2 2 0 0 1 8 4.5h8a2 2 0 0 1 1.9 1.4l2.6 7.6v4a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" /><path d="M3.5 13.5H8a1 1 0 0 1 1 1 3 3 0 0 0 6 0 1 1 0 0 1 1-1h4.5" /></g> },
+  'square.and.pencil': { body: <g {...LINE} strokeWidth="1.9"><path d="M11 5H6.5A2.5 2.5 0 0 0 4 7.5v10A2.5 2.5 0 0 0 6.5 20h10a2.5 2.5 0 0 0 2.5-2.5V13" /><path d="M9.5 14.5l.6-3L18.6 3a1.7 1.7 0 0 1 2.4 2.4l-8.5 8.5z" /></g> },
+  'hand.raised': { body: <path d="M8 11.5V6a1.4 1.4 0 0 1 2.8 0v5M10.8 10.5V4.4a1.4 1.4 0 0 1 2.8 0v6.1M13.6 10.5V5.6a1.4 1.4 0 0 1 2.8 0v6.9M16.4 12.5V8.5a1.4 1.4 0 0 1 2.8 0v6.5c0 3.6-2.6 6.5-6.4 6.5-3 0-4.6-1.3-6-3.6l-2.6-4.3a1.4 1.4 0 0 1 2.3-1.6L8 13.5" {...LINE} strokeWidth="1.7" /> },
+  'exclamationmark.circle.fill': { body: <g><circle cx="12" cy="12" r="10" {...FILL} /><path d="M12 7v6" stroke="#0B0B0D" strokeWidth="2.4" strokeLinecap="round" /><circle cx="12" cy="16.6" r="1.3" fill="#0B0B0D" /></g> },
+  'wifi.slash': { body: <g {...LINE} strokeWidth="1.9"><path d="M2.5 9.5a14 14 0 0 1 19 0M6 13a9 9 0 0 1 12 0M9.3 16.3a4.2 4.2 0 0 1 5.4 0M4 3l16 18" /><circle cx="12" cy="19.3" r="0.8" /></g> },
+  heart: { body: <path d="M12 20.5s-8-4.9-8-11a4.5 4.5 0 0 1 8-2.8 4.5 4.5 0 0 1 8 2.8c0 6.1-8 11-8 11z" {...LINE} strokeWidth="1.9" /> },
+  'dot.radiowaves.left.and.right': { body: <g {...LINE} strokeWidth="1.9"><circle cx="12" cy="12" r="1.6" /><path d="M8 8a5.6 5.6 0 0 0 0 8M16 8a5.6 5.6 0 0 1 0 8M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14" /></g> },
   'person.crop.circle': {
     body: (
       <g {...LINE} strokeWidth="1.8">

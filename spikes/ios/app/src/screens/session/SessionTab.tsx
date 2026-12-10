@@ -5,7 +5,10 @@ import Animated, { FadeIn, useAnimatedStyle } from 'react-native-reanimated';
 import { enterCode, leaveSession, resumeSession, startSession, useActiveSession } from '../../api/activeSession';
 import { pairCode, signOut, useAccount } from '../../api/client';
 import type { Mode } from '../../api/session';
+import { useRouter } from 'expo-router';
 import { useDevScreens } from '../../dev/devNav';
+import { useFriendsNow, useUnread } from '../../social/hooks';
+import { FriendsNowRow } from '../social/FriendsNow';
 import { Icon } from '../../Icon';
 import { useSnap } from '../../state/dj';
 import { shownTrack } from '../../state/handover';
@@ -36,7 +39,7 @@ const MODES: { mode: Mode; icon: SymbolViewProps['name']; title: string; body: s
 
 const fade = FadeIn.duration(motion.base).easing(ease);
 
-/** The Session tab: sign in to Kinora, start or join a session, then the live room. */
+/** The Friends tab: sign in to Kinora, what friends play, start or join a session, then the live room. */
 export function SessionTab() {
   const account = useAccount();
   const real = useActiveSession();
@@ -99,8 +102,9 @@ export function SessionTab() {
       <Glow cover={cover} />
       <View style={[styles.top, styles.topRow]}>
         <Text style={[type.display, { color: ink.text, flex: 1 }]} numberOfLines={1}>
-          {user && active ? MODE_NAME[active.session.mode] : 'Session'}
+          {user && active ? MODE_NAME[active.session.mode] : 'Friends'}
         </Text>
+        {user && !active ? <SocialButtons /> : null}
         {user && active ? (
           <Press
             haptic="light"
@@ -130,6 +134,8 @@ export function SessionTab() {
           </Animated.View>
         ) : (
           <Animated.View key="lobby" entering={fade}>
+            <FriendsSection />
+            <Text style={[type.heading, styles.section, { marginBottom: space.s }]}>Sessions</Text>
             {/* Joining needs no button: the sixth character joins. */}
             <Text style={[type.bodyMedium, styles.lead]}>Got a code from a friend? Enter it to join their session.</Text>
             <CodeField
@@ -185,6 +191,51 @@ export function SessionTab() {
   );
 }
 
+/** Top right of the tab: find people (a dot when someone asked to follow) and the inbox (a dot when unread). */
+function SocialButtons() {
+  const router = useRouter();
+  const unread = useUnread();
+  return (
+    <View style={styles.social}>
+      <Press onPress={() => router.push('/people')} haptic="select" accessibilityLabel="Find people" hitSlop={4} style={styles.socialButton}>
+        <Icon name="person.badge.plus" size={21} />
+        {unread.follow_requests > 0 ? <View style={styles.socialDot} /> : null}
+      </Press>
+      <Press onPress={() => router.push('/messages')} haptic="select" accessibilityLabel="Messages" hitSlop={4} style={styles.socialButton}>
+        <Icon name="paperplane" size={21} />
+        {unread.messages + unread.requests > 0 ? <View style={styles.socialDot} /> : null}
+      </Press>
+    </View>
+  );
+}
+
+/** What the people I follow play (tap a cover to play the same song), or the way to find some. */
+function FriendsSection() {
+  const router = useRouter();
+  const friends = useFriendsNow();
+  if (friends === null) return null;
+  if (friends.length === 0) {
+    return (
+      <Press onPress={() => router.push('/people')} haptic="select" scale={0.985} accessibilityLabel="Find people" style={styles.find}>
+        <View style={styles.findIcon}>
+          <Icon name="person.badge.plus" size={20} />
+        </View>
+        <View style={{ flex: 1 }}>
+          <Text style={[type.body, { color: ink.text }]}>Find people</Text>
+          <Text style={[type.caption, { color: ink.dim, marginTop: 2 }]}>Follow friends to see what they’re playing.</Text>
+        </View>
+        <Icon name="chevron.right" size={13} tint={ink.faint} />
+      </Press>
+    );
+  }
+  return (
+    <Animated.View entering={fade} style={styles.friends}>
+      <Text style={[type.heading, styles.friendsTitle]}>Listening</Text>
+      <FriendsNowRow friends={friends} />
+    </Animated.View>
+  );
+}
+
 /** A wash of the playing cover's colour behind the top of the screen, fading into the page. */
 function Glow({ cover }: { cover: string | null | undefined }) {
   const palette = useAnimatedPalette(cover);
@@ -204,6 +255,7 @@ const clock = (ms: number) => {
 
 /** Who is signed in, a code to sign in another device, and signing out. */
 function AccountRow({ id, name, demo }: { id: string; name: string; demo: Demo | null }) {
+  const router = useRouter();
   const [pair, setPair] = useState<{ code: string; until: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
@@ -227,10 +279,15 @@ function AccountRow({ id, name, demo }: { id: string; name: string; demo: Demo |
   return (
     <View style={styles.account}>
       <View style={styles.who}>
-        <Avatar name={name} seed={id} size={36} />
-        <Text style={[type.body, { color: ink.text, flex: 1 }]} numberOfLines={1}>
-          {name}
-        </Text>
+        <Press onPress={() => router.push({ pathname: '/user/[name]', params: { name } })} scale={0.98} accessibilityLabel="Your profile" style={styles.me}>
+          <Avatar name={name} seed={id} size={36} />
+          <View style={{ flexShrink: 1 }}>
+            <Text style={[type.body, { color: ink.text }]} numberOfLines={1}>
+              {name}
+            </Text>
+            <Text style={[type.caption, { color: ink.dim }]}>Your profile</Text>
+          </View>
+        </Press>
         {open ? null : (
           <Press haptic="light" onPress={show} style={styles.textButton}>
             <Text style={[type.label, { color: ink.text }]}>Add a device</Text>
@@ -243,7 +300,7 @@ function AccountRow({ id, name, demo }: { id: string; name: string; demo: Demo |
       {open ? (
         <Animated.View entering={fade} style={{ marginTop: space.m }}>
           <Text style={[type.bodyMedium, styles.pairHint]}>
-            On the other device, open Session, tap “Already have an account? Use a code” and enter:
+            On the other device, open Friends, tap “Already have an account? Use a code” and enter:
           </Text>
           <CodeCells value={pair.code} />
           <View style={styles.pairFoot}>
@@ -288,6 +345,15 @@ const styles = StyleSheet.create({
 
   account: { marginTop: space.xl, paddingTop: space.l, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: ink.line },
   who: { flexDirection: 'row', alignItems: 'center', gap: space.m },
+  me: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: space.m, minHeight: 44 },
+  social: { flexDirection: 'row', alignItems: 'center', gap: space.xs },
+  socialButton: { width: 40, height: 44, alignItems: 'flex-end', justifyContent: 'center' },
+  socialDot: { position: 'absolute', top: 9, right: -5, width: 8, height: 8, borderRadius: 4, backgroundColor: ink.text },
+  // The row of covers runs edge to edge: out of the body's side padding.
+  friends: { marginHorizontal: -space.l, marginBottom: space.m },
+  friendsTitle: { color: ink.text, paddingHorizontal: space.l, marginBottom: space.m, marginTop: space.xs },
+  find: { flexDirection: 'row', alignItems: 'center', gap: space.m, padding: space.m, borderRadius: radius.button, backgroundColor: ink.tile, marginBottom: space.m },
+  findIcon: { width: 40, height: 40, borderRadius: 20, backgroundColor: ink.tile, alignItems: 'center', justifyContent: 'center' },
   textButton: { height: 44, paddingLeft: space.m, justifyContent: 'center' },
   pairHint: { color: ink.dim, marginBottom: space.l, lineHeight: 21 },
   pairFoot: { flexDirection: 'row', alignItems: 'center', marginTop: space.xs },
