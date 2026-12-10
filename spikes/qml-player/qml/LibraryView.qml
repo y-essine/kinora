@@ -8,6 +8,8 @@ Item {
     id: view
 
     required property var dj
+    // The Kinora account's devices (Kinora Connect), for Home's "Continue from".
+    property var connect: null
     // On screen. Home is only asked for once it is.
     property bool active: true
 
@@ -225,6 +227,7 @@ Item {
             view: view
             library: library
             dj: view.dj
+            connect: view.connect
             opacity: view.searching ? 0 : 1
             visible: opacity > 0
             enabled: !view.searching

@@ -9,7 +9,11 @@ Item {
 
     required property var dj
     required property var library
+    // The Kinora account and its devices (Kinora Connect).
+    required property var connect
     property bool open: false
+    // Something is being typed in it: the keys are its own.
+    readonly property bool typing: kinora.typing
 
     // The four styles, as the engine names them.
     readonly property var styles: [
@@ -105,6 +109,16 @@ Item {
                 x: 24
                 width: parent.width - 48
                 spacing: 0
+
+                // ------------------------------------------ Kinora account
+                Heading { text: "Kinora account"; visible: kinora.visible }
+                KinoraAccount {
+                    id: kinora
+                    width: parent.width
+                    connect: panel.connect
+                    active: panel.open
+                }
+                Item { width: 1; height: kinora.visible ? 14 : 0 }
 
                 // ------------------------------------------------- account
                 Heading { text: "YouTube account" }

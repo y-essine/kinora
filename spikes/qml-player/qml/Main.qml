@@ -30,7 +30,10 @@ Window {
             return "error";
         return dj.hasTrack ? "player" : "loading";
     }
-    readonly property bool typing: library.typing
+    readonly property bool typing: library.typing || settings.typing
+    // Kinora Connect: another device of the account has the music, and this
+    // window shows and steers it.
+    readonly property bool remote: dj.remoteName.length > 0
     readonly property bool keys: view === "player"
     // The keys that only steer the music also work while browsing.
     readonly property bool musicKeys: (view === "player" || (view === "library" && dj.hasTrack)) && !typing
@@ -87,6 +90,13 @@ Window {
         onMixingChanged: if (mixing) root.incomingIsB = blend < 0.5
     }
 
+    // The Kinora account and its devices (Kinora Connect).
+    Kinora.ConnectController {
+        id: connect
+        onNotice: text => toast.say(text)
+        onHasOthersChanged: if (!hasOthers) devices.open = false
+    }
+
     ToneProbe { id: probeA; source: dj.coverA }
     ToneProbe { id: probeB; source: dj.coverB }
 
@@ -102,6 +112,7 @@ Window {
     Shortcut { sequence: "/"; enabled: !root.typing && dj.connected; onActivated: root.browse(true) }
     Shortcut { sequence: "Ctrl+K"; enabled: dj.connected; onActivated: root.browse(true) }
     Shortcut { sequence: "Ctrl+,"; onActivated: settings.open = !settings.open }
+    Shortcut { sequence: "Escape"; enabled: devices.open; onActivated: devices.open = false }
     // Escape leaves the player for the library; in the library, with music
     // on and nothing being typed, it goes back to the player.
     Shortcut {
@@ -118,7 +129,7 @@ Window {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: !root.typing && !root.decks && !settings.open && dj.connected && dj.phase !== "idle"
+        enabled: !root.typing && !root.decks && !settings.open && !devices.open && dj.connected && dj.phase !== "idle"
         onActivated: root.page = root.page === "library" ? "player" : "library"
     }
 
@@ -174,10 +185,20 @@ Window {
                 anchors { left: back.right; leftMargin: 14; verticalCenter: parent.verticalCenter }
                 spacing: 9
 
-                Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 8; height: 8; radius: 4; color: Theme.accent }
+                Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 8; height: 8; radius: 4; color: Theme.accent; visible: !root.remote }
+                LibraryIcon {
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: root.remote
+                    name: connect.remoteKind === "phone" ? "phone" : (connect.remoteKind === "tablet" ? "tablet" : "laptop")
+                    size: 16
+                    color: Theme.accent
+                }
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
-                    text: "DJ ON"
+                    width: Math.min(implicitWidth, bar.width - back.width - (root.remote ? 250 : 220))
+                    elide: Text.ElideRight
+                    // (Another device's music: said where it plays, in the accent.)
+                    text: root.remote ? "PLAYING ON " + dj.remoteName.toUpperCase() : "DJ ON"
                     color: Theme.accent
                     font.pixelSize: 11
                     font.weight: Font.Bold
@@ -186,6 +207,7 @@ Window {
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
                     width: Math.min(implicitWidth, bar.width - back.width - 220)
+                    visible: !root.remote || dj.phase === "paused"
                     elide: Text.ElideRight
                     text: dj.mixing ? "Mixing into " + (root.incomingIsB ? dj.titleB : dj.titleA)
                                     : (dj.phase === "paused" ? "Paused" : dj.seedLabel)
@@ -206,6 +228,7 @@ Window {
             }
 
             LibraryButton {
+                id: find
                 anchors { right: gear.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
                 icon: "search"
                 label: bar.width > 420 ? "Search" : ""
@@ -213,6 +236,18 @@ Window {
                 size: 36
                 iconSize: 18
                 onActivated: root.browse(true)
+            }
+
+            // The account's devices: only while another one is there.
+            LibraryButton {
+                anchors { right: find.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+                visible: connect.hasOthers
+                icon: "devices"
+                hint: root.remote ? "Playing on " + dj.remoteName : "Devices"
+                size: 36
+                iconSize: 19
+                lit: root.remote
+                onActivated: devices.open = !devices.open
             }
         }
 
@@ -240,7 +275,9 @@ Window {
                 dj: dj
                 tone: root.tone
                 compact: !root.wide
+                remote: root.remote
                 onDecksRequested: root.decks = true
+                onDevicesRequested: devices.open = true
             }
         }
 
@@ -270,6 +307,7 @@ Window {
         id: library
         anchors { fill: parent; bottomMargin: mini.shown ? mini.height : 0 }
         dj: dj
+        connect: connect
         onSettingsRequested: settings.open = true
         active: root.view === "library"
         opacity: root.view === "library" ? 1 : 0
@@ -286,10 +324,12 @@ Window {
 
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
         dj: dj
+        connect: connect
         opacity: shown ? 1 : 0
         visible: opacity > 0
         enabled: shown
         onOpened: root.page = "player"
+        onDevicesRequested: devices.open = !devices.open
 
         Behavior on opacity { NumberAnimation { duration: Theme.slow } }
     }
@@ -324,10 +364,26 @@ Window {
     }
 
     // ------------------------------------------------------------- settings
+    // -------------------------------------------------------------- devices
+    DevicesPanel {
+        id: devices
+        anchors.fill: parent
+        connect: connect
+        dj: dj
+        lift: mini.shown ? mini.height + 12 : 16
+    }
+
+    // One line from Kinora Connect ("<device> isn't answering").
+    LibraryNotice {
+        id: toast
+        anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: (mini.shown ? mini.height : 0) + 16 }
+    }
+
     SettingsPanel {
         id: settings
         anchors.fill: parent
         dj: dj
         library: library.controller
+        connect: connect
     }
 }

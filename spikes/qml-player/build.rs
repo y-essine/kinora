@@ -15,6 +15,8 @@ const QML: &[&str] = &[
     "LibraryIcon", "LibraryButton", "LibraryField", "LibraryChip", "LibraryNotice", "MiniPlayer",
     // Settings: the account and how mixes go.
     "SettingsPanel",
+    // Kinora Connect: the Kinora account, the account's devices, a song to go on with.
+    "KinoraAccount", "DevicesPanel", "ContinueRow",
 ];
 const SHADERS: &[&str] = &["ambient", "art", "shadow", "vinyl", "wave", "waveform"];
 
@@ -78,6 +80,7 @@ fn main() {
         .file("src/dj_bridge.rs")
         .file("src/library_bridge.rs")
         .file("src/decks_bridge.rs")
+        .file("src/connect_bridge.rs")
         .cpp_file("cpp/mpv_item.h")
         .cpp_file("cpp/mpv_item.cpp")
         .cpp_file("cpp/net_cache.cpp")

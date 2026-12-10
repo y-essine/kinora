@@ -13,9 +13,11 @@ Rectangle {
     property bool primary: false
     property bool solid: false
     property bool quiet: false
+    // Drawn in the accent: something is on (this device is a remote).
+    property bool lit: false
     signal activated()
 
-    readonly property color ink: primary ? Theme.accentInk : Theme.text
+    readonly property color ink: primary ? Theme.accentInk : (lit ? Theme.accent : Theme.text)
 
     implicitWidth: label.length > 0 ? row.implicitWidth + size * 0.75 : size
     implicitHeight: size

@@ -8,7 +8,10 @@ Column {
     required property var dj
     property color tone: Theme.accent
     property bool compact: false
+    // Another device's music is shown: how this computer mixes is not its business.
+    property bool remote: false
     signal decksRequested()
+    signal devicesRequested()
 
     spacing: compact ? 10 : 20
 
@@ -47,7 +50,7 @@ Column {
         id: options
         anchors.horizontalCenter: parent.horizontalCenter
         // One line when it fits; otherwise the groups wrap.
-        width: Math.min(volumeGroup.width + waysGroup.width + spacing, controls.width)
+        width: Math.min(volumeGroup.width + (controls.remote ? whereChip.width : waysGroup.width) + spacing, controls.width)
         spacing: controls.compact ? 12 : 22
 
         Row {
@@ -89,8 +92,43 @@ Column {
             }
         }
 
+        // Where the music is, while it is not here: opens the devices.
+        Rectangle {
+            id: whereChip
+            visible: controls.remote
+            height: 34
+            width: whereRow.width + 28
+            radius: 17
+            color: Theme.alpha(Theme.accent, whereArea.containsMouse ? 0.24 : 0.16)
+            Behavior on color { ColorAnimation { duration: Theme.fast } }
+
+            Row {
+                id: whereRow
+                anchors.centerIn: parent
+                spacing: 8
+                Glyph { anchors.verticalCenter: parent.verticalCenter; name: "devices"; size: 16; color: Theme.accent }
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.min(implicitWidth, controls.width - volumeGroup.width - 90)
+                    elide: Text.ElideRight
+                    text: "Playing on " + controls.dj.remoteName
+                    color: Theme.accent
+                    font.pixelSize: 13
+                    font.weight: Font.DemiBold
+                }
+            }
+            MouseArea {
+                id: whereArea
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: controls.devicesRequested()
+            }
+        }
+
         Row {
             id: waysGroup
+            visible: !controls.remote
             height: 34
             spacing: 8
 

@@ -470,6 +470,9 @@ pub enum Command {
     /// one that is queued already moves up. Followed by [`Command::Next`] it
     /// is "play this now", crossfading into it.
     PlayNextTrack(Track),
+    /// Nothing to do but tick now: something outside the engine has news
+    /// for the driver (Kinora Connect, see `crate::connect`).
+    Wake,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -720,6 +723,10 @@ pub struct Snapshot {
     /// Both decks, in their fixed order (A, B), while [`watch_decks`] is on;
     /// empty otherwise.
     pub decks: Vec<DeckView>,
+    /// This is not this device's music but another one's, by its name
+    /// (Kinora Connect: this device is its remote); the engine's own
+    /// snapshot never says so.
+    pub remote: Option<String>,
 }
 
 /// What the UI bridge drives: the real engine, or a simulated one for UI work.

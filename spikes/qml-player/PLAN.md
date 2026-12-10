@@ -25,6 +25,31 @@ key claims checked by hand. [checked] = verified in code or data; [likely] = rea
   - Library calls retry once with freshly read cookies on "not logged in".
 - **Not a bug:** echo beat vs live rate. A deck always eases home to rate 1 before it is the outgoing one.
 
+### 2026-12-10: Kinora account and Kinora Connect
+
+- **What:** the desktop app signs in to the Kinora account by pairing with the phone, and is a full Connect
+  device (kind `desktop`, app `kinora-desktop`): it reports what it plays, obeys the other devices, and is a
+  remote for them. Server contract: `spikes/backend/docs/connect.md` (branch `spike/ios`).
+- **How:** `src/connect/`. `ConnectDriver` wraps the engine as a `DjDriver`, so QML's `DjController` and MPRIS
+  are unchanged: while another device has the music, `snapshot()` is that device's song (position worked out
+  from the server's time stamp, no per-frame timer; the host ticks at 100 ms) and play/pause/seek/next/
+  previous/volume/queue go to it as commands. `auth.rs` keeps the tokens (`kinora-account.json`, 0600, in the
+  config dir) and refreshes them (one refresh at a time; a refused refresh signs out). `socket.rs` is the
+  socket (tokio, one worker thread, backoff 1 to 30 s, ping every 25 s). `connect_bridge.rs` is QML's
+  `ConnectController`.
+- **Screens:** Settings > Kinora account (`KinoraAccount.qml`), the devices panel (`DevicesPanel.qml`, button
+  in the player and the mini bar while another device is online), "Continue from <device>" on Home
+  (`ContinueRow.qml`), "PLAYING ON <DEVICE>" in the player and the mini bar.
+- **Knobs:** `KQ_CONNECT=off`, `KQ_KINORA_API=<url>`, `KQ_CONNECT_DEMO=remote|idle|<other>` (made-up devices
+  for `dev/shots.sh`). `KQ_LIB_DEMO` alone now gives the made-up library with the real engine.
+- **Tests:** 39 unit tests (`cargo test connect`: the driver on a fake engine, the socket and auth against an
+  in-process server). Live: `dev/connect.sh [BINARY]` pairs the real app (headless, silent, synthetic tracks)
+  with the backend's `device.mjs` on a throwaway account and checks 44 things both ways, MPRIS included; it
+  deletes the account at the end.
+- **Known gaps:** in remote mode the queue panel cannot reorder or remove (the protocol has no such command)
+  and the Decks view is empty; `stop` pauses (the engine has no unload); the name defaults to the hostname
+  when the system has no real name for the user.
+
 ### 2026-12-04: echo outs, dev log
 
 - **User report:** Auto, 8 bars. Some transitions were sudden, the outgoing song's last part much louder, and the

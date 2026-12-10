@@ -3711,6 +3711,7 @@ impl<D: Deck> DjDriver for DjEngine<D> {
                     session.play_next(track);
                 }
             }
+            Command::Wake => {}
         }
     }
 
@@ -3795,6 +3796,7 @@ impl<D: Deck> DjDriver for DjEngine<D> {
             } else {
                 Vec::new()
             },
+            remote: None,
         }
     }
 }

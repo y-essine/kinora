@@ -112,8 +112,10 @@ impl DjHost {
                     let snapshot = driver.snapshot();
                     let busy = !matches!(snapshot.phase, Phase::Idle | Phase::Paused | Phase::Error);
                     let mixing = snapshot.phase == Phase::Mixing;
+                    // (Another device's music, shown here: its clock needs no finer step.)
+                    let remote = snapshot.remote.is_some();
                     if now >= due {
-                        due = now + if busy { TICK } else { IDLE_TICK };
+                        due = now + if busy && !remote { TICK } else { IDLE_TICK };
                     }
                     let (structure, progress, settings) = {
                         let mut latest = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -122,7 +124,8 @@ impl DjHost {
                         let progress = position != latest.position || mix != latest.mix || beat != latest.beat;
                         (differs_besides_progress(&mut old, &latest), progress, Settings::of(&latest))
                     };
-                    if settings != kept {
+                    // (What another device plays at is not this one's to keep.)
+                    if settings != kept && !remote {
                         kept = settings;
                         if let Some(saver) = SETTINGS.get() {
                             saver.offer(settings);
@@ -251,6 +254,9 @@ pub mod qobject {
         #[qproperty(f64, beat_error_ms)]
         #[qproperty(QString, queue_json)]
         #[qproperty(i32, queue_count)]
+        /// The device whose music this is, when it is not this one's
+        /// (Kinora Connect: the buttons then steer that device); "" otherwise.
+        #[qproperty(QString, remote_name)]
         type DjController = super::DjControllerRust;
 
         /// Starts from a pasted link or id (a video or a playlist). Answers
@@ -398,6 +404,7 @@ pub struct DjControllerRust {
     beat_error_ms: f64,
     queue_json: QString,
     queue_count: i32,
+    remote_name: QString,
 
     sides: [Side; 2],
     /// Which side holds the track that plays.
@@ -552,6 +559,9 @@ impl qobject::DjController {
         }
         self.as_mut().set_can_go_back(snapshot.can_go_back);
         self.as_mut().set_error(qs(snapshot.error.as_deref().unwrap_or("")));
+        if self.remote_name.to_string() != snapshot.remote.as_deref().unwrap_or("") {
+            self.as_mut().set_remote_name(qs(snapshot.remote.as_deref().unwrap_or("")));
+        }
 
         self.as_mut().show_progress(snapshot.position, snapshot.mix, snapshot.incoming.is_some());
         self.as_mut().show_beat(snapshot.beat);
@@ -1164,6 +1174,7 @@ impl DjDriver for DemoDriver {
                     self.queue.insert(0, index);
                 }
             }
+            Command::Wake => {}
         }
     }
 

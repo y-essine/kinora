@@ -494,10 +494,12 @@ fn cache_dir() -> PathBuf {
 
 impl Library {
     /// The library for this run: made up when `KQ_DJ_DEMO` is set (then
-    /// `KQ_LIB_DEMO` picks its mood, see [`DemoBackend`]), YouTube otherwise.
+    /// `KQ_LIB_DEMO` picks its mood, see [`DemoBackend`]) or when
+    /// `KQ_LIB_DEMO` alone is (the real engine on local tracks, and not a
+    /// word to YouTube: `dev/connect.sh`), YouTube otherwise.
     pub fn from_env() -> Self {
         let cache = cache_dir();
-        if std::env::var_os("KQ_DJ_DEMO").is_some() {
+        if std::env::var_os("KQ_DJ_DEMO").is_some() || std::env::var_os("KQ_LIB_DEMO").is_some() {
             let mood = std::env::var("KQ_LIB_DEMO").unwrap_or_default();
             return Self {
                 backend: Arc::new(DemoBackend::new(&mood, crate::dj_bridge::demo_catalogue())),

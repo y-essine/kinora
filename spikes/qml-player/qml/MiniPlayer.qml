@@ -6,7 +6,12 @@ Item {
     id: bar
 
     required property var dj
+    required property var connect
     signal opened()
+    signal devicesRequested()
+
+    // Another device of the account has the music (Kinora Connect).
+    readonly property bool remote: dj.remoteName.length > 0
 
     readonly property bool narrow: width < 560
     readonly property bool starting: !dj.hasTrack && dj.phase !== "error"
@@ -87,8 +92,9 @@ Item {
             width: parent.width
             text: bar.failed ? bar.dj.error
                 : (bar.starting ? bar.dj.seedLabel
-                : (bar.dj.mixing ? "Mixing in the next one · " + bar.dj.artist : bar.dj.artist))
-            color: bar.dj.mixing && !bar.failed && !bar.starting ? Theme.accent : Theme.textDim
+                : (bar.remote ? "Playing on " + bar.dj.remoteName + " · " + bar.dj.artist
+                : (bar.dj.mixing ? "Mixing in the next one · " + bar.dj.artist : bar.dj.artist)))
+            color: (bar.dj.mixing || bar.remote) && !bar.failed && !bar.starting ? Theme.accent : Theme.textDim
             elide: Text.ElideRight
             font.pixelSize: 13
         }
@@ -136,6 +142,17 @@ Item {
             quiet: true
             enabled: bar.dj.hasTrack
             onActivated: bar.dj.next()
+        }
+        LibraryButton {
+            anchors.verticalCenter: parent.verticalCenter
+            visible: bar.connect.hasOthers
+            icon: "devices"
+            hint: bar.remote ? "Playing on " + bar.dj.remoteName : "Devices"
+            size: 36
+            iconSize: 19
+            quiet: true
+            lit: bar.remote
+            onActivated: bar.devicesRequested()
         }
         LibraryButton {
             anchors.verticalCenter: parent.verticalCenter

@@ -10,6 +10,10 @@ mod analysis;
 mod audio_cache;
 mod bridge;
 #[allow(dead_code)]
+mod connect;
+#[allow(dead_code)]
+mod connect_bridge;
+#[allow(dead_code)]
 mod decks_bridge;
 mod devlog;
 #[allow(dead_code)]
@@ -144,7 +148,10 @@ fn install_dj() -> Option<MediaSession> {
             }
         },
     };
-    let host = dj_bridge::DjHost::spawn(driver);
+    // Kinora Connect in front of it: the account's other devices see this
+    // one, steer it, and are shown and steered from here when they play.
+    let host = dj_bridge::DjHost::spawn(connect::wrap(driver));
+    connect::woken_by(host.commands.clone());
     if let Ok(text) = std::env::var("KQ_DJ_SEED")
         && let Some(seed) = dj_bridge::seed_from_text(&text)
     {

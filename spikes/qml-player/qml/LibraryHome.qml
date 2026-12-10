@@ -9,6 +9,7 @@ Item {
     required property var view
     required property var library
     required property var dj
+    property var connect: null
 
     readonly property bool bare: !library.signedIn
     readonly property string phase: library.homeState
@@ -174,6 +175,13 @@ Item {
                 x: -home.view.gutter
                 width: home.width
                 spacing: 0
+
+                // ---- A song another of the account's devices had (Kinora Connect) ----
+                ContinueRow {
+                    x: home.view.gutter
+                    width: parent.width - home.view.gutter * 2
+                    connect: home.connect
+                }
 
                 // ---- The way in, without an account ----
                 // On a tall window it sits a little down, not against the top.
