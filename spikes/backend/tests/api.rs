@@ -33,7 +33,7 @@ async fn server() -> Server {
         log_codes: false,
         ota_pubkey: Some(ota_key().verifying_key().to_bytes()),
     };
-    let state = AppState { db, cfg: Arc::new(cfg), mailer: Arc::new(mail.clone()), hub: Arc::new(Hub::default()) };
+    let state = AppState { db, cfg: Arc::new(cfg), mailer: Arc::new(mail.clone()), hub: Arc::new(Hub::default()), live: Default::default() };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });

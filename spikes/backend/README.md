@@ -9,6 +9,7 @@ sessions (remote control, party, listen together). One Rust binary (axum + tokio
 - Deployed at https://kinora-api.yessine.xyz (k3s on the VPS: `~/vps/k8s/kinora`, `~/vps/bin/kinora deploy|codes|logs|check`).
   `deploy/` also has a standalone compose file with Postgres and Caddy (TLS) for any other server.
 - `scripts/guest.mjs CODE [--chatty]` / `--create party`: a pretend second phone, to try sessions with one real phone.
+- `scripts/social.mjs --as NAME`: a pretend friend (follows, messages, what they play), to try the social side with one real phone.
 
 ## Accounts
 
@@ -71,6 +72,16 @@ can't be published again by someone who copied it; a rollback is a new update th
 | `GET /v1/app/updates?channel=&runtime=&full=` | The last 50, newest first; `full=true` adds the manifests. |
 | `POST /v1/app/updates {manifest, signature}` | Stores a signed manifest; `{id, new, complete, missing: [sha256]}`. 403 on a wrong signature, 409 when the id is taken by another manifest. |
 | `PUT /v1/app/blobs/{sha256} <gzip>` | A missing file (up to 48 MB gzipped). 404 unless a manifest names it, 400 unless it hashes to it. The update is offered once none is missing. |
+
+## Social
+
+Profiles (private by default), follow requests, blocks and reports, suggestions, what friends play, and
+conversations with message requests, pushed live over one socket per user: `src/social.rs`,
+`src/messages.rs`, `src/live.rs`, tables in `migrations/0006_social.sql`. The routes, the types and the
+privacy rules are in [docs/social.md](docs/social.md), the contract the app is built against;
+`tests/social.rs` proves the rules. A profile's likes and playlists are read from the library documents
+above (`like`, `playlist`), so the app uploads nothing more. The socket's devices and the rate limits
+live in this process (one replica).
 
 ## Sessions
 

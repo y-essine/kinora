@@ -277,6 +277,10 @@ pub fn valid_name(raw: &str) -> ApiResult<String> {
     if !(2..=24).contains(&n) || !name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.') {
         return Err(ApiError::BadRequest("a name is 2 to 24 letters, digits, _ or ."));
     }
+    // These would hide behind /v1/users/search and /v1/users/suggested.
+    if ["search", "suggested"].contains(&name.to_lowercase().as_str()) {
+        return Err(ApiError::BadRequest("that name is reserved"));
+    }
     Ok(name.to_string())
 }
 

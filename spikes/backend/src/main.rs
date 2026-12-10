@@ -19,6 +19,7 @@ async fn main() {
         db,
         mailer: Arc::new(LogMailer { show: cfg.log_codes }),
         hub: Arc::new(Hub::default()),
+        live: Default::default(),
         cfg: Arc::new(cfg.clone()),
     };
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.expect("bind");

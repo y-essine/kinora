@@ -1,14 +1,17 @@
 //! Kinora's backend: accounts (email codes), library sync, the shared analysis cache and live
-//! sessions, over one Postgres. See README.md for the API.
+//! sessions, and the social layer (profiles, follows, messages: docs/social.md), over one Postgres. See README.md for the API.
 
 pub mod analysis;
 pub mod auth;
 pub mod config;
 pub mod error;
 pub mod library;
+pub mod live;
 pub mod mail;
+pub mod messages;
 pub mod ota;
 pub mod sessions;
+pub mod social;
 pub mod timing;
 
 use std::sync::Arc;
@@ -26,6 +29,8 @@ pub struct AppState {
     pub cfg: Arc<Config>,
     pub mailer: Arc<dyn mail::Mailer>,
     pub hub: Arc<sessions::Hub>,
+    /// The per-user sockets of the social layer, and its rate limits.
+    pub live: Arc<live::Live>,
 }
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -37,6 +42,9 @@ pub fn app(state: AppState) -> Router {
         .merge(library::routes())
         .merge(analysis::routes())
         .merge(sessions::routes())
+        .merge(social::routes())
+        .merge(messages::routes())
+        .merge(live::routes())
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
         // After the limit above: app updates upload files larger than that (their own limits, see ota.rs).
         .merge(ota::routes())
