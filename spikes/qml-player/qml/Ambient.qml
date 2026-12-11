@@ -35,7 +35,7 @@ Item {
         readonly property size cellsB: Qt.size(Math.max(1, b.implicitWidth), Math.max(1, b.implicitHeight))
         readonly property color tintA: ambient.toneA
         readonly property color tintB: ambient.toneB
-        readonly property color base: Theme.bg
+        readonly property color base: Theme.stageBg
         readonly property real glass: Theme.windowAlpha
 
         anchors.fill: parent

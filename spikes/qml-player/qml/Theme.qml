@@ -10,14 +10,56 @@ QtObject {
     readonly property var windowLooks: [
         { label: "Solid", alpha: 1.0, about: "An opaque window." },
         { label: "Glass", alpha: 0.8, about: "The desktop shows through, blurred, at the edges. The cover's light stays strong behind the record." },
-        { label: "Clear", alpha: 0.55, about: "Mostly see-through, like a terminal. Best over a dark wallpaper." }
+        { label: "Clear", alpha: 0.6, about: "Mostly see-through. Best over a dark wallpaper." },
+        { label: "Terminal", alpha: -1, about: "Your terminal's colour and see-through (ii's App opacity), following the wallpaper." }
     ]
-    readonly property real windowAlpha: saved.windowAlpha
+    // What Settings saved: an opacity, or -1 for "like the terminal".
+    readonly property real windowLook: saved.windowAlpha
+    readonly property bool likeTerminal: windowLook < 0
+    readonly property real windowAlpha: likeTerminal ? terminalAlpha : windowLook
     function setWindowAlpha(value) {
         saved.windowAlpha = value;
     }
+    // The page's own colour: Kinora's, or the terminal's.
+    readonly property color stageBg: likeTerminal ? terminalBg : bg
     // The background colour at the chosen opacity.
-    readonly property color bgGlass: Qt.rgba(bg.r, bg.g, bg.b, windowAlpha)
+    readonly property color bgGlass: Qt.rgba(stageBg.r, stageBg.g, stageBg.b, windowAlpha)
+
+    // The terminal's look, from end-4 illogical-impulse: the wallpaper's generated colours and the
+    // "App opacity" slider. Read every few seconds while used, so a new wallpaper shows here too.
+    property color terminalBg: bg
+    property real terminalAlpha: 0.51
+    readonly property string home: StandardPaths.writableLocation(StandardPaths.HomeLocation).toString()
+    function readJson(url, use) {
+        const x = new XMLHttpRequest();
+        x.onreadystatechange = () => {
+            if (x.readyState !== XMLHttpRequest.DONE || !x.responseText)
+                return;
+            try {
+                use(JSON.parse(x.responseText));
+            } catch (e) {}
+        };
+        x.open("GET", url);
+        x.send();
+    }
+    function readTerminal() {
+        readJson(home + "/.local/state/quickshell/user/generated/colors.json", c => {
+            if (/^#[0-9a-fA-F]{6}$/.test(c.background || ""))
+                terminalBg = c.background;
+        });
+        readJson(home + "/.config/illogical-impulse/config.json", c => {
+            const a = ((c.appearance || {}).appOpacity || {}).terminal;
+            if (typeof a === "number" && a >= 0.2 && a <= 1)
+                terminalAlpha = a;
+        });
+    }
+    property Timer terminalWatch: Timer {
+        interval: 4000
+        repeat: true
+        triggeredOnStart: true
+        running: likeTerminal
+        onTriggered: readTerminal()
+    }
     property Settings saved: Settings {
         location: StandardPaths.writableLocation(StandardPaths.GenericConfigLocation) + "/kinora-qml/window.ini"
         category: "window"

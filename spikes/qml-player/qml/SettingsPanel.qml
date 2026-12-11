@@ -38,7 +38,7 @@ Item {
     readonly property int lookIndex: {
         let best = 0;
         for (let i = 1; i < Theme.windowLooks.length; i++)
-            if (Math.abs(Theme.windowLooks[i].alpha - Theme.windowAlpha) < Math.abs(Theme.windowLooks[best].alpha - Theme.windowAlpha))
+            if (Math.abs(Theme.windowLooks[i].alpha - Theme.windowLook) < Math.abs(Theme.windowLooks[best].alpha - Theme.windowLook))
                 best = i;
         return best;
     }

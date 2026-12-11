@@ -188,6 +188,12 @@ fn main() {
     };
 
     timing::app("engine_ready");
+    // Settings > Window > Terminal reads the desktop's terminal colour and opacity (Theme.qml) with a
+    // file:// XMLHttpRequest, which Qt refuses unless this is set. Set before any thread reads the env.
+    if std::env::var_os("QML_XHR_ALLOW_FILE_READ").is_none() {
+        // SAFETY: still single-threaded for Qt; nothing else reads or writes this variable.
+        unsafe { std::env::set_var("QML_XHR_ALLOW_FILE_READ", "1") };
+    }
     let mut app = QGuiApplication::new();
     timing::app("qt_app");
     let mut engine = QQmlApplicationEngine::new();

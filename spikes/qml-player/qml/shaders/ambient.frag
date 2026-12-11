@@ -80,6 +80,6 @@ void main()
     lit += (hash(p) - 0.5) / 160.0;
 
     // A see-through window: the desktop shows at the edges, the light behind the record stays.
-    float alpha = glass + (1.0 - glass) * clamp(glow * 0.85 * strength, 0.0, 1.0);
+    float alpha = glass + (1.0 - glass) * clamp(glow * 0.5 * strength, 0.0, 1.0);
     fragColor = vec4(lit * alpha, alpha) * qt_Opacity;
 }
