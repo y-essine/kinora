@@ -34,6 +34,15 @@ Item {
         { key: "all", label: "All", about: "Mixes, and every step of every track: fetching, decoding, analysis, with timings." }
     ]
 
+    // The window look closest to the saved opacity.
+    readonly property int lookIndex: {
+        let best = 0;
+        for (let i = 1; i < Theme.windowLooks.length; i++)
+            if (Math.abs(Theme.windowLooks[i].alpha - Theme.windowAlpha) < Math.abs(Theme.windowLooks[best].alpha - Theme.windowAlpha))
+                best = i;
+        return best;
+    }
+
     function close() {
         open = false;
     }
@@ -294,6 +303,25 @@ Item {
                             }
                         }
                     }
+                }
+
+                // -------------------------------------------------- window
+                Item { width: 1; height: 14 }
+                Heading { text: "Window" }
+                Segmented {
+                    width: parent.width
+                    options: Theme.windowLooks.map(l => l.label)
+                    current: panel.lookIndex
+                    onPicked: index => Theme.setWindowAlpha(Theme.windowLooks[index].alpha)
+                }
+                Text {
+                    width: parent.width
+                    topPadding: 8
+                    wrapMode: Text.WordWrap
+                    text: Theme.windowLooks[panel.lookIndex].about
+                    color: Theme.textFaint
+                    font.pixelSize: 12
+                    lineHeight: 1.15
                 }
 
                 // -------------------------------------------------- mixing

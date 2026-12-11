@@ -60,7 +60,7 @@ Rectangle {
         refresh();
     }
 
-    color: Theme.bg
+    color: Theme.bgGlass
     onActiveChanged: {
         decks.setActive(active);
         if (active)

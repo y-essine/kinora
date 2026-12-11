@@ -21,6 +21,7 @@ layout(std140, binding = 0) uniform buf {
     vec4 tintA;
     vec4 tintB;
     vec4 base;
+    float glass;     // the window's opacity away from the light (1: solid)
 };
 
 layout(binding = 1) uniform sampler2D sourceA;
@@ -78,5 +79,7 @@ void main()
     lit *= 1.0 - 0.35 * smoothstep(0.3, 0.85, length(c));
     lit += (hash(p) - 0.5) / 160.0;
 
-    fragColor = vec4(lit, 1.0) * qt_Opacity;
+    // A see-through window: the desktop shows at the edges, the light behind the record stays.
+    float alpha = glass + (1.0 - glass) * clamp(glow * 0.85 * strength, 0.0, 1.0);
+    fragColor = vec4(lit * alpha, alpha) * qt_Opacity;
 }

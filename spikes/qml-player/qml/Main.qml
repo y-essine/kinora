@@ -79,7 +79,7 @@ Window {
     minimumWidth: 400
     minimumHeight: 560
     visible: true
-    color: Theme.bg
+    color: Theme.bgGlass
     title: dj.hasTrack ? dj.title + " · " + dj.artist + " – Kinora" : "Kinora DJ"
 
     Kinora.WindowExposure { id: exposure; window: root }

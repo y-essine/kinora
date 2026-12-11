@@ -1,9 +1,28 @@
 pragma Singleton
 import QtQuick
+import QtCore
 
 // Kinora's tokens (docs/design.md): one dark stage, one warm light.
 QtObject {
     readonly property color bg: "#0b0c0f"
+    // How much of the window's own background shows (Settings > Window): 1 is solid, lower lets the
+    // desktop through, blurred by the compositor (Hyprland), like the terminal.
+    readonly property var windowLooks: [
+        { label: "Solid", alpha: 1.0, about: "An opaque window." },
+        { label: "Glass", alpha: 0.8, about: "The desktop shows through, blurred, at the edges. The cover's light stays strong behind the record." },
+        { label: "Clear", alpha: 0.55, about: "Mostly see-through, like a terminal. Best over a dark wallpaper." }
+    ]
+    readonly property real windowAlpha: saved.windowAlpha
+    function setWindowAlpha(value) {
+        saved.windowAlpha = value;
+    }
+    // The background colour at the chosen opacity.
+    readonly property color bgGlass: Qt.rgba(bg.r, bg.g, bg.b, windowAlpha)
+    property Settings saved: Settings {
+        location: StandardPaths.writableLocation(StandardPaths.GenericConfigLocation) + "/kinora-qml/window.ini"
+        category: "window"
+        property real windowAlpha: 0.8
+    }
     readonly property color surface1: "#121419"
     readonly property color surface2: "#1a1d24"
     readonly property color surface3: "#252a33"
