@@ -114,6 +114,10 @@ Window {
         connect: connect
         onSaid: text => { if (root.view !== "library") toast.say(text); }
     }
+    Chats {
+        id: chats
+        social: social
+    }
     // What plays here is told to the friends who may see it: on a new song,
     // on play and pause, and again now and then (the server forgets after 15 minutes).
     readonly property string nowKey: remote || heard.id.length === 0 || dj.phase === "idle" ? "" : heard.id + (dj.phase === "paused" ? "-" : "+")
@@ -362,6 +366,7 @@ Window {
         mine: mine
         ask: ask
         social: social
+        chats: chats
         heard: root.heard
         onSettingsRequested: settings.open = true
         active: root.view === "library"

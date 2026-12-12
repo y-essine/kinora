@@ -64,6 +64,14 @@ Ported in four steps, one commit each. Server contracts (branch `spike/ios`): `s
   - Tests: `social_calls_go_out_as_the_account_with_one_refresh_between_them`,
     `what_the_socket_says_about_people_reaches_the_screen`, `only_what_is_about_people_is_handed_on`
     (`connect/socket.rs`), `social_bridge::tests`.
+- **3. Messages and sending songs.**
+  - `qml/Chats.qml` keeps the inbox and the requests (kept in step by the socket's `message` and `read`), and
+    sends. Screens: the rail's "Messages" (badge: unread messages + message requests), `MessagesView.qml`
+    (conversations, Requests, New message) with `ChatPane.qml` beside it (bubbles, a sent song as a card that
+    plays it, "Seen", older messages on scrolling up, a failed message is tried again with a click, Accept or
+    Delete for a request, View profile and Delete conversation). "Send to a friend" in every song's menu
+    opens `SendSheet.qml` (the people already written to, then the ones followed, or a search). The note
+    button in the message field sends what plays. A message that comes in elsewhere is said in a line.
 
 ### 2026-12-10: Kinora account and Kinora Connect
 

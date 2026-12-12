@@ -20,6 +20,7 @@ const QML: &[&str] = &[
     // The sections beside Home, and the listener's own library: likes and playlists.
     "Mine", "SideRail", "MyMusic", "SongRow", "SongMenu", "Sheet", "Switch",
     "Social", "Avatar", "PersonRow", "FollowButton", "ActionMenu", "FriendsView", "ProfilePane", "PeoplePane", "FriendPlaylist", "ProfileEdit",
+    "Chats", "MessagesView", "ChatPane", "SendSheet",
 ];
 const SHADERS: &[&str] = &["ambient", "art", "shadow", "vinyl", "wave", "waveform"];
 
