@@ -15,19 +15,33 @@
 //! On a metered connection nothing is fetched at all: [`AudioCache::fetch`]
 //! refuses, and the caller streams what is played.
 //!
+//! # Pinned songs (the liked songs that play offline)
+//!
+//! A song can be *pinned* ([`AudioCache::set_pinned`]): its file is never
+//! dropped by the size limit and does not count towards it, and when it is
+//! not on disk it is fetched in the background ([`AudioCache::start_downloads`]):
+//! one song at a time, in the order of the pins, behind everything that is
+//! played or coming up ([`Priority::Background`]), and only on a connection
+//! that does not count its data unless [`AudioCache::set_pinned_on_metered`]
+//! says otherwise. The pins are kept in `.pinned.json` in the folder, so they
+//! hold from the first moment of the next run. Unpinning only hands the file
+//! back to the size limit; [`AudioCache::remove_pinned`] deletes the files.
+//!
 //! Links and headers are only used here, never logged or put in an error.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 /// The size of one range request.
 pub const CHUNK: u64 = 1 << 20;
@@ -35,6 +49,10 @@ pub const CHUNK: u64 = 1 << 20;
 const STREAMS_NOW: usize = 6;
 /// ...and for one that is only coming up.
 const STREAMS_LATER: usize = 2;
+/// ...and for a pinned song fetched in the background.
+const STREAMS_BACKGROUND: usize = 2;
+/// The pins, kept in the folder. (The leading dot keeps it from being read as a song.)
+const PINNED_FILE: &str = ".pinned.json";
 /// A piece is tried this many times before the download gives up.
 const TRIES: u32 = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
@@ -52,6 +70,38 @@ pub enum Priority {
     /// Coming up: two streams, and none while something is heard that is
     /// not whole yet.
     Later,
+    /// A pinned song, for some day: two streams, and none while anything
+    /// heard or coming up is being fetched. Not stopped by
+    /// [`AudioCache::cancel_later_except`], and fetched on a metered
+    /// connection too (the download queue decides that itself).
+    Background,
+}
+
+impl Priority {
+    /// 0 is the most urgent.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Now => 0,
+            Self::Later => 1,
+            Self::Background => 2,
+        }
+    }
+
+    fn of(rank: u8) -> Self {
+        match rank {
+            0 => Self::Now,
+            1 => Self::Later,
+            _ => Self::Background,
+        }
+    }
+
+    fn streams(self) -> usize {
+        match self {
+            Self::Now => STREAMS_NOW,
+            Self::Later => STREAMS_LATER,
+            Self::Background => STREAMS_BACKGROUND,
+        }
+    }
 }
 
 /// Where a song comes from.
@@ -114,11 +164,112 @@ struct Job {
 
 impl Job {
     fn priority(&self) -> Priority {
-        if self.priority.load(Ordering::Relaxed) == 0 { Priority::Now } else { Priority::Later }
+        Priority::of(self.priority.load(Ordering::Relaxed))
     }
 
-    fn set(&self, priority: Priority) {
-        self.priority.store(u8::from(priority == Priority::Later), Ordering::Relaxed);
+    /// Takes `priority` when it is more urgent than what the job has.
+    fn raise(&self, priority: Priority) {
+        self.priority.fetch_min(priority.rank(), Ordering::Relaxed);
+    }
+}
+
+/// The pinned songs and their download queue.
+#[derive(Default)]
+struct Pins {
+    /// In the order they are fetched.
+    order: Vec<String>,
+    set: HashSet<String>,
+    /// Pinned songs are fetched on a metered connection too.
+    on_metered: bool,
+    /// Songs that could not be fetched: how often, and when to try again.
+    failed: HashMap<String, (u32, Instant)>,
+    /// The song the queue is fetching.
+    active: Option<String>,
+    /// Why the queue waits, if it does.
+    held: Option<Held>,
+    /// The queue was started (once).
+    started: bool,
+}
+
+/// What `.pinned.json` says.
+#[derive(Default, Serialize, Deserialize)]
+struct PinnedFile {
+    #[serde(default)]
+    ids: Vec<String>,
+    #[serde(default)]
+    on_metered: bool,
+}
+
+/// The connection, as the download queue of the pinned songs needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    /// Does not count its data (Wi-Fi).
+    Free,
+    /// Counts its data (cellular, a phone's hotspot).
+    Metered,
+    Offline,
+}
+
+/// Why the download queue waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    Offline,
+    /// The connection counts its data, and the pins are not fetched on such.
+    Metered,
+}
+
+/// How the download queue of the pinned songs is doing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Downloads {
+    /// How many songs are pinned.
+    pub pinned: usize,
+    /// The pinned songs that are whole on disk, in the order of the pins.
+    pub on_disk: Vec<String>,
+    /// The size of those files, in bytes.
+    pub bytes: u64,
+    /// The song being fetched: its id and how many of its pieces are in.
+    pub active: Option<(String, usize, usize)>,
+    pub held: Option<Held>,
+    /// Songs that could not be fetched and wait for another try.
+    pub failed: usize,
+}
+
+type Answer<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// What the download queue of the pinned songs needs from its owner.
+pub trait PinSource: Send + Sync + 'static {
+    /// Where a song is fetched from (resolves its stream).
+    fn locate(&self, id: String) -> Answer<Result<Source, Error>>;
+    /// The connection now. May take a moment: it is asked off the runtime.
+    fn link(&self) -> Link;
+    /// A pinned song was fetched (its file), or could not be.
+    fn ended(&self, _id: &str, _outcome: &Result<PathBuf, Error>) {}
+}
+
+/// The download queue's waits.
+#[derive(Debug, Clone, Copy)]
+pub struct Pace {
+    /// Between two songs: the queue is in no hurry, and a server is not hammered.
+    pub gap: Duration,
+    /// How often a held queue looks at the connection again.
+    pub held: Duration,
+    /// How often it looks whether what is played has been fetched.
+    pub busy: Duration,
+    /// A song that failed is tried again after this, four times as long
+    /// after each further failure, up to `retry_most`.
+    pub retry: Duration,
+    pub retry_most: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            gap: Duration::from_secs(2),
+            held: Duration::from_secs(20),
+            busy: Duration::from_millis(500),
+            retry: Duration::from_secs(30),
+            retry_most: Duration::from_secs(3600),
+        }
     }
 }
 
@@ -128,6 +279,7 @@ struct Inner {
     jobs: HashMap<String, Arc<Job>>,
     /// Never dropped by the size limit.
     protected: HashSet<String>,
+    pins: Pins,
 }
 
 pub struct AudioCache {
@@ -137,6 +289,8 @@ pub struct AudioCache {
     metered: Box<dyn Fn() -> bool + Send + Sync>,
     client: OnceLock<reqwest::Client>,
     inner: Mutex<Inner>,
+    /// Wakes the download queue of the pinned songs.
+    wake: Notify,
 }
 
 /// What the `.part.map` file says.
@@ -172,8 +326,10 @@ impl AudioCache {
             metered: Box::new(metered),
             client: OnceLock::new(),
             inner: Mutex::new(Inner::default()),
+            wake: Notify::new(),
         });
         cache.scan();
+        cache.read_pins();
         cache
     }
 
@@ -242,6 +398,45 @@ impl AudioCache {
         Some(entry.path.clone())
     }
 
+    /// The size limit, in bytes (for the songs that are not pinned).
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// The size of the whole files that are not pinned (the songs that were
+    /// only played), in bytes: what the size limit counts.
+    pub fn unpinned_bytes(&self) -> u64 {
+        let inner = self.inner();
+        inner.complete.iter().filter(|(id, _)| !inner.pins.set.contains(*id)).map(|(_, entry)| entry.size).sum()
+    }
+
+    /// Deletes the whole files that are not pinned, except what is played or
+    /// queued. Partial files (fetches on their way, or to resume) are left
+    /// alone. Returns the bytes freed.
+    pub fn clear_unpinned(&self) -> u64 {
+        let mut inner = self.inner();
+        let inner = &mut *inner;
+        let gone: Vec<String> = inner
+            .complete
+            .keys()
+            .filter(|id| !inner.pins.set.contains(*id) && !inner.protected.contains(*id) && !inner.jobs.contains_key(*id))
+            .cloned()
+            .collect();
+        let mut freed = 0;
+        for id in gone {
+            if let Some(entry) = inner.complete.remove(&id) {
+                let _ = std::fs::remove_file(&entry.path);
+                freed += entry.size;
+            }
+        }
+        freed
+    }
+
+    /// Whether the whole file of a song is on disk. Not a use.
+    pub fn has(&self, id: &str) -> bool {
+        self.inner().complete.get(id).is_some_and(|entry| entry.path.exists())
+    }
+
     /// Sizes of the whole files, in bytes.
     #[cfg(test)]
     pub fn size_on_disk(&self) -> u64 {
@@ -272,16 +467,15 @@ impl AudioCache {
         let job = {
             let mut inner = self.inner();
             if let Some(job) = inner.jobs.get(id) {
-                if priority == Priority::Now {
-                    job.set(Priority::Now);
-                }
+                job.raise(priority);
                 return Ok(job.state.subscribe());
             }
-            if (self.metered)() {
+            // (The queue of the pinned songs asks about the connection itself.)
+            if priority != Priority::Background && (self.metered)() {
                 return Err(Error::Metered);
             }
             let job = Arc::new(Job {
-                priority: AtomicU8::new(u8::from(priority == Priority::Later)),
+                priority: AtomicU8::new(priority.rank()),
                 cancel: AtomicBool::new(false),
                 state: watch::channel(State::Running { done: 0, total: 0 }).0,
             });
@@ -312,26 +506,35 @@ impl AudioCache {
         }
     }
 
-    /// A song is being fetched (heard or coming up).
+    /// A song is being fetched (heard or coming up; not a pinned one in the background).
     pub fn busy(&self) -> bool {
-        !self.inner().jobs.is_empty()
+        self.inner().jobs.values().any(|job| job.priority() != Priority::Background)
     }
 
-    fn busy_now(&self) -> bool {
-        self.inner().jobs.values().any(|job| job.priority() == Priority::Now)
+    /// Something more urgent than `priority` is being fetched.
+    fn busier_than(&self, priority: Priority) -> bool {
+        self.inner().jobs.values().any(|job| job.priority().rank() < priority.rank())
     }
 
     // ---- The size limit ----
 
     /// Drops the least recently used whole files until the folder fits.
+    /// Pinned songs stay, and are not counted: the limit is for what was
+    /// only played.
     pub fn evict(&self) {
         let mut inner = self.inner();
-        let mut total: u64 = inner.complete.values().map(|entry| entry.size).sum();
+        let inner = &mut *inner;
+        let pinned = &inner.pins.set;
+        let mut total: u64 = inner.complete.iter().filter(|(id, _)| !pinned.contains(*id)).map(|(_, entry)| entry.size).sum();
         if total <= self.limit {
             return;
         }
-        let mut order: Vec<(String, SystemTime)> =
-            inner.complete.iter().map(|(id, entry)| (id.clone(), entry.used)).collect();
+        let mut order: Vec<(String, SystemTime)> = inner
+            .complete
+            .iter()
+            .filter(|(id, _)| !pinned.contains(*id))
+            .map(|(id, entry)| (id.clone(), entry.used))
+            .collect();
         order.sort_by_key(|(_, used)| *used);
         for (id, _) in order {
             if total <= self.limit {
@@ -343,6 +546,268 @@ impl AudioCache {
             if let Some(entry) = inner.complete.remove(&id) {
                 let _ = std::fs::remove_file(&entry.path);
                 total = total.saturating_sub(entry.size);
+            }
+        }
+    }
+
+    // ---- Pinned songs ----
+
+    fn read_pins(&self) {
+        let kept: PinnedFile = std::fs::read_to_string(self.dir.join(PINNED_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        let mut inner = self.inner();
+        inner.pins.order = kept.ids.into_iter().filter(|id| safe_id(id)).collect();
+        inner.pins.set = inner.pins.order.iter().cloned().collect();
+        inner.pins.on_metered = kept.on_metered;
+    }
+
+    fn write_pins(&self, pins: &Pins) {
+        let kept = PinnedFile { ids: pins.order.clone(), on_metered: pins.on_metered };
+        let Ok(text) = serde_json::to_string(&kept) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&self.dir);
+        let temporary = self.dir.join(format!("{PINNED_FILE}.tmp"));
+        if std::fs::write(&temporary, text).is_ok() {
+            let _ = std::fs::rename(&temporary, self.dir.join(PINNED_FILE));
+        }
+    }
+
+    /// The pinned songs are these now, fetched in this order. A song that is
+    /// no longer pinned keeps its file until the size limit wants the room;
+    /// its download, if it was the queue's, stops.
+    pub fn set_pinned(&self, ids: &[String]) {
+        let mut order: Vec<String> = Vec::with_capacity(ids.len());
+        let mut set = HashSet::with_capacity(ids.len());
+        for id in ids {
+            if safe_id(id) && set.insert(id.clone()) {
+                order.push(id.clone());
+            }
+        }
+        {
+            let mut inner = self.inner();
+            if inner.pins.order == order {
+                return;
+            }
+            for (id, job) in &inner.jobs {
+                if job.priority() == Priority::Background && !set.contains(id) {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            inner.pins.failed.retain(|id, _| set.contains(id));
+            inner.pins.order = order;
+            inner.pins.set = set;
+            self.write_pins(&inner.pins);
+        }
+        self.wake.notify_one();
+        // (What was unpinned counts towards the limit again.)
+        self.evict();
+    }
+
+    /// The pinned songs, in the order they are fetched.
+    pub fn pinned(&self) -> Vec<String> {
+        self.inner().pins.order.clone()
+    }
+
+    pub fn is_pinned(&self, id: &str) -> bool {
+        self.inner().pins.set.contains(id)
+    }
+
+    /// Whether pinned songs are fetched on a metered connection too (kept, like the pins).
+    pub fn set_pinned_on_metered(&self, on: bool) {
+        {
+            let mut inner = self.inner();
+            if inner.pins.on_metered == on {
+                return;
+            }
+            inner.pins.on_metered = on;
+            self.write_pins(&inner.pins);
+        }
+        self.wake.notify_one();
+    }
+
+    pub fn pinned_on_metered(&self) -> bool {
+        self.inner().pins.on_metered
+    }
+
+    /// Unpins everything and deletes the files (not the ones that are played
+    /// or queued: those are left to the size limit). Returns the bytes freed.
+    pub fn remove_pinned(&self) -> u64 {
+        let mut freed = 0;
+        {
+            let mut inner = self.inner();
+            let inner = &mut *inner;
+            for job in inner.jobs.values() {
+                if job.priority() == Priority::Background {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            for id in std::mem::take(&mut inner.pins.order) {
+                if inner.protected.contains(&id) || inner.jobs.contains_key(&id) {
+                    continue;
+                }
+                if let Some(entry) = inner.complete.remove(&id) {
+                    let _ = std::fs::remove_file(&entry.path);
+                    freed += entry.size;
+                }
+            }
+            inner.pins.set.clear();
+            inner.pins.failed.clear();
+            self.write_pins(&inner.pins);
+        }
+        self.wake.notify_one();
+        self.evict();
+        freed
+    }
+
+    /// The connection changed, or something else the download queue waits
+    /// for: it looks again now.
+    pub fn poke_downloads(&self) {
+        self.wake.notify_one();
+    }
+
+    /// How the pinned songs and their download queue are doing.
+    pub fn downloads(&self) -> Downloads {
+        let inner = self.inner();
+        let mut out = Downloads { pinned: inner.pins.order.len(), held: inner.pins.held, ..Downloads::default() };
+        for id in &inner.pins.order {
+            if let Some(entry) = inner.complete.get(id) {
+                out.on_disk.push(id.clone());
+                out.bytes += entry.size;
+            }
+        }
+        let now = Instant::now();
+        out.failed = inner.pins.failed.iter().filter(|(id, (_, again))| *again > now && !inner.complete.contains_key(*id)).count();
+        out.active = inner.pins.active.as_ref().map(|id| {
+            let (done, total) = match inner.jobs.get(id).map(|job| job.state.borrow().clone()) {
+                Some(State::Running { done, total }) => (done, total),
+                _ => (0, 0),
+            };
+            (id.clone(), done, total)
+        });
+        out
+    }
+
+    /// Starts the download queue of the pinned songs (once): whatever is
+    /// pinned and not on disk is fetched, one song after the other. See the
+    /// module's text for when it waits.
+    pub fn start_downloads(self: &Arc<Self>, source: Arc<dyn PinSource>, pace: Pace) {
+        if std::mem::replace(&mut self.inner().pins.started, true) {
+            return;
+        }
+        let cache = self.clone();
+        self.handle.spawn(async move {
+            loop {
+                cache.download_next(&source, pace).await;
+            }
+        });
+    }
+
+    /// The next pinned song to fetch, or how long until one may be tried again.
+    fn next_pinned(&self) -> Result<String, Option<Duration>> {
+        let inner = self.inner();
+        let now = Instant::now();
+        let mut soonest: Option<Duration> = None;
+        for id in &inner.pins.order {
+            if inner.complete.contains_key(id) {
+                continue;
+            }
+            match inner.pins.failed.get(id) {
+                Some((_, again)) if *again > now => {
+                    let wait = *again - now;
+                    soonest = Some(soonest.map_or(wait, |known| known.min(wait)));
+                }
+                _ => return Ok(id.clone()),
+            }
+        }
+        Err(soonest)
+    }
+
+    fn hold(&self, held: Option<Held>) {
+        self.inner().pins.held = held;
+    }
+
+    /// Sleeps, unless the queue is woken first.
+    async fn nap(&self, most: Duration) {
+        let _ = tokio::time::timeout(most, self.wake.notified()).await;
+    }
+
+    /// One step of the download queue.
+    async fn download_next(self: &Arc<Self>, source: &Arc<dyn PinSource>, pace: Pace) {
+        let id = match self.next_pinned() {
+            Ok(id) => id,
+            Err(wait) => {
+                self.hold(None);
+                match wait {
+                    Some(wait) => self.nap(wait).await,
+                    None => self.wake.notified().await,
+                }
+                return;
+            }
+        };
+        let asked = source.clone();
+        let link = tokio::task::spawn_blocking(move || asked.link()).await.unwrap_or(Link::Offline);
+        let held = match link {
+            Link::Offline => Some(Held::Offline),
+            Link::Metered if !self.pinned_on_metered() => Some(Held::Metered),
+            _ => None,
+        };
+        self.hold(held);
+        if held.is_some() {
+            self.nap(pace.held).await;
+            return;
+        }
+        // Behind what is played and what comes next.
+        if self.busy() {
+            tokio::time::sleep(pace.busy).await;
+            return;
+        }
+        self.inner().pins.active = Some(id.clone());
+        let outcome = self.download_pinned(&id, source).await;
+        {
+            let mut inner = self.inner();
+            inner.pins.active = None;
+            match &outcome {
+                // (Cancelled: unpinned, or asked for by a deck and dropped
+                // with its queue. Not the song's fault.)
+                Ok(_) | Err(Error::Cancelled) => {
+                    inner.pins.failed.remove(&id);
+                }
+                Err(_) => {
+                    let tries = inner.pins.failed.get(&id).map_or(0, |(tries, _)| *tries) + 1;
+                    let wait = pace.retry.saturating_mul(4u32.saturating_pow(tries - 1)).min(pace.retry_most);
+                    inner.pins.failed.insert(id.clone(), (tries, Instant::now() + wait));
+                }
+            }
+        }
+        source.ended(&id, &outcome);
+        tokio::time::sleep(pace.gap).await;
+    }
+
+    async fn download_pinned(self: &Arc<Self>, id: &str, source: &Arc<dyn PinSource>) -> Result<PathBuf, Error> {
+        if let Some(path) = self.path_of(id) {
+            return Ok(path);
+        }
+        let found = source.locate(id.to_owned()).await?;
+        if !self.is_pinned(id) {
+            return Err(Error::Cancelled);
+        }
+        let mut receiver = self.fetch(id, found, Priority::Background)?;
+        loop {
+            let state = receiver.borrow_and_update().clone();
+            match state {
+                State::Running { .. } => {}
+                State::Done(path) => return Ok(path),
+                State::Failed(error) => return Err(error),
+            }
+            if receiver.changed().await.is_err() {
+                return match receiver.borrow().clone() {
+                    State::Done(path) => Ok(path),
+                    State::Failed(error) => Err(error),
+                    State::Running { .. } => Err(Error::Failed("the download stopped".into())),
+                };
             }
         }
     }
@@ -520,12 +985,10 @@ impl AudioCache {
             {
                 return;
             }
-            let streams = match job.priority() {
-                Priority::Now => STREAMS_NOW,
-                Priority::Later => STREAMS_LATER,
-            };
-            // Behind a song that is heard, a fetch that only prepares waits.
-            if slot >= streams || (job.priority() == Priority::Later && self.busy_now()) {
+            let priority = job.priority();
+            // Behind a song that is heard, a fetch that only prepares waits
+            // (and a pinned song behind both).
+            if slot >= priority.streams() || self.busier_than(priority) {
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 continue;
             }
@@ -934,6 +1397,326 @@ mod tests {
         let again = cache.fetch("laterlater2", source(&server, Some(body.len() as u64)), Priority::Now).unwrap();
         assert!(matches!(finish(&rig, kept), State::Done(_)));
         assert!(matches!(finish(&rig, again), State::Done(_)));
+    }
+
+    // ---- Pinned songs and their download queue ----
+
+    /// The owner of a download queue: every song is the test server's, the
+    /// connection is what the test says, and what was asked and ended is kept.
+    struct Owner {
+        url: String,
+        size: u64,
+        link: Mutex<Link>,
+        /// Songs that have no stream.
+        broken: Mutex<HashSet<String>>,
+        located: Mutex<Vec<String>>,
+        ended: Mutex<Vec<(String, bool)>>,
+    }
+
+    impl Owner {
+        fn new(server: &Server, size: usize, link: Link) -> Arc<Self> {
+            Arc::new(Self {
+                url: server.url.clone(),
+                size: size as u64,
+                link: Mutex::new(link),
+                broken: Mutex::new(HashSet::new()),
+                located: Mutex::new(Vec::new()),
+                ended: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn located(&self) -> Vec<String> {
+            self.located.lock().unwrap().clone()
+        }
+
+        fn fetched(&self) -> Vec<String> {
+            self.ended.lock().unwrap().iter().filter(|(_, ok)| *ok).map(|(id, _)| id.clone()).collect()
+        }
+    }
+
+    impl PinSource for Owner {
+        fn locate(&self, id: String) -> Answer<Result<Source, Error>> {
+            self.located.lock().unwrap().push(id.clone());
+            let found = if self.broken.lock().unwrap().contains(&id) {
+                Err(Error::Failed("no stream".into()))
+            } else {
+                Ok(Source { url: self.url.clone(), headers: Vec::new(), size: Some(self.size), ext: "webm".into(), key: "251".into() })
+            };
+            Box::pin(async move { found })
+        }
+
+        fn link(&self) -> Link {
+            *self.link.lock().unwrap()
+        }
+
+        fn ended(&self, id: &str, outcome: &Result<PathBuf, Error>) {
+            self.ended.lock().unwrap().push((id.to_owned(), outcome.is_ok()));
+        }
+    }
+
+    /// The queue's waits, short enough for a test.
+    fn quick() -> Pace {
+        Pace {
+            gap: Duration::from_millis(5),
+            held: Duration::from_millis(20),
+            busy: Duration::from_millis(10),
+            retry: Duration::from_millis(150),
+            retry_most: Duration::from_millis(600),
+        }
+    }
+
+    fn ids(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn wait(what: &str, done: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < until, "never: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn pinned_songs_are_never_dropped_and_do_not_count_towards_the_limit() {
+        let rig = Rig::new("pinned");
+        let body = pattern(300_000);
+        let server = serve(body.clone());
+        // Room for two songs that were only played.
+        let cache = rig.cache(700_000, false);
+        cache.set_pinned(&ids(&["pin-aaaaaaa", "pin-bbbbbbb"]));
+        for id in ["pin-aaaaaaa", "pin-bbbbbbb", "song-ccccc", "song-ddddd", "song-eeeee"] {
+            assert!(matches!(finish(&rig, cache.fetch(id, source(&server, Some(300_000)), Priority::Now).unwrap()), State::Done(_)));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        // The two pinned songs are the oldest, and stay; of the three others, two fit.
+        assert!(cache.path_of("pin-aaaaaaa").is_some() && cache.path_of("pin-bbbbbbb").is_some(), "pinned songs stay");
+        assert!(cache.path_of("song-ccccc").is_none(), "the oldest of the others went");
+        assert!(cache.path_of("song-ddddd").is_some() && cache.path_of("song-eeeee").is_some(), "the pins took no room from them");
+        let state = cache.downloads();
+        assert_eq!((state.pinned, state.on_disk.clone(), state.bytes), (2, ids(&["pin-aaaaaaa", "pin-bbbbbbb"]), 600_000));
+
+        // Unpinned: the file stays, but the size limit may take it now. It is
+        // the least recently used, so it goes at once (b, d and e are 900 kB).
+        cache.set_pinned(&ids(&["pin-bbbbbbb"]));
+        assert!(cache.path_of("pin-bbbbbbb").is_some());
+        assert!(!rig.dir.join("pin-aaaaaaa.webm").exists(), "unpinned and over the limit: dropped");
+        assert!(cache.path_of("song-ddddd").is_some() && cache.path_of("song-eeeee").is_some());
+        assert!(cache.is_pinned("pin-bbbbbbb") && !cache.is_pinned("pin-aaaaaaa"));
+    }
+
+    #[test]
+    fn the_pins_are_kept_for_the_next_run() {
+        let rig = Rig::new("pins-kept");
+        let body = pattern(300_000);
+        let server = serve(body.clone());
+        let cache = rig.cache(250_000, false);
+        // (Not a name this cache keeps: left out.)
+        cache.set_pinned(&ids(&["keep-me-001", "../etc/passwd", "keep-me-002", "keep-me-001"]));
+        cache.set_pinned_on_metered(true);
+        assert!(matches!(finish(&rig, cache.fetch("keep-me-001", source(&server, Some(300_000)), Priority::Now).unwrap()), State::Done(_)));
+        std::thread::sleep(Duration::from_millis(100));
+
+        // A new run: the pins hold before anybody says anything, and their
+        // file is not taken for a song.
+        let again = rig.cache(250_000, false);
+        assert_eq!(again.pinned(), ids(&["keep-me-001", "keep-me-002"]));
+        assert!(again.pinned_on_metered());
+        assert!(again.path_of("pinned").is_none() && again.path_of("").is_none());
+        again.evict();
+        assert!(again.path_of("keep-me-001").is_some(), "over the limit, but pinned");
+        assert!(rig.dir.join(PINNED_FILE).exists());
+
+        // Nothing pinned: an empty list is kept too.
+        again.set_pinned(&[]);
+        assert!(rig.cache(250_000, false).pinned().is_empty());
+        assert!(!rig.dir.join("keep-me-001.webm").exists(), "unpinned and over the limit");
+    }
+
+    #[test]
+    fn pinned_songs_are_fetched_one_at_a_time_in_their_order() {
+        let rig = Rig::new("queue");
+        let body = pattern(2 * CHUNK as usize + 99);
+        let server = serve(body.clone());
+        server.stats.delay_ms.store(20, Ordering::SeqCst);
+        let cache = rig.cache(DEFAULT_LIMIT, false);
+        let owner = Owner::new(&server, body.len(), Link::Free);
+        // One is there already: it is not fetched again.
+        assert!(matches!(finish(&rig, cache.fetch("queue-bbbbb", source(&server, Some(body.len() as u64)), Priority::Now).unwrap()), State::Done(_)));
+        let before = server.stats.requests.load(Ordering::SeqCst);
+        server.stats.most_active.store(0, Ordering::SeqCst);
+
+        cache.start_downloads(owner.clone(), quick());
+        cache.start_downloads(owner.clone(), quick());
+        let wanted = ids(&["queue-aaaaa", "queue-bbbbb", "queue-ccccc", "queue-ddddd"]);
+        cache.set_pinned(&wanted);
+        wait("all on disk", || cache.downloads().on_disk.len() == 4);
+        wait("the queue rests", || cache.downloads().active.is_none() && owner.fetched().len() == 3);
+        assert_eq!(owner.located(), ids(&["queue-aaaaa", "queue-ccccc", "queue-ddddd"]), "in the order of the pins, each once");
+        assert_eq!(owner.fetched(), ids(&["queue-aaaaa", "queue-ccccc", "queue-ddddd"]));
+        assert_eq!(server.stats.requests.load(Ordering::SeqCst) - before, 9, "three pieces a song, none twice");
+        assert!(server.stats.most_active.load(Ordering::SeqCst) <= STREAMS_BACKGROUND, "one song at a time, on two streams");
+        for id in &wanted {
+            assert_eq!(std::fs::read(cache.path_of(id).unwrap()).unwrap(), body);
+        }
+        let state = cache.downloads();
+        assert_eq!((state.pinned, state.bytes, state.held, state.failed), (4, 4 * body.len() as u64, None, 0));
+
+        // Pinned later (a song was liked): fetched too, without a new start.
+        cache.set_pinned(&ids(&["queue-eeeee", "queue-aaaaa", "queue-bbbbb", "queue-ccccc", "queue-ddddd"]));
+        wait("the new one", || cache.path_of("queue-eeeee").is_some());
+    }
+
+    #[test]
+    fn the_queue_waits_for_a_connection_that_does_not_count_its_data() {
+        let rig = Rig::new("queue-metered");
+        let body = pattern(CHUNK as usize);
+        let server = serve(body.clone());
+        // (The cache itself is on a metered connection as well: nothing that
+        // is played is fetched, and the pins only when they may.)
+        let cache = rig.cache(DEFAULT_LIMIT, true);
+        let owner = Owner::new(&server, body.len(), Link::Offline);
+        cache.start_downloads(owner.clone(), quick());
+        cache.set_pinned(&ids(&["held-aaaaaa"]));
+        wait("held: offline", || cache.downloads().held == Some(Held::Offline));
+        *owner.link.lock().unwrap() = Link::Metered;
+        cache.poke_downloads();
+        wait("held: metered", || cache.downloads().held == Some(Held::Metered));
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(server.stats.requests.load(Ordering::SeqCst), 0, "not a single request");
+        assert!(owner.located().is_empty(), "not even its stream was asked for");
+
+        // Allowed on a metered connection: it comes.
+        cache.set_pinned_on_metered(true);
+        wait("fetched on the metered connection", || cache.path_of("held-aaaaaa").is_some());
+        assert_eq!(cache.downloads().held, None);
+
+        // Not allowed any more, then Wi-Fi: the next one waits for it.
+        cache.set_pinned_on_metered(false);
+        cache.set_pinned(&ids(&["held-aaaaaa", "held-bbbbbb"]));
+        wait("held again", || cache.downloads().held == Some(Held::Metered));
+        assert!(cache.path_of("held-bbbbbb").is_none());
+        *owner.link.lock().unwrap() = Link::Free;
+        cache.poke_downloads();
+        wait("fetched on Wi-Fi", || cache.path_of("held-bbbbbb").is_some());
+    }
+
+    #[test]
+    fn the_queue_stays_behind_what_is_played_and_outlives_a_change_of_the_queue() {
+        let rig = Rig::new("queue-behind");
+        let body = pattern(6 * CHUNK as usize);
+        let server = serve(body.clone());
+        server.stats.delay_ms.store(60, Ordering::SeqCst);
+        let cache = rig.cache(DEFAULT_LIMIT, false);
+        let owner = Owner::new(&server, body.len(), Link::Free);
+        cache.start_downloads(owner.clone(), quick());
+        cache.set_pinned(&ids(&["behind-aaaa"]));
+        wait("the pinned song is on its way", || matches!(cache.downloads().active, Some((_, done, _)) if done >= 1));
+        assert!(!cache.busy(), "a pinned song in the background holds nothing up");
+        assert!(server.stats.most_active.load(Ordering::SeqCst) <= STREAMS_BACKGROUND);
+
+        // The DJ's queue changed: fetches for later are stopped, not this one.
+        cache.cancel_later_except(&[]);
+        // A song is played: the pinned one makes room until it is whole.
+        let heard = cache.fetch("heard-aaaaa", source(&server, Some(body.len() as u64)), Priority::Now).unwrap();
+        let pieces_before = match cache.downloads().active {
+            Some((_, done, _)) => done,
+            None => panic!("the pinned song is still being fetched"),
+        };
+        assert!(matches!(finish(&rig, heard), State::Done(_)));
+        let pieces_after = cache.downloads().active.map_or(6, |(_, done, _)| done);
+        assert!(pieces_after <= pieces_before + STREAMS_BACKGROUND, "it waited: {pieces_before} then {pieces_after}");
+        wait("then it goes on", || cache.path_of("behind-aaaa").is_some());
+        assert_eq!(std::fs::read(cache.path_of("behind-aaaa").unwrap()).unwrap(), body);
+
+        // Asked for by a deck while it is fetched in the background: the same
+        // download, with the deck's hurry.
+        cache.set_pinned(&ids(&["behind-aaaa", "behind-bbbb"]));
+        wait("the second is on its way", || cache.downloads().active.is_some_and(|(id, _, _)| id == "behind-bbbb"));
+        let before = server.stats.requests.load(Ordering::SeqCst);
+        let joined = cache.fetch("behind-bbbb", source(&server, Some(body.len() as u64)), Priority::Now).unwrap();
+        assert!(matches!(finish(&rig, joined), State::Done(_)));
+        assert!(server.stats.requests.load(Ordering::SeqCst) - before <= 6, "one download, not two");
+    }
+
+    #[test]
+    fn a_song_that_cannot_be_fetched_does_not_hold_up_the_others_and_is_tried_again() {
+        let rig = Rig::new("queue-failed");
+        let body = pattern(CHUNK as usize / 2);
+        let server = serve(body.clone());
+        let cache = rig.cache(DEFAULT_LIMIT, false);
+        let owner = Owner::new(&server, body.len(), Link::Free);
+        owner.broken.lock().unwrap().insert("broken-aaaa".to_owned());
+        cache.start_downloads(owner.clone(), quick());
+        cache.set_pinned(&ids(&["broken-aaaa", "fine-aaaaaa"]));
+        wait("the other one", || cache.path_of("fine-aaaaaa").is_some());
+        assert!(cache.path_of("broken-aaaa").is_none());
+        assert_eq!(cache.downloads().failed, 1);
+        // Tried again, later and later (150 ms, then 600 ms): not in a loop.
+        std::thread::sleep(Duration::from_millis(500));
+        let tries = owner.located().iter().filter(|id| *id == "broken-aaaa").count();
+        assert!((2..=3).contains(&tries), "{tries} tries in half a second");
+        // It has a stream again.
+        owner.broken.lock().unwrap().clear();
+        wait("fetched after all", || cache.path_of("broken-aaaa").is_some());
+        assert_eq!(cache.downloads().failed, 0);
+    }
+
+    #[test]
+    fn unpinning_stops_the_download_and_removing_deletes_the_files() {
+        let rig = Rig::new("queue-remove");
+        let body = pattern(4 * CHUNK as usize);
+        let server = serve(body.clone());
+        let cache = rig.cache(DEFAULT_LIMIT, false);
+        let owner = Owner::new(&server, body.len(), Link::Free);
+        cache.start_downloads(owner.clone(), quick());
+        cache.set_pinned(&ids(&["remove-aaaa", "remove-bbbb"]));
+        wait("both", || cache.downloads().on_disk.len() == 2);
+        // One of them is playing: its file is left alone.
+        cache.protect(&ids(&["remove-bbbb"]));
+        assert_eq!(cache.remove_pinned(), body.len() as u64);
+        assert!(cache.pinned().is_empty() && cache.path_of("remove-aaaa").is_none());
+        assert!(!rig.dir.join("remove-aaaa.webm").exists());
+        assert!(cache.path_of("remove-bbbb").is_some(), "what is played keeps its file");
+        assert!(rig.cache(DEFAULT_LIMIT, false).pinned().is_empty(), "and nothing is pinned at the next run");
+
+        // Unpinned while it is being fetched: the download stops.
+        server.stats.delay_ms.store(80, Ordering::SeqCst);
+        cache.set_pinned(&ids(&["remove-cccc"]));
+        wait("on its way", || matches!(cache.downloads().active, Some((_, _, total)) if total > 0));
+        cache.set_pinned(&[]);
+        wait("stopped", || cache.downloads().active.is_none() && !cache.inner().jobs.contains_key("remove-cccc"));
+        assert!(cache.path_of("remove-cccc").is_none());
+        let asked = owner.located().len();
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(owner.located().len(), asked, "and it is not asked for again");
+    }
+
+    #[test]
+    fn clearing_deletes_what_was_only_played_and_nothing_else() {
+        let rig = Rig::new("clear");
+        let body = pattern(300_000);
+        let server = serve(body.clone());
+        let cache = rig.cache(DEFAULT_LIMIT, false);
+        cache.set_pinned(&ids(&["clear-liked"]));
+        for id in ["clear-liked", "clear-old-1", "clear-old-2", "clear-heard"] {
+            assert!(matches!(finish(&rig, cache.fetch(id, source(&server, Some(300_000)), Priority::Now).unwrap()), State::Done(_)));
+        }
+        // A fetch that stopped half-way: its partial file is not a cached song.
+        std::fs::write(rig.dir.join("clear-part1.webm.part"), b"half").unwrap();
+        cache.protect(&ids(&["clear-heard"]));
+        assert_eq!(cache.unpinned_bytes(), 900_000, "the liked song does not count");
+
+        assert_eq!(cache.clear_unpinned(), 600_000);
+        assert!(cache.path_of("clear-old-1").is_none() && cache.path_of("clear-old-2").is_none());
+        assert!(!rig.dir.join("clear-old-1.webm").exists() && !rig.dir.join("clear-old-2.webm").exists());
+        assert!(cache.path_of("clear-liked").is_some(), "pinned: stays");
+        assert!(cache.path_of("clear-heard").is_some(), "played now: stays");
+        assert!(rig.dir.join("clear-part1.webm.part").exists(), "partial files are left alone");
+        assert!(rig.dir.join(PINNED_FILE).exists());
+        assert_eq!(cache.unpinned_bytes(), 300_000);
+        assert_eq!(cache.clear_unpinned(), 0);
     }
 
     #[test]

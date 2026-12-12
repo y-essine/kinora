@@ -25,6 +25,29 @@ key claims checked by hand. [checked] = verified in code or data; [likely] = rea
   - Library calls retry once with freshly read cookies on "not logged in".
 - **Not a bug:** echo beat vs live rate. A deck always eases home to rate 1 before it is the outgoing one.
 
+### 2026-12-12: the account's features from the iPhone app
+
+Ported in four steps, one commit each. Server contracts (branch `spike/ios`): `spikes/backend/src/library.rs`,
+`spikes/backend/docs/social.md`. Every call goes through the account's one HTTP client
+(`connect::auth::Store::call`: one refresh at a time, a refresh token is never sent twice).
+
+- **1. Likes and playlists, synced; offline likes.**
+  - `src/mylib.rs` is the library and the sync's steps, with no I/O (same documents as the phone's
+    `data/library.ts`: kinds `like` and `playlist`, `/v1/library/batch` with `if_version`, `/v1/library?since=`).
+    Kept in `kinora-library.json` beside the settings. Signed out, it is a local library; the first sync with
+    an account is a union (nothing local is lost, a song is listed once). `src/mylib_sync.rs` runs it (push
+    what changed, then pull; again 0.4 s after a change, every 60 s, with backoff); `src/mylib_bridge.rs`
+    is QML's `MyLibrary`.
+  - Offline: the engine changes of `spike/ios` b72b9bc and 590c867 (`audio_cache.rs`, `tracks.rs`,
+    `services.rs`): the liked songs are pinned, downloaded in the background, never dropped and not counted
+    in the 2 GB limit. On the desktop they download on any connection (no Wi-Fi rule).
+  - Screens: a rail of sections on the left of the library (`SideRail.qml`; icons only under 1180 px),
+    "Your music" (`MyMusic.qml`: Liked songs and playlists, two panes), a heart and a menu on every song
+    (`SongRow.qml`, `SongMenu.qml`, the search rows, the player bar and the mini bar; key L), Settings >
+    Storage (Download liked songs, Remove downloads, Cached songs + Clear).
+  - Tests: `cargo test mylib` (merge, conflicts, chunks, another account, a damaged file), the pinned cache
+    in `audio_cache.rs`. Checked against a local kinora-server both ways with a made-up second device.
+
 ### 2026-12-10: Kinora account and Kinora Connect
 
 - **What:** the desktop app signs in to the Kinora account by pairing with the phone, and is a full Connect

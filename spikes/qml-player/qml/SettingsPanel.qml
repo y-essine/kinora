@@ -11,6 +11,10 @@ Item {
     required property var library
     // The Kinora account and its devices (Kinora Connect).
     required property var connect
+    // The listener's library, for what is kept on this computer (Mine).
+    required property var mine
+    // The window's one question sheet.
+    required property var ask
     property bool open: false
     // Something is being typed in it: the keys are its own.
     readonly property bool typing: kinora.typing
@@ -48,6 +52,8 @@ Item {
     }
 
     onOpenChanged: {
+        // (The downloads are looked at while the sheet shows them.)
+        mine.watchers += open ? 1 : -1;
         if (open) {
             sheet.forceActiveFocus();
             if (library.accountsState !== "loading")
@@ -305,6 +311,73 @@ Item {
                     }
                 }
 
+                // ------------------------------------------------- storage
+                Item { width: 1; height: 14 }
+                Heading { text: "Storage" }
+
+                Rectangle {
+                    width: parent.width
+                    height: storage.height
+                    radius: 14
+                    color: Theme.surface2
+                    border.width: 1
+                    border.color: Theme.line
+
+                    Column {
+                        id: storage
+                        width: parent.width
+
+                        Line {
+                            title: "Download liked songs"
+                            note: panel.mine.offlineSupported || !panel.mine.downloadLikes ? panel.mine.offlineLine : "Liked songs play without a connection"
+                            Switch {
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: "Download liked songs"
+                                on: panel.mine.downloadLikes
+                                onFlipped: on => panel.mine.setDownloadLikesTo(on)
+                            }
+                        }
+                        Rectangle { x: 14; width: parent.width - 28; height: 1; color: Theme.line }
+                        Line {
+                            title: "Remove downloads"
+                            note: panel.mine.downloadedCount > 0
+                                ? (panel.mine.downloadedCount === 1 ? "1 song" : panel.mine.downloadedCount + " songs") + " · " + panel.mine.downloadedSize
+                                : "Nothing downloaded"
+                            TextButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                implicitHeight: 34
+                                label: "Remove"
+                                enabled: panel.mine.downloadedCount > 0
+                                onActivated: panel.ask.confirm("Remove downloads?",
+                                    "Deletes the downloaded songs from this computer (" + panel.mine.downloadedSize + ") and stops downloading likes. They stay liked.",
+                                    "Remove", () => { panel.mine.removeDownloads(); panel.mine.said("Downloads removed"); }, true)
+                            }
+                        }
+                        Rectangle { x: 14; width: parent.width - 28; height: 1; color: Theme.line }
+                        Line {
+                            title: "Cached songs"
+                            note: panel.mine.hasCached ? panel.mine.cachedSize + " of songs played lately, kept to start faster" : "Nothing cached"
+                            TextButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                implicitHeight: 34
+                                label: "Clear"
+                                enabled: panel.mine.hasCached
+                                onActivated: panel.ask.confirm("Clear cached songs?",
+                                    "Frees " + panel.mine.cachedSize + ". Liked songs you downloaded stay, and so does what is playing.",
+                                    "Clear", () => { panel.mine.clearCached(); panel.mine.said("Cached songs cleared"); }, true)
+                            }
+                        }
+                    }
+                }
+                Text {
+                    width: parent.width
+                    topPadding: 8
+                    wrapMode: Text.WordWrap
+                    text: "Only on this computer. Your likes and playlists are not touched."
+                    color: Theme.textFaint
+                    font.pixelSize: 12
+                }
+
                 // -------------------------------------------------- window
                 Item { width: 1; height: 14 }
                 Heading { text: "Window" }
@@ -442,6 +515,30 @@ Item {
         font.weight: Font.Bold
         font.letterSpacing: 1.3
         font.capitalization: Font.AllUppercase
+    }
+
+    // A row of a card: what it is, a line about it, and its control on the right.
+    component Line: Item {
+        id: line
+        property string title
+        property string note
+        default property alias control: slot.data
+
+        width: parent ? parent.width : 0
+        height: Math.max(60, words.height + 24)
+
+        Column {
+            id: words
+            anchors { left: parent.left; leftMargin: 14; right: slot.left; rightMargin: 12; verticalCenter: parent.verticalCenter }
+            spacing: 3
+            Text { width: parent.width; wrapMode: Text.WordWrap; text: line.title; color: Theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+            Text { width: parent.width; visible: text.length > 0; wrapMode: Text.WordWrap; text: line.note; color: Theme.textFaint; font.pixelSize: 12; lineHeight: 1.15 }
+        }
+        Row {
+            id: slot
+            anchors { right: parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter }
+            height: parent.height
+        }
     }
 
     component Sub: Text {

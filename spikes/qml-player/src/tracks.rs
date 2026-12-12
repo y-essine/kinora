@@ -14,11 +14,18 @@
 //! low priority, the soonest first, and that work is cancelled when the queue
 //! changes. On a metered connection nothing is prefetched or fetched
 //! whole: only what is played is streamed.
+//!
+//! Offline: the songs pinned in the cache (the liked ones, see
+//! [`crate::audio_cache`]) are fetched in the background by its download
+//! queue, which gets their streams and the state of the connection from here
+//! ([`PinsOf`]). Where the system says what the connection is
+//! ([`Tracks::set_network`], the phone), a song that is not on disk fails at
+//! once with no connection, with a message that says so.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -43,6 +50,16 @@ const SIDE_BY_SIDE: usize = 2;
 const LINE_FREE_EVERY: Duration = Duration::from_millis(500);
 /// The helper loads Python and yt-dlp this long after launch.
 const WARM_UP_AFTER: Duration = Duration::from_millis(1200);
+/// What a song that is not on disk fails with when there is no connection.
+pub const NOT_DOWNLOADED: &str = "No connection, and this song is not downloaded";
+
+/// The connection, as the system tells it (the phone does; see [`Tracks::set_network`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Network {
+    pub online: bool,
+    /// Counts its data: cellular, a hotspot, Low Data Mode.
+    pub metered: bool,
+}
 
 /// Whether the connection counts its data, asked at most every few seconds.
 pub struct Metered {
@@ -91,6 +108,62 @@ pub struct Tracks {
     planned: Mutex<Vec<String>>,
     /// Videos whose direct link a deck refused: they go by their manifest.
     refused: Mutex<Vec<String>>,
+    /// The connection as the system tells it, where it does (else `None`:
+    /// nothing is known but what [`Metered`] finds out).
+    network: Mutex<Option<Network>>,
+}
+
+/// The download queue of the pinned songs asks [`Tracks`] through this.
+struct PinsOf(Weak<Tracks>);
+
+impl audio_cache::PinSource for PinsOf {
+    fn locate(&self, id: String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Source, audio_cache::Error>> + Send>> {
+        let tracks = self.0.upgrade();
+        Box::pin(async move {
+            let Some(tracks) = tracks else {
+                return Err(audio_cache::Error::Cancelled);
+            };
+            let resolved = tracks.resolve(&id, Prio::Later, false).await.map_err(audio_cache::Error::Failed)?;
+            match resolved.kind {
+                Kind::Direct(direct) => Ok(Source {
+                    url: direct.url.clone(),
+                    headers: direct.headers.clone(),
+                    size: direct.size,
+                    ext: direct.ext.clone(),
+                    key: direct.format.clone(),
+                }),
+                Kind::Hls(_) => Err(audio_cache::Error::Failed("it has no file to fetch, only a stream".into())),
+            }
+        })
+    }
+
+    fn link(&self) -> audio_cache::Link {
+        let Some(tracks) = self.0.upgrade() else {
+            return audio_cache::Link::Offline;
+        };
+        match tracks.network() {
+            Some(Network { online: false, .. }) => audio_cache::Link::Offline,
+            Some(Network { metered: true, .. }) => audio_cache::Link::Metered,
+            Some(_) => audio_cache::Link::Free,
+            None if tracks.metered.get() => audio_cache::Link::Metered,
+            None => audio_cache::Link::Free,
+        }
+    }
+
+    fn ended(&self, id: &str, outcome: &Result<PathBuf, audio_cache::Error>) {
+        let Some(tracks) = self.0.upgrade() else {
+            return;
+        };
+        match outcome {
+            // Read now, in the background: offline, its beats and its
+            // structure are there when it is mixed.
+            Ok(path) => tracks.analyser.submit(id, path, None, false),
+            // Its link no longer works: the next try extracts again.
+            Err(audio_cache::Error::Expired) => tracks.resolver.forget(id),
+            Err(audio_cache::Error::Cancelled) => {}
+            Err(error) => eprintln!("DJ: could not download {id}: {error}"),
+        }
+    }
 }
 
 fn file_uri(path: &std::path::Path) -> Option<String> {
@@ -106,12 +179,16 @@ impl Tracks {
         account: Account,
         program: &str,
         metered: impl Fn() -> bool + Send + Sync + 'static,
+        // The size limit of the audio cache in bytes (songs that were only
+        // played; pinned ones do not count). `None`: the default, 2 GB.
+        // `KQ_AUDIO_CACHE_MB` goes over both.
+        cache_limit: Option<u64>,
     ) -> Arc<Self> {
         let metered = Arc::new(Metered::new(metered));
         let limit = std::env::var("KQ_AUDIO_CACHE_MB")
             .ok()
             .and_then(|mb| mb.parse::<u64>().ok())
-            .map_or(audio_cache::DEFAULT_LIMIT, |mb| mb * 1_000_000);
+            .map_or(cache_limit.unwrap_or(audio_cache::DEFAULT_LIMIT), |mb| mb * 1_000_000);
         let asked = metered.clone();
         let cache = AudioCache::new(cache_dir.join("audio"), limit, handle.clone(), move || {
             // (Fresh: `prepare` asks before it fetches. If it is stale, a
@@ -126,7 +203,7 @@ impl Tracks {
         if !cfg!(test) && std::env::var_os("KQ_NO_FAST_LOOKUP").is_none_or(|v| v.is_empty() || v == "0") {
             resolver.use_fast_lookup(cache_dir.join("kstream"));
         }
-        Arc::new(Self {
+        let tracks = Arc::new(Self {
             handle,
             resolver,
             cache,
@@ -138,7 +215,28 @@ impl Tracks {
             plan: AtomicU64::new(0),
             planned: Mutex::new(Vec::new()),
             refused: Mutex::new(Vec::new()),
-        })
+            network: Mutex::new(None),
+        });
+        // (Does nothing until a song is pinned.)
+        tracks.cache.start_downloads(Arc::new(PinsOf(Arc::downgrade(&tracks))), audio_cache::Pace::default());
+        tracks
+    }
+
+    /// The system says what the connection is (the phone does, on every
+    /// change). The download queue of the pinned songs looks again.
+    pub fn set_network(&self, network: Network) {
+        *self.network.lock().unwrap_or_else(|e| e.into_inner()) = Some(network);
+        self.cache.poke_downloads();
+    }
+
+    /// The connection as the system told it, if it ever did.
+    pub fn network(&self) -> Option<Network> {
+        *self.network.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The system says there is no connection.
+    pub fn offline(&self) -> bool {
+        self.network().is_some_and(|network| !network.online)
     }
 
     /// Loads the resolver helper in the background, a moment from now.
@@ -186,6 +284,11 @@ impl Tracks {
         timing::mark(id, "asked");
         if let Some(uri) = self.instant(id, prio == Prio::Now) {
             return Ok(uri);
+        }
+        // Known to be offline: no file, no song. Said at once, so the DJ
+        // moves on to one it has instead of waiting for requests to fail.
+        if self.offline() {
+            return Err(NOT_DOWNLOADED.to_owned());
         }
         // (The first answer about the connection runs beside the extraction.)
         let metered = {
@@ -439,6 +542,7 @@ done
                 AccountConfig::anonymous().into(),
                 &self.helper(),
                 move || metered,
+                None,
             )
         }
 

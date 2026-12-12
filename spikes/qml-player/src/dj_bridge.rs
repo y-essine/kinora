@@ -751,6 +751,8 @@ impl qobject::DjController {
                 self.send(command);
             }
         } else if !track.id.is_empty() {
+            // (Downloaded, it starts even when its radio cannot be had.)
+            crate::mylib_sync::remember(&track);
             let label = if track.title.is_empty() { "Radio of a song".to_owned() } else { format!("Radio of {}", track.title) };
             self.as_mut().begin(DjSeed::Video(track.id));
             self.as_mut().set_seed_label(qs(&label));

@@ -30,6 +30,12 @@ mod library;
 mod library_bridge;
 #[allow(dead_code)]
 mod media_session;
+#[allow(dead_code)]
+mod mylib;
+#[allow(dead_code)]
+mod mylib_bridge;
+#[allow(dead_code)]
+mod mylib_sync;
 mod resolver;
 #[allow(dead_code)]
 mod services;
@@ -94,7 +100,10 @@ fn real_engine() -> Result<Box<dyn DjDriver>, String> {
             // a song's whole file when there is one.
             services.warm_up();
             decks_bridge::set_streams(services.streams());
-            Arc::new(services)
+            let services = Arc::new(services);
+            // The liked songs are kept in its audio cache, to play without a connection.
+            mylib_sync::install_engine(services.clone());
+            services
         }
     };
     let mut engine = DjEngine::new(MpvDeck::new()?, MpvDeck::new()?, services);

@@ -187,6 +187,24 @@ fn demo_events(scene: &str, me: &str, name: &str) -> Vec<Event> {
     vec![Event::Up, Event::Devices(list)]
 }
 
+/// The account's tokens and its one HTTP client (every call to Kinora's
+/// server goes through it); `None` without Kinora Connect.
+pub fn store() -> Option<Arc<Store>> {
+    SHARED.get().map(|shared| shared.store.clone())
+}
+
+/// Runs `work` on Kinora Connect's runtime, beside the socket. `false`:
+/// there is none (the demo, or `KQ_CONNECT=off`), and nothing runs.
+pub fn spawn(work: impl Future<Output = ()> + Send + 'static) -> bool {
+    match SHARED.get().and_then(|shared| shared.runtime.as_ref()) {
+        Some(runtime) => {
+            runtime.spawn(work);
+            true
+        }
+        None => false,
+    }
+}
+
 /// The DJ's command channel, once it runs: events then wake it at once.
 pub fn woken_by(commands: Sender<Command>) {
     *lock(&POKE) = Some(commands);

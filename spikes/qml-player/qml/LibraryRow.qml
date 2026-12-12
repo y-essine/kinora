@@ -46,7 +46,13 @@ Item {
     MouseArea {
         anchors.fill: parent
         cursorShape: Qt.PointingHandCursor
-        onClicked: row.view.play(row.pick())
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        onClicked: mouse => {
+            if (mouse.button === Qt.RightButton)
+                row.view.openMenu(row.pick(), tail);
+            else
+                row.view.play(row.pick());
+        }
     }
 
     Art {
@@ -94,11 +100,22 @@ Item {
         }
     }
 
+    // Liked: said by a small heart, which the buttons replace under the pointer.
+    readonly property bool isLiked: view && view.mine.liked[iid] === true
+
     Item {
         id: tail
         anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
-        width: 76
+        width: actions.active ? 148 : 76
         height: 36
+
+        LibraryIcon {
+            anchors { right: parent.right; rightMargin: 52; verticalCenter: parent.verticalCenter }
+            visible: row.isLiked && !actions.active
+            name: "heart"
+            size: 14
+            color: Theme.accent
+        }
 
         Text {
             anchors { right: parent.right; rightMargin: 6; verticalCenter: parent.verticalCenter }
@@ -115,8 +132,18 @@ Item {
             active: row.hot || row.chosen
             sourceComponent: Row {
                 spacing: 4
+                LibraryButton {
+                    icon: row.isLiked ? "heart" : "heart-line"
+                    hint: row.isLiked ? "Remove from Liked songs" : "Like"
+                    size: 34
+                    iconSize: 17
+                    quiet: true
+                    lit: row.isLiked
+                    onActivated: row.view.like(row.pick())
+                }
                 LibraryButton { icon: "play-next"; hint: "Play next"; size: 34; quiet: true; onActivated: row.view.playNext(row.pick()) }
                 LibraryButton { icon: "queue-add"; hint: "Add to queue"; size: 34; quiet: true; onActivated: row.view.enqueue(row.pick()) }
+                LibraryButton { id: more; icon: "more"; hint: "More"; size: 34; iconSize: 18; quiet: true; onActivated: row.view.openMenu(row.pick(), more) }
             }
         }
     }

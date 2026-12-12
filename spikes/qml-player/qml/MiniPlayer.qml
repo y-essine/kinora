@@ -9,6 +9,10 @@ Item {
     required property var connect
     signal opened()
     signal devicesRequested()
+    // The track that is heard is one of the liked songs.
+    property bool liked: false
+    property bool canLike: false
+    signal likeRequested()
 
     // Another device of the account has the music (Kinora Connect).
     readonly property bool remote: dj.remoteName.length > 0
@@ -111,6 +115,17 @@ Item {
             implicitHeight: 38
             label: "Try Again"
             onActivated: bar.dj.retry()
+        }
+        LibraryButton {
+            anchors.verticalCenter: parent.verticalCenter
+            visible: bar.canLike && !bar.failed && bar.width >= 460
+            icon: bar.liked ? "heart" : "heart-line"
+            hint: bar.liked ? "Remove from Liked songs" : "Like"
+            size: 38
+            iconSize: 18
+            quiet: true
+            lit: bar.liked
+            onActivated: bar.likeRequested()
         }
         LibraryButton {
             anchors.verticalCenter: parent.verticalCenter

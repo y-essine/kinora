@@ -30,7 +30,7 @@ Window {
             return "error";
         return dj.hasTrack ? "player" : "loading";
     }
-    readonly property bool typing: library.typing || settings.typing
+    readonly property bool typing: library.typing || settings.typing || ask.typing
     // Kinora Connect: another device of the account has the music, and this
     // window shows and steers it.
     readonly property bool remote: dj.remoteName.length > 0
@@ -97,6 +97,19 @@ Window {
         onHasOthersChanged: if (!hasOthers) devices.open = false
     }
 
+    // The listener's own library: likes and playlists, synced with the Kinora account.
+    Mine {
+        id: mine
+        onSaid: text => { if (root.view !== "library") toast.say(text); }
+    }
+    // The track that is heard, as the library keeps one.
+    readonly property var heard: {
+        const a = dj.blend < 0.5;
+        return { id: dj.hasTrack ? (a ? dj.idA : dj.idB) : "", title: a ? dj.titleA : dj.titleB, artist: a ? dj.artistA : dj.artistB,
+                 cover: a ? dj.coverA : dj.coverB, duration: dj.duration };
+    }
+    readonly property bool heardLiked: heard.id.length > 0 && mine.liked[heard.id] === true
+
     ToneProbe { id: probeA; source: dj.coverA }
     ToneProbe { id: probeB; source: dj.coverB }
 
@@ -105,6 +118,7 @@ Window {
     // "That transition sounded wrong": the moment goes into the dev log.
     Shortcut { sequence: "Ctrl+M"; enabled: dj.connected; onActivated: dj.flag("flagged with Ctrl+M") }
     Shortcut { sequence: "P"; enabled: root.musicKeys; onActivated: dj.previous() }
+    Shortcut { sequence: "L"; enabled: root.musicKeys && root.heard.id.length > 0 && !root.remote; onActivated: mine.toggle(root.heard) }
     Shortcut { sequence: "Right"; enabled: root.keys && !dj.mixing; onActivated: dj.seek(Math.min(dj.duration - 1, dj.position + 5)) }
     Shortcut { sequence: "Left"; enabled: root.keys && !dj.mixing; onActivated: dj.seek(Math.max(0, dj.position - 5)) }
     Shortcut { sequence: "Up"; enabled: root.keys; onActivated: dj.setVolume(Math.pow(Math.min(1, Math.cbrt(dj.master) + 0.05), 3)) }
@@ -238,9 +252,21 @@ Window {
                 onActivated: root.browse(true)
             }
 
+            LibraryButton {
+                id: heart
+                anchors { right: find.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+                visible: root.heard.id.length > 0
+                icon: root.heardLiked ? "heart" : "heart-line"
+                hint: root.heardLiked ? "Remove from Liked songs (L)" : "Like (L)"
+                size: 36
+                iconSize: 18
+                lit: root.heardLiked
+                onActivated: mine.toggle(root.heard)
+            }
+
             // The account's devices: only while another one is there.
             LibraryButton {
-                anchors { right: find.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+                anchors { right: heart.visible ? heart.left : find.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
                 visible: connect.hasOthers
                 icon: "devices"
                 hint: root.remote ? "Playing on " + dj.remoteName : "Devices"
@@ -308,6 +334,8 @@ Window {
         anchors { fill: parent; bottomMargin: mini.shown ? mini.height : 0 }
         dj: dj
         connect: connect
+        mine: mine
+        ask: ask
         onSettingsRequested: settings.open = true
         active: root.view === "library"
         opacity: root.view === "library" ? 1 : 0
@@ -325,6 +353,9 @@ Window {
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
         dj: dj
         connect: connect
+        liked: root.heardLiked
+        canLike: root.heard.id.length > 0
+        onLikeRequested: mine.toggle(root.heard)
         opacity: shown ? 1 : 0
         visible: opacity > 0
         enabled: shown
@@ -385,5 +416,10 @@ Window {
         dj: dj
         library: library.controller
         connect: connect
+        mine: mine
+        ask: ask
     }
+
+    // One question at a time, over everything ("Remove downloads?", a playlist's name).
+    Sheet { id: ask }
 }

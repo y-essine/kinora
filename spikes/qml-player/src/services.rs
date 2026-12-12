@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use kinora_core::beats::{self, BeatGrid, TrackBeats};
-use kinora_core::dj::{DjSeed, DjSession, RadioPage, RadioRequest};
+use kinora_core::dj::{DjSeed, DjSession, RadioPage, RadioRequest, RadioSource, Track};
 use kinora_core::{Core, Paths};
 #[cfg(test)]
 use kinora_core::AccountConfig;
@@ -26,6 +26,11 @@ const ANALYSIS_WAIT: Duration = Duration::from_secs(40);
 const DECODE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Decoding for beats stays in the background: never more than this at once.
 const MAX_DECODING: usize = 2;
+/// A session from a song that is on disk waits this long for its radio
+/// before it starts with the song alone (no connection, or a bad one).
+const LOCAL_START_AFTER: Duration = Duration::from_secs(5);
+/// How many songs' titles are remembered for such a start.
+const REMEMBERED: usize = 32;
 
 pub struct CoreServices {
     core: Arc<Core>,
@@ -35,6 +40,9 @@ pub struct CoreServices {
     tracks: Arc<Tracks>,
     /// Where the user's marks are kept (see [`crate::marks`]).
     marks: PathBuf,
+    /// Songs the user asked to start with, as the app showed them: what a
+    /// session started without a connection knows about its first song.
+    remembered: std::sync::Mutex<Vec<Track>>,
     runtime: Option<Runtime>,
 }
 
@@ -43,6 +51,18 @@ impl CoreServices {
         cache_dir: PathBuf,
         account: impl Into<Account>,
         decoder: Arc<dyn Decoder>,
+    ) -> Result<Self, String> {
+        Self::with_audio_limit(cache_dir, account, decoder, None)
+    }
+
+    /// [`Self::new`] with the audio cache's size limit in bytes (for the
+    /// songs that were only played; pinned ones do not count). The phone
+    /// keeps less than the default 2 GB.
+    pub fn with_audio_limit(
+        cache_dir: PathBuf,
+        account: impl Into<Account>,
+        decoder: Arc<dyn Decoder>,
+        audio_limit: Option<u64>,
     ) -> Result<Self, String> {
         let account: Account = account.into();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -54,7 +74,7 @@ impl CoreServices {
         let core = Arc::new(Core::new(Paths::new(cache_dir.clone())));
         let dirs = Dirs { beats: core.paths().beats_dir(), ..Dirs::under(&cache_dir) };
         let marks = cache_dir.join("marks");
-        let tracks = Tracks::new(runtime.handle().clone(), cache_dir, dirs, decoder.clone(), account.clone(), "kinora-prepare", crate::waveform::connection_is_metered);
+        let tracks = Tracks::new(runtime.handle().clone(), cache_dir, dirs, decoder.clone(), account.clone(), "kinora-prepare", crate::waveform::connection_is_metered, audio_limit);
         Ok(Self {
             core,
             account,
@@ -62,8 +82,37 @@ impl CoreServices {
             decoding: Arc::new(Semaphore::new(MAX_DECODING)),
             tracks,
             marks,
+            remembered: std::sync::Mutex::new(Vec::new()),
             runtime: Some(runtime),
         })
+    }
+
+    /// The songs' files, their download queue and the connection (for the
+    /// app's "downloaded" screens).
+    pub fn tracks(&self) -> Arc<Tracks> {
+        self.tracks.clone()
+    }
+
+    /// The app is about to start a session with this song: with its file on
+    /// disk and no connection, [`Services::start`] plays it without asking
+    /// YouTube for its radio, under this title, artist and cover.
+    pub fn remember(&self, track: Track) {
+        let mut remembered = self.remembered.lock().unwrap_or_else(|e| e.into_inner());
+        remembered.retain(|known| known.id != track.id);
+        remembered.push(track);
+        if remembered.len() > REMEMBERED {
+            remembered.remove(0);
+        }
+    }
+
+    /// The song of a video seed, when it can start without a connection:
+    /// its file is whole on disk and the app said what it is.
+    fn local_start(&self, seed: &DjSeed) -> Option<Track> {
+        let DjSeed::Video(id) = seed else {
+            return None;
+        };
+        self.tracks.cache.path_of(id)?;
+        self.remembered.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|known| &known.id == id).cloned()
     }
 
     /// Loads the resolver helper in the background, shortly from now. Not
@@ -141,8 +190,37 @@ impl Drop for CoreServices {
 impl Services for CoreServices {
     fn start(&self, seed: DjSeed) -> Receiver<Result<DjSession, String>> {
         let (core, account) = (self.core.clone(), self.account.get());
+        // A song that is on disk plays without its radio when the radio
+        // cannot be had: the session is that song (the app queues what it
+        // wants after it), and the queue is topped up once there is a
+        // connection again.
+        let local = self.local_start(&seed);
+        let offline = self.tracks.offline();
         self.answer(async move {
-            let session = core.dj_start(&account, seed).await.map_err(|e| e.to_string());
+            let alone = |track: Track| {
+                let page = RadioPage { tracks: vec![track], continuation: None, source: RadioSource::Music, personal: false };
+                let session = DjSession::start(seed.clone(), core.dj_settings().options(), page);
+                // (A session takes its first page for the seed's radio and
+                // never asks for that again. This one never had it: forget
+                // that, so the queue is topped up from the song's radio as
+                // soon as there is a connection.)
+                serde_json::to_value(&session)
+                    .ok()
+                    .and_then(|mut kept| {
+                        *kept.get_mut("seeds")? = serde_json::Value::Array(Vec::new());
+                        serde_json::from_value(kept).ok()
+                    })
+                    .unwrap_or(session)
+            };
+            let session = match local {
+                Some(track) if offline => Ok(alone(track)),
+                Some(track) => match tokio::time::timeout(LOCAL_START_AFTER, core.dj_start(&account, seed.clone())).await {
+                    Ok(Ok(session)) => Ok(session),
+                    _ => Ok(alone(track)),
+                },
+                None if offline => Err(crate::tracks::NOT_DOWNLOADED.to_owned()),
+                None => core.dj_start(&account, seed.clone()).await.map_err(|e| e.to_string()),
+            };
             crate::timing::app("session_ready");
             session
         })
@@ -437,6 +515,57 @@ mod tests {
         marks::store(&dir.join("marks"), "abcdefghijm", &Marks::default()).unwrap();
         let shape = services.shape_of("abcdefghijm").expect("a shape");
         assert_eq!((shape.downbeat, shape.bars_sure, shape.drop, shape.exit), (1.5, false, Some(16.5), Some(150.5)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_no_connection_a_downloaded_song_starts_and_plays_and_another_says_why_not() {
+        use crate::tracks::{NOT_DOWNLOADED, Network};
+        let dir = scratch("offline");
+        std::fs::create_dir_all(dir.join("audio")).unwrap();
+        std::fs::write(dir.join("audio").join("downloaded1.webm"), b"a whole file").unwrap();
+        let (services, _) = services(&dir, 120.0);
+        let song = |id: &str| Track {
+            id: id.to_owned(),
+            title: "Its title".to_owned(),
+            artists: vec![kinora_core::dj::Artist { name: "Its artist".to_owned(), channel_id: None }],
+            album: None,
+            duration: Some(Duration::from_secs(200)),
+            thumbnail: None,
+            year: None,
+            kind: kinora_core::dj::TrackKind::Video,
+        };
+        services.remember(song("downloaded1"));
+        services.remember(song("notondisk01"));
+        services.tracks().set_network(Network { online: false, metered: false });
+
+        // On disk: a session of that song, at once, with what the app knows of it.
+        let started = std::time::Instant::now();
+        let session = services.start(DjSeed::Video("downloaded1".to_owned())).recv_timeout(Duration::from_secs(5)).unwrap().expect("a session");
+        assert!(started.elapsed() < Duration::from_secs(1), "nothing was waited for");
+        let current = session.current().expect("the song is current");
+        assert_eq!((current.id.as_str(), current.title.as_str(), current.artists[0].name.as_str()), ("downloaded1", "Its title", "Its artist"));
+        assert!(session.upcoming().is_empty());
+        // (Its radio was never fetched: it is asked for once there is a connection.)
+        assert_eq!(session.refill_request(), Some(RadioRequest::Start(DjSeed::Video("downloaded1".to_owned()))));
+        let uri = services.prepare("downloaded1").recv_timeout(Duration::from_secs(5)).unwrap().expect("its file");
+        assert!(uri.ends_with("downloaded1.webm"), "{uri}");
+
+        // Not on disk: no session, and the DJ is told at once why a song cannot play.
+        assert_eq!(services.start(DjSeed::Video("notondisk01".to_owned())).recv_timeout(Duration::from_secs(5)).unwrap().err().as_deref(), Some(NOT_DOWNLOADED));
+        let started = std::time::Instant::now();
+        assert_eq!(services.prepare("notondisk01").recv_timeout(Duration::from_secs(5)).unwrap().err().as_deref(), Some(NOT_DOWNLOADED));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_audio_cache_keeps_as_much_as_it_is_told() {
+        let dir = scratch("limit");
+        let (usual, _) = services(&dir, 120.0);
+        assert_eq!(usual.tracks().cache.limit(), crate::audio_cache::DEFAULT_LIMIT);
+        let small = CoreServices::with_audio_limit(dir.clone(), AccountConfig::anonymous(), Arc::new(Clicks { bpm: 120.0, calls: AtomicUsize::new(0) }), Some(600_000_000)).unwrap();
+        assert_eq!(small.tracks().cache.limit(), 600_000_000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
