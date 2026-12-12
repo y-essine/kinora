@@ -254,12 +254,21 @@ mod tests {
                     if body["refresh"] == *self.refresh.lock().unwrap() { (200, self.tokens()) } else { (401, json!({ "message": "unauthorized" })) }
                 }
                 ("POST", "/v1/auth/logout") => (204, Value::Null),
+                // By email: only tester@example.com has an account, and its code is 123456.
+                ("POST", "/v1/auth/code") if body["email"] == "tester@example.com" && body["existing"] == true => (204, Value::Null),
+                ("POST", "/v1/auth/code") => (404, json!({ "error": "not_found", "message": "not found" })),
+                ("POST", "/v1/auth/verify") if body["email"] == "tester@example.com" && body["code"] == "123456" => (200, self.tokens()),
+                ("POST", "/v1/auth/verify") => (401, json!({ "error": "unauthorized", "message": "unauthorized" })),
                 ("PATCH", path) if path.starts_with("/v1/me/devices/") && bearer == Some(current.as_str()) => (200, json!({ "devices": [] })),
                 ("PATCH", _) => (401, json!({ "message": "unauthorized" })),
                 // The social side: anything under a user or the account, as the account.
                 (_, path) if (path.starts_with("/v1/users/") || path.starts_with("/v1/me/") || path.starts_with("/v1/conversations")) && bearer != Some(current.as_str()) => {
                     (401, json!({ "message": "unauthorized" }))
                 }
+                ("POST", "/v1/me/email") if body["email"] == "taken@example.com" => (409, json!({ "error": "conflict", "message": "conflict" })),
+                ("POST", "/v1/me/email") => (204, Value::Null),
+                ("POST", "/v1/me/email/verify") if body["code"] == "654321" => (200, json!({ "id": "u1", "email": body["email"], "name": "tester" })),
+                ("POST", "/v1/me/email/verify") => (400, json!({ "error": "bad_request", "message": "That code is wrong or expired." })),
                 ("GET", "/v1/users/search?q=mi") => (200, json!([{ "id": "u2", "name": "mira" }])),
                 ("POST", "/v1/users/mira/follow") => (200, json!({ "following": "requested" })),
                 ("DELETE", "/v1/users/mira/follow") => (204, Value::Null),
@@ -528,6 +537,44 @@ mod tests {
         let mut once = sent.clone();
         once.dedup();
         assert_eq!(sent, once, "no refresh token is sent twice");
+        w.end();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_email_code_signs_in_and_an_email_is_added_without_signing_out() {
+        use crate::connect::mail_why;
+        let w = world("email").await;
+        // No account has that email; nothing is signed in.
+        let unknown = w.store.request_code("nobody@example.com").await.unwrap_err();
+        assert_eq!(mail_why(&unknown, false), "No Kinora account has that email.");
+        assert_eq!(w.store.request_code(" tester@example.com ").await, Ok(()));
+        let wrong = w.store.verify_code("tester@example.com", "000000").await.unwrap_err();
+        assert_eq!(mail_why(&wrong, false), "That code is wrong or expired.");
+        assert!(!w.store.signed_in());
+        // The right code: signed in, and the socket comes up as with a pairing.
+        let user = w.store.verify_code("tester@example.com", "123456").await.unwrap();
+        assert_eq!(user.label(), "tester");
+        w.until("up", |w| w.ready.load(Ordering::Acquire)).await;
+        let sent = w.mock.requests.lock().unwrap().iter().rfind(|(what, _)| what == "POST /v1/auth/code").unwrap().1.clone();
+        assert_eq!(sent, json!({ "email": "tester@example.com", "existing": true }));
+
+        // Adding an email to the account.
+        let taken = w.store.add_email("taken@example.com").await.unwrap_err();
+        assert_eq!(mail_why(&taken, true), "Another account already has that email.");
+        assert_eq!(w.store.add_email("new@example.com").await, Ok(()));
+        let wrong = w.store.confirm_email("new@example.com", "111111").await.unwrap_err();
+        assert_eq!(mail_why(&wrong, true), "That code is wrong or expired.");
+        assert_eq!(w.store.user().unwrap().email, None);
+        let ups = w.count(|e| *e == Event::Up);
+        let user = w.store.confirm_email("new@example.com", "654321").await.unwrap();
+        assert_eq!(user.email.as_deref(), Some("new@example.com"));
+        assert_eq!(w.store.user().unwrap().email.as_deref(), Some("new@example.com"));
+        // Still the same sign-in: the tokens work, and the socket was not restarted.
+        assert_eq!(w.store.rename("Desk").await, Ok(()));
+        assert_eq!(w.count(|e| *e == Event::Up), ups);
+        // It is kept for the next launch.
+        let again = Store::open(w.dir.clone(), w.store.base().to_owned());
+        assert_eq!(again.user().unwrap().email.as_deref(), Some("new@example.com"));
         w.end();
     }
 

@@ -39,6 +39,19 @@ pub struct Status {
     pub busy: bool,
     /// Why the last code did not work.
     pub error: String,
+    /// The email the account can be found by; "" when it has none.
+    pub email: String,
+    /// The email being typed in: to sign in with, or to add to the account.
+    pub mail: Mail,
+}
+
+/// Where the two steps of an email are (the address, then the code mailed to it).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Mail {
+    pub busy: bool,
+    /// The address a code went to; "" before that.
+    pub sent: String,
+    pub error: String,
 }
 
 struct Shared {
@@ -47,6 +60,7 @@ struct Shared {
     events: Sender<Event>,
     view: Mutex<View>,
     pairing: Mutex<(bool, String)>,
+    mail: Mutex<Mail>,
     notices: Mutex<Vec<String>>,
     demo: bool,
 }
@@ -156,6 +170,7 @@ pub fn wrap(driver: Box<dyn DjDriver>) -> Box<dyn DjDriver> {
         events,
         view: Mutex::new(View::default()),
         pairing: Mutex::new((false, String::new())),
+        mail: Mutex::new(Mail::default()),
         notices: Mutex::new(Vec::new()),
         demo: demo.is_some(),
     });
@@ -231,6 +246,8 @@ pub fn status() -> Option<Status> {
     let (busy, error) = lock(&shared.pairing).clone();
     Some(Status {
         signed_in: user.is_some() || shared.demo,
+        email: user.as_ref().and_then(|user| user.email.clone()).unwrap_or_default(),
+        mail: lock(&shared.mail).clone(),
         user: user.map(|user| user.label()).unwrap_or_else(|| if shared.demo { "demo".to_owned() } else { String::new() }),
         device: shared.store.device_name(),
         busy,
@@ -317,6 +334,119 @@ pub fn pair(typed: &str) {
     });
 }
 
+/// An email address, as far as it can be told here.
+pub fn email_ok(typed: &str) -> bool {
+    let typed = typed.trim();
+    let Some((who, host)) = typed.split_once('@') else { return false };
+    let dot = host.rfind('.').is_some_and(|at| at > 0 && at + 1 < host.len());
+    !who.is_empty() && dot && !host.contains('@') && !typed.contains(char::is_whitespace) && typed.len() <= 254
+}
+
+/// Why a step of an email did not work, as the phone says it. `adding`:
+/// the email is being put on the account (else it is used to sign in).
+pub fn mail_why(error: &ApiError, adding: bool) -> String {
+    match error {
+        ApiError::Offline => "Kinora’s server can’t be reached. Check the connection.".to_owned(),
+        ApiError::Status(429, _) => "Too many tries. Wait a little.".to_owned(),
+        ApiError::Status(409, _) if adding => "Another account already has that email.".to_owned(),
+        ApiError::Status(404, _) if !adding => "No Kinora account has that email.".to_owned(),
+        ApiError::Status(401, _) if !adding => "That code is wrong or expired.".to_owned(),
+        ApiError::SignedOut => "Not signed in.".to_owned(),
+        ApiError::Status(_, said) if said.is_empty() => "Something went wrong".to_owned(),
+        ApiError::Status(_, said) => {
+            // (The server's own words: "That code is wrong or expired.")
+            let mut said = said.clone();
+            if let Some(first) = said.get(..1) {
+                let upper = first.to_uppercase();
+                said.replace_range(..1, &upper);
+            }
+            said
+        }
+    }
+}
+
+/// One step of an email, on the runtime: `work` is the call, `then` what a
+/// success changes.
+fn mail_step<F>(shared: &'static Shared, adding: bool, work: F, then: impl FnOnce(&mut Mail) + Send + 'static)
+where
+    F: Future<Output = Result<(), ApiError>> + Send + 'static,
+{
+    let Some(runtime) = &shared.runtime else { return };
+    {
+        let mut mail = lock(&shared.mail);
+        if mail.busy {
+            return;
+        }
+        mail.busy = true;
+        mail.error.clear();
+    }
+    wake();
+    runtime.spawn(async move {
+        let done = work.await;
+        {
+            let mut mail = lock(&shared.mail);
+            mail.busy = false;
+            match done {
+                Ok(()) => then(&mut mail),
+                Err(e) => mail.error = mail_why(&e, adding),
+            }
+        }
+        wake();
+    });
+}
+
+/// Step 1: mails a code to `typed`. Signed out, it must be an account's
+/// email (to sign in with); signed in, it is put on the account.
+pub fn mail_send(typed: &str) {
+    let Some(shared) = SHARED.get() else { return };
+    let email = typed.trim().to_owned();
+    if !email_ok(&email) {
+        lock(&shared.mail).error = "That doesn’t look like an email.".to_owned();
+        return wake();
+    }
+    let adding = shared.store.signed_in();
+    let to = email.clone();
+    let work = async move { if adding { shared.store.add_email(&to).await } else { shared.store.request_code(&to).await } };
+    mail_step(shared, adding, work, move |mail| mail.sent = email);
+}
+
+/// Step 2: the 6 digits that were mailed.
+pub fn mail_confirm(typed: &str) {
+    let Some(shared) = SHARED.get() else { return };
+    let code: String = typed.chars().filter(char::is_ascii_digit).collect();
+    let email = lock(&shared.mail).sent.clone();
+    if email.is_empty() {
+        return;
+    }
+    if code.len() != 6 {
+        lock(&shared.mail).error = "The code is 6 digits.".to_owned();
+        return wake();
+    }
+    let adding = shared.store.signed_in();
+    let work = async move {
+        if adding {
+            shared.store.confirm_email(&email, &code).await?;
+            lock(&shared.notices).push("Email added".to_owned());
+        } else {
+            shared.store.verify_code(&email, &code).await?;
+        }
+        Ok(())
+    };
+    mail_step(shared, adding, work, |mail| *mail = Mail::default());
+}
+
+/// Back to the first step, with nothing said.
+pub fn mail_reset() {
+    if let Some(shared) = SHARED.get() {
+        let mut mail = lock(&shared.mail);
+        if !mail.busy && *mail != Mail::default() {
+            *mail = Mail::default();
+            drop(mail);
+            wake();
+        }
+    }
+}
+
 pub fn clear_error() {
     if let Some(shared) = SHARED.get() {
         let mut pairing = lock(&shared.pairing);
@@ -350,6 +480,33 @@ pub fn rename(name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_email_is_told_from_something_else() {
+        for good in ["dana@example.com", " a.b+c@mail.example.org "] {
+            assert!(email_ok(good), "{good}");
+        }
+        for bad in ["", "dana", "dana@", "@example.com", "dana@example", "dana@.com", "dana@example.", "da na@example.com", "a@b@c.com"] {
+            assert!(!email_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn what_went_wrong_with_an_email_is_said_as_on_the_phone() {
+        let status = |status: u16, said: &str| ApiError::Status(status, said.to_owned());
+        // Signing in.
+        assert_eq!(mail_why(&status(404, "not found"), false), "No Kinora account has that email.");
+        assert_eq!(mail_why(&status(401, "unauthorized"), false), "That code is wrong or expired.");
+        // Adding one to the account.
+        assert_eq!(mail_why(&status(409, "conflict"), true), "Another account already has that email.");
+        assert_eq!(mail_why(&status(400, "That code is wrong or expired."), true), "That code is wrong or expired.");
+        // Either.
+        assert_eq!(mail_why(&status(429, "too many requests"), false), "Too many tries. Wait a little.");
+        assert_eq!(mail_why(&status(429, ""), true), "Too many tries. Wait a little.");
+        assert_eq!(mail_why(&ApiError::Offline, true), "Kinora’s server can’t be reached. Check the connection.");
+        assert_eq!(mail_why(&status(400, "that is not an email"), false), "That is not an email");
+        assert_eq!(mail_why(&status(500, ""), true), "Something went wrong");
+    }
 
     #[test]
     fn a_typed_code_is_tidied() {

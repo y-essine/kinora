@@ -33,6 +33,14 @@ pub mod qobject {
         #[qproperty(bool, pairing)]
         /// Why the last code did not work; "" otherwise.
         #[qproperty(QString, pair_error)]
+        /// The email the account can be found by; "" when it has none.
+        #[qproperty(QString, email)]
+        /// An email is being worked on (to sign in with, or to add): a call
+        /// is under way, the address a code went to ("" before), and why
+        /// the last step did not work ("" otherwise).
+        #[qproperty(bool, mail_busy)]
+        #[qproperty(QString, mail_sent)]
+        #[qproperty(QString, mail_error)]
         /// The server lists this device.
         #[qproperty(bool, live)]
         /// Another device of the account is online.
@@ -64,6 +72,16 @@ pub mod qobject {
         fn clear_pair_error(self: Pin<&mut ConnectController>);
         #[qinvokable]
         fn sign_out(self: Pin<&mut ConnectController>);
+        /// Mails a code to this address: signed out, to sign in with the
+        /// account that has it; signed in, to put it on the account.
+        #[qinvokable]
+        fn mail_send(self: Pin<&mut ConnectController>, email: &QString);
+        /// The 6 digits that were mailed.
+        #[qinvokable]
+        fn mail_confirm(self: Pin<&mut ConnectController>, code: &QString);
+        /// Back to the address, with nothing said.
+        #[qinvokable]
+        fn mail_reset(self: Pin<&mut ConnectController>);
         /// Renames this device for the whole account.
         #[qinvokable]
         fn rename(self: Pin<&mut ConnectController>, name: &QString);
@@ -90,6 +108,10 @@ pub struct ConnectControllerRust {
     device_name: QString,
     pairing: bool,
     pair_error: QString,
+    email: QString,
+    mail_busy: bool,
+    mail_sent: QString,
+    mail_error: QString,
     live: bool,
     has_others: bool,
     devices_json: QString,
@@ -150,6 +172,10 @@ impl qobject::ConnectController {
             self.as_mut().set_device_name(qs(&status.device));
             self.as_mut().set_pairing(status.busy);
             self.as_mut().set_pair_error(qs(&status.error));
+            self.as_mut().set_email(qs(&status.email));
+            self.as_mut().set_mail_busy(status.mail.busy);
+            self.as_mut().set_mail_sent(qs(&status.mail.sent));
+            self.as_mut().set_mail_error(qs(&status.mail.error));
         }
         if old_view.as_ref() != Some(&view) {
             let old = old_view.unwrap_or_default();
@@ -177,6 +203,18 @@ impl qobject::ConnectController {
 
     pub fn clear_pair_error(self: Pin<&mut Self>) {
         connect::clear_error();
+    }
+
+    pub fn mail_send(self: Pin<&mut Self>, email: &QString) {
+        connect::mail_send(&email.to_string());
+    }
+
+    pub fn mail_confirm(self: Pin<&mut Self>, code: &QString) {
+        connect::mail_confirm(&code.to_string());
+    }
+
+    pub fn mail_reset(self: Pin<&mut Self>) {
+        connect::mail_reset();
     }
 
     pub fn sign_out(self: Pin<&mut Self>) {

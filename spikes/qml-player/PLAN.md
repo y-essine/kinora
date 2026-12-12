@@ -72,6 +72,20 @@ Ported in four steps, one commit each. Server contracts (branch `spike/ios`): `s
     Delete for a request, View profile and Delete conversation). "Send to a friend" in every song's menu
     opens `SendSheet.qml` (the people already written to, then the ones followed, or a search). The note
     button in the message field sends what plays. A message that comes in elsewhere is said in a line.
+- **4. Email.**
+  - Signed out, under the pairing code: "No other device? Use your email" (`/v1/auth/code` with
+    `existing: true`, then `/v1/auth/verify`). Signed in, Settings > Kinora account has the email's row: add or
+    change it (`/v1/me/email`, `/v1/me/email/verify`). `EmailSteps.qml` is the two steps for both;
+    `connect::mail_send/mail_confirm/mail_reset` run them and `connect::mail_why` says what went wrong in the
+    phone's words ("No Kinora account has that email.", "That code is wrong or expired.", "Another account
+    already has that email."). Adding an email keeps the sign-in (same tokens, the socket is not restarted).
+  - Tests: `an_email_code_signs_in_and_an_email_is_added_without_signing_out` (`connect/socket.rs`),
+    `what_went_wrong_with_an_email_is_said_as_on_the_phone`, `an_email_is_told_from_something_else`.
+- **Not ported:** live sessions and the Spotify import (out of scope); picking a profile song from a search
+  (it is set from what plays); push notifications (the phone has none either).
+- **Checking it:** a local kinora-server on a throwaway database (`KINORA_LOG_CODES=1`), the app with
+  `KQ_KINORA_API=http://127.0.0.1:<port>`, `KQ_LIB_DEMO=1` and its own `XDG_CONFIG_HOME`, driven by
+  `dev/shots.sh`; other people are made-up accounts driven with curl. Nothing touches the real API.
 
 ### 2026-12-10: Kinora account and Kinora Connect
 

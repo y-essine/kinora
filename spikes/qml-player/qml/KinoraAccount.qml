@@ -1,16 +1,22 @@
 import QtQuick
 
 // Settings' part for the Kinora account (not YouTube's): signed out, how to
-// pair this computer with the phone and where the code goes; signed in, who
-// it is, this device's name (which the other devices show) and the way out.
+// pair this computer with the phone and where the code goes, or, with no
+// other device at hand, the account's email and the code mailed to it;
+// signed in, who it is, this device's name (which the other devices show),
+// the email that gets back in, and the way out.
 Column {
     id: account
 
     required property var connect
     // The sheet is open: the field is ready, and an old error is gone.
     property bool active: false
-    readonly property bool typing: code.activeFocus || rename.activeFocus
+    readonly property bool typing: code.activeFocus || rename.activeFocus || finding.typing || adding.typing
     property bool renaming: false
+    // Signed out: the email's two steps are shown, not the pairing code.
+    property bool byEmail: false
+    // Signed in: the email's row is open.
+    property bool emailing: false
 
     function submit() {
         if (code.text.length === 6 && !connect.pairing)
@@ -22,13 +28,25 @@ Column {
     onActiveChanged: {
         if (!active) {
             renaming = false;
+            emailing = false;
             connect.clearPairError();
+            if (!connect.mailBusy && connect.mailSent.length === 0)
+                connect.mailReset();
         }
     }
 
     Connections {
         target: account.connect
-        function onSignedInChanged() { code.text = ""; account.renaming = false; }
+        function onSignedInChanged() {
+            code.text = "";
+            account.renaming = false;
+            account.byEmail = false;
+            account.emailing = false;
+            finding.reset();
+            adding.reset();
+        }
+        // (Added: the row closes on the new address.)
+        function onEmailChanged() { account.emailing = false; adding.reset(); }
     }
 
     Rectangle {
@@ -147,6 +165,65 @@ Column {
                 }
             }
 
+            // The email that finds the account again, and the way to add or change it.
+            Rectangle {
+                visible: account.connect.signedIn
+                width: parent.width
+                height: 52
+                radius: 12
+                color: emailArea.containsMouse ? Theme.glassHover : Theme.glass
+                Behavior on color { ColorAnimation { duration: Theme.fast } }
+
+                LibraryIcon { id: envelope; x: 12; anchors.verticalCenter: parent.verticalCenter; name: "mail"; size: 20; color: Theme.textDim }
+                Column {
+                    anchors { left: envelope.right; leftMargin: 10; right: chevron.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+                    spacing: 2
+                    Text {
+                        width: parent.width
+                        elide: Text.ElideMiddle
+                        text: account.connect.email.length > 0 ? account.connect.email : "Add your email"
+                        color: Theme.text
+                        font.pixelSize: 14
+                    }
+                    Text {
+                        width: parent.width
+                        elide: Text.ElideRight
+                        text: account.connect.email.length > 0 ? "Gets you back in. Click to change it." : "Gets you back in if your devices sign out."
+                        color: Theme.textFaint
+                        font.pixelSize: 11
+                    }
+                }
+                LibraryIcon {
+                    id: chevron
+                    anchors { right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter }
+                    name: "forward"
+                    size: 18
+                    color: Theme.textFaint
+                    rotation: account.emailing ? 90 : 0
+                    Behavior on rotation { NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
+                }
+                MouseArea {
+                    id: emailArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        account.emailing = !account.emailing;
+                        if (account.emailing)
+                            adding.take();
+                        else
+                            adding.reset();
+                    }
+                }
+            }
+            EmailSteps {
+                id: adding
+                visible: account.connect.signedIn && account.emailing
+                width: parent.width
+                connect: account.connect
+                note: "We’ll send it a code to check it’s yours."
+            }
+
             LibraryButton {
                 visible: account.connect.signedIn
                 icon: "close"
@@ -160,7 +237,7 @@ Column {
             Text {
                 visible: !account.connect.signedIn
                 width: parent.width
-                text: "Pair with your phone"
+                text: account.byEmail ? "Find your account" : "Pair with your phone"
                 color: Theme.text
                 font.pixelSize: 15
                 font.weight: Font.DemiBold
@@ -170,13 +247,15 @@ Column {
                 width: parent.width
                 wrapMode: Text.WordWrap
                 lineHeight: 1.2
-                text: "In Kinora on your iPhone, open Settings › Accounts and add a device: it shows a 6-character code. Type it here. This computer then joins your devices: each sees what the others play, controls them, and the music moves between them."
+                text: account.byEmail
+                    ? "Type the email you added to your account. We’ll send it a code, and this computer joins your devices."
+                    : "In Kinora on your iPhone, open Settings › Accounts and add a device: it shows a 6-character code. Type it here. This computer then joins your devices: each sees what the others play, controls them, and the music moves between them."
                 color: Theme.textFaint
                 font.pixelSize: 12
             }
 
             Row {
-                visible: !account.connect.signedIn
+                visible: !account.connect.signedIn && !account.byEmail
                 spacing: 8
 
                 Rectangle {
@@ -230,13 +309,45 @@ Column {
                 }
             }
 
+            EmailSteps {
+                id: finding
+                visible: !account.connect.signedIn && account.byEmail
+                width: parent.width
+                connect: account.connect
+                confirm: "Sign in"
+            }
+
             Text {
-                visible: !account.connect.signedIn && account.connect.pairError.length > 0
+                visible: !account.connect.signedIn && !account.byEmail && account.connect.pairError.length > 0
                 width: parent.width
                 wrapMode: Text.WordWrap
                 text: account.connect.pairError
                 color: Theme.danger
                 font.pixelSize: 12
+            }
+
+            // The other way in.
+            Text {
+                visible: !account.connect.signedIn && !account.connect.mailBusy && !account.connect.pairing
+                text: account.byEmail ? "Use a code from another device" : "No other device? Use your email"
+                color: otherArea.containsMouse ? Theme.text : Theme.textDim
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+                MouseArea {
+                    id: otherArea
+                    anchors { fill: parent; margins: -6 }
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        account.byEmail = !account.byEmail;
+                        account.connect.clearPairError();
+                        finding.reset();
+                        if (account.byEmail)
+                            finding.take();
+                        else
+                            code.forceActiveFocus();
+                    }
+                }
             }
         }
     }

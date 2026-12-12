@@ -321,6 +321,48 @@ impl Store {
         Ok(self.adopt(tokens))
     }
 
+    /// Step 1 of signing in with the account's email, when no other device
+    /// is at hand: the server mails it a 6-digit code (404: no account has
+    /// that email).
+    pub async fn request_code(&self, email: &str) -> Result<(), ApiError> {
+        let body = json!({ "email": email.trim(), "existing": true });
+        self.raw(reqwest::Method::POST, "/v1/auth/code", Some(&body), None).await.map(|_| ())
+    }
+
+    /// Step 2: the mailed code signs this computer in (401: wrong or expired).
+    pub async fn verify_code(&self, email: &str, code: &str) -> Result<User, ApiError> {
+        let body = json!({ "email": email.trim(), "code": code.trim(), "device": self.device_name() });
+        let data = self.raw(reqwest::Method::POST, "/v1/auth/verify", Some(&body), None).await?;
+        let tokens: Tokens = serde_json::from_value(data).map_err(|_| ApiError::Status(502, "the server's answer made no sense".to_owned()))?;
+        Ok(self.adopt(tokens))
+    }
+
+    /// Puts an email on the signed-in account, so it can be found again:
+    /// step 1 mails a code to it (409: another account has it).
+    pub async fn add_email(&self, email: &str) -> Result<(), ApiError> {
+        self.call(reqwest::Method::POST, "/v1/me/email", Some(json!({ "email": email.trim() }))).await.map(|_| ())
+    }
+
+    /// Step 2: the mailed code; the account has that email from now on.
+    pub async fn confirm_email(&self, email: &str, code: &str) -> Result<User, ApiError> {
+        let body = json!({ "email": email.trim(), "code": code.trim() });
+        let data = self.call(reqwest::Method::POST, "/v1/me/email/verify", Some(body)).await?;
+        let user: User = serde_json::from_value(data).map_err(|_| ApiError::Status(502, "the server's answer made no sense".to_owned()))?;
+        // (Not while a refresh is under way: its new tokens must not be written over.)
+        let _one = self.refreshing.lock().await;
+        let next = lock(&self.account).clone().filter(|account| account.user.id == user.id || user.id.is_empty()).map(|mut account| {
+            account.user.email = user.email.clone();
+            if user.name.is_some() {
+                account.user.name = user.name.clone();
+            }
+            account
+        });
+        if next.is_some() {
+            self.keep(next);
+        }
+        Ok(user)
+    }
+
     /// A fresh access token, refreshing once for everyone waiting; `None`
     /// when signed out. `refused`: an access token the server just turned
     /// down, so the one kept is renewed even if it looks good (unless it is

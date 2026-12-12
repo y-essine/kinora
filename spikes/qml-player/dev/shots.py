@@ -5,7 +5,7 @@ D-Bus: no window on the desktop, no sound, no network.
 
 KEY=VALUE pairs go into the app's environment (KQ_DJ_DEMO, KQ_LIB_DEMO, ...).
 Steps run in order after the window is up: `wait:SECONDS`, `shot[:SUFFIX]`,
-`move:X,Y`, `click:X,Y`, `type:TEXT`, `key:NAME`, `scroll:X,Y,CLICKS`. Without
+`move:X,Y`, `click:X,Y`, `type:TEXT`, `typefile:PATH`, `key:NAME`, `scroll:X,Y,CLICKS`. Without
 steps: wait 2.5 s, then one picture.
 """
 import glob, os, shutil, signal, subprocess, sys, time
@@ -80,6 +80,10 @@ try:
             point(f"scroll {clicks}")
         elif what == "type":
             subprocess.run(["wtype", "-s", "120", "-d", "25", arg], env=env)
+        elif what == "typefile":
+            # (What a file holds at that moment: a code that only exists once the app asked for it.)
+            with open(arg) as f:
+                subprocess.run(["wtype", "-s", "120", "-d", "25", f.read().strip()], env=env)
         elif what == "key":
             subprocess.run(["wtype", "-s", "120", "-k", arg], env=env)
     if app.poll() is not None:
