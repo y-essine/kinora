@@ -83,7 +83,11 @@ Window {
     title: dj.hasTrack ? dj.title + " · " + dj.artist + " – Kinora" : "Kinora DJ"
 
     Kinora.WindowExposure { id: exposure; window: root }
-    onSeenChanged: dj.windowSeen(seen)
+    onSeenChanged: {
+        dj.windowSeen(seen);
+        // (Off screen, the library is not synced on a timer.)
+        mine.setOnScreen(seen);
+    }
 
     Kinora.DjController {
         id: dj

@@ -1032,25 +1032,48 @@ pub fn cache_dir() -> PathBuf {
         .join("kinora-qml")
 }
 
-/// Whether the connection the default route goes over counts its data, as
-/// NetworkManager has it (a phone's hotspot does). `KQ_METERED=yes|no` says
-/// so instead. Not known: not metered.
+/// Whether a connection counts its data, from what NetworkManager says of
+/// it: its `Metered` property (1 yes, 3 guessed yes; 0 unknown, 2 and 4 no),
+/// and the primary connection's name and kind. A phone's hotspot counts even
+/// when nothing marks it (an iPhone's is "iPhone de ..." / "...'s iPhone",
+/// tethering over Bluetooth or a modem always is one).
+pub fn metered_of(metered: u32, name: &str, kind: &str) -> bool {
+    matches!(metered, 1 | 3) || name.to_lowercase().contains("iphone") || matches!(kind, "bluetooth" | "gsm" | "cdma")
+}
+
+/// What NetworkManager says over D-Bus: (`Metered`, the primary connection's name, its kind).
+#[cfg(target_os = "linux")]
+fn network_manager() -> Option<(u32, String, String)> {
+    use zbus::blocking::{Connection, Proxy};
+    use zbus::zvariant::OwnedObjectPath;
+    const NAME: &str = "org.freedesktop.NetworkManager";
+    let bus = Connection::system().ok()?;
+    let manager = Proxy::new(&bus, NAME, "/org/freedesktop/NetworkManager", NAME).ok()?;
+    let metered: u32 = manager.get_property("Metered").ok()?;
+    let primary: Option<OwnedObjectPath> = manager.get_property("PrimaryConnection").ok();
+    let (name, kind) = primary
+        .filter(|path| path.as_str() != "/")
+        .and_then(|path| {
+            let active = Proxy::new(&bus, NAME, path, "org.freedesktop.NetworkManager.Connection.Active").ok()?;
+            Some((active.get_property::<String>("Id").unwrap_or_default(), active.get_property::<String>("Type").unwrap_or_default()))
+        })
+        .unwrap_or_default();
+    Some((metered, name, kind))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn network_manager() -> Option<(u32, String, String)> {
+    None
+}
+
+/// Whether the connection counts its data, as NetworkManager has it over
+/// D-Bus (a phone's hotspot does, see [`metered_of`]). `KQ_METERED=yes|no`
+/// says so instead. Not known (no NetworkManager): not metered.
 pub fn connection_is_metered() -> bool {
     if let Ok(said) = std::env::var("KQ_METERED") {
         return matches!(said.as_str(), "yes" | "1" | "true");
     }
-    let run = |program: &str, arguments: &[&str]| {
-        let out = std::process::Command::new(program).args(arguments).stdin(std::process::Stdio::null()).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-    };
-    let Some(route) = run("ip", &["route", "show", "default"]) else {
-        return false;
-    };
-    let mut words = route.lines().next().unwrap_or("").split_whitespace();
-    let Some(device) = words.by_ref().skip_while(|word| *word != "dev").nth(1) else {
-        return false;
-    };
-    run("nmcli", &["-g", "GENERAL.METERED", "device", "show", device]).is_some_and(|answer| answer.trim().starts_with("yes"))
+    network_manager().is_some_and(|(metered, name, kind)| metered_of(metered, &name, &kind))
 }
 
 #[cfg(test)]
@@ -1061,6 +1084,19 @@ mod tests {
 
     use super::*;
     use crate::engine::api::Pcm;
+
+    #[test]
+    fn a_hotspot_counts_its_data_even_unmarked() {
+        assert!(metered_of(1, "Home", "802-11-wireless") && metered_of(3, "Home", "802-11-wireless"));
+        for free in [0, 2, 4] {
+            assert!(!metered_of(free, "Home", "802-11-wireless"));
+            assert!(!metered_of(free, "Wired connection 1", "802-3-ethernet"));
+            assert!(metered_of(free, "iPhone de yessine", "802-11-wireless"));
+            assert!(metered_of(free, "Sam's iPhone", "802-11-wireless"));
+            assert!(metered_of(free, "Phone", "bluetooth") && metered_of(free, "Modem", "gsm"));
+        }
+        assert!(!metered_of(0, "", ""));
+    }
 
     #[test]
     fn a_tone_lands_in_its_band() {

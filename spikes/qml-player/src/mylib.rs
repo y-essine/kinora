@@ -141,6 +141,10 @@ pub struct Lib {
     /// Liked songs are downloaded and kept (only here, never synced).
     #[serde(default = "yes")]
     pub download_likes: bool,
+    /// Friends and messages are on (only here, never synced). Off: nothing
+    /// of them is asked of the server, and their sections are not shown.
+    #[serde(default = "yes")]
+    pub social: bool,
 }
 
 fn yes() -> bool {
@@ -153,7 +157,7 @@ fn split(name: &str) -> (&str, &str) {
 
 impl Lib {
     pub fn new() -> Self {
-        Self { download_likes: true, ..Self::default() }
+        Self { download_likes: true, social: true, ..Self::default() }
     }
 
     /// What is kept in `path`; a missing or damaged file is an empty library.
@@ -671,7 +675,7 @@ pub mod tests {
         assert!(again.is_dirty() && !again.download_likes);
         std::fs::write(&path, "{ not json").unwrap();
         assert_eq!(Lib::load(&path), Lib::new());
-        assert!(Lib::new().download_likes);
+        assert!(Lib::new().download_likes && Lib::new().social);
         assert_ne!(new_id(1.7e12), new_id(1.7e12));
         assert!(new_id(1.7e12).chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

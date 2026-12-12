@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
@@ -125,6 +125,9 @@ pub enum Error {
     /// The link no longer works (403, 404, 410): resolve the song again.
     Expired,
     Cancelled,
+    /// The server pushed back (a bot or sign-in check, too many requests):
+    /// the background queue stops for hours.
+    Blocked(String),
     Failed(String),
 }
 
@@ -134,6 +137,7 @@ impl std::fmt::Display for Error {
             Self::Metered => f.write_str("metered connection"),
             Self::Expired => f.write_str("the link expired"),
             Self::Cancelled => f.write_str("cancelled"),
+            Self::Blocked(why) => write!(f, "held back: {why}"),
             Self::Failed(why) => f.write_str(why),
         }
     }
@@ -189,6 +193,9 @@ struct Pins {
     held: Option<Held>,
     /// The queue was started (once).
     started: bool,
+    /// The server pushed back: nothing is fetched in the background until
+    /// then (Unix seconds; kept, so a restart does not try sooner).
+    blocked_until: u64,
 }
 
 /// What `.pinned.json` says.
@@ -198,6 +205,8 @@ struct PinnedFile {
     ids: Vec<String>,
     #[serde(default)]
     on_metered: bool,
+    #[serde(default)]
+    blocked_until: u64,
 }
 
 /// The connection, as the download queue of the pinned songs needs it.
@@ -216,6 +225,9 @@ pub enum Held {
     Offline,
     /// The connection counts its data, and the pins are not fetched on such.
     Metered,
+    /// The server pushed back (a bot or sign-in check, too many requests):
+    /// the queue waits for hours.
+    Blocked,
 }
 
 /// How the download queue of the pinned songs is doing.
@@ -249,8 +261,12 @@ pub trait PinSource: Send + Sync + 'static {
 /// The download queue's waits.
 #[derive(Debug, Clone, Copy)]
 pub struct Pace {
-    /// Between two songs: the queue is in no hurry, and a server is not hammered.
+    /// Between two songs, at least: the queue is in no hurry, and a server is not hammered.
     pub gap: Duration,
+    /// ...and at most: each pause is somewhere between the two, never the same twice in a row.
+    pub gap_most: Duration,
+    /// How long the queue stops once the server pushed back.
+    pub blocked: Duration,
     /// How often a held queue looks at the connection again.
     pub held: Duration,
     /// How often it looks whether what is played has been fetched.
@@ -264,7 +280,9 @@ pub struct Pace {
 impl Default for Pace {
     fn default() -> Self {
         Self {
-            gap: Duration::from_secs(2),
+            gap: Duration::from_secs(20),
+            gap_most: Duration::from_secs(60),
+            blocked: Duration::from_secs(6 * 3600),
             held: Duration::from_secs(20),
             busy: Duration::from_millis(500),
             retry: Duration::from_secs(30),
@@ -300,6 +318,28 @@ struct PartMap {
     chunk: u64,
     key: String,
     done: Vec<u32>,
+}
+
+/// A pause somewhere between `least` and `most`, different each time.
+fn between(least: Duration, most: Duration) -> Duration {
+    use std::hash::{BuildHasher, Hasher};
+    let spread = most.saturating_sub(least).as_millis() as u64;
+    if spread == 0 {
+        return least;
+    }
+    // (std's per-process random keys, and the clock: no generator to carry.)
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    least + Duration::from_millis(hasher.finish() % (spread + 1))
+}
+
+/// Whether what a server or a lookup said is it pushing back: a bot or
+/// sign-in check, or too many requests.
+pub fn pushed_back(said: &str) -> bool {
+    let said = said.to_lowercase();
+    ["not a bot", "sign in to confirm", "login_required", "sign in to continue", "429", "too many requests", "rate limit", "rate-limit"]
+        .iter()
+        .any(|mark| said.contains(mark))
 }
 
 fn safe_id(id: &str) -> bool {
@@ -360,7 +400,7 @@ impl AudioCache {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
             if name.ends_with(".part") || name.ends_with(".part.map") {
                 if modified.elapsed().is_ok_and(|age| age > STALE_PART) {
                     let _ = std::fs::remove_file(&path);
@@ -396,6 +436,11 @@ impl AudioCache {
             }
         }
         Some(entry.path.clone())
+    }
+
+    /// The size of a song's whole file, in bytes; `None` when it is not (all) here.
+    pub fn bytes_of(&self, id: &str) -> Option<u64> {
+        self.inner().complete.get(id).map(|entry| entry.size)
     }
 
     /// The size limit, in bytes (for the songs that are not pinned).
@@ -561,10 +606,11 @@ impl AudioCache {
         inner.pins.order = kept.ids.into_iter().filter(|id| safe_id(id)).collect();
         inner.pins.set = inner.pins.order.iter().cloned().collect();
         inner.pins.on_metered = kept.on_metered;
+        inner.pins.blocked_until = kept.blocked_until;
     }
 
     fn write_pins(&self, pins: &Pins) {
-        let kept = PinnedFile { ids: pins.order.clone(), on_metered: pins.on_metered };
+        let kept = PinnedFile { ids: pins.order.clone(), on_metered: pins.on_metered, blocked_until: pins.blocked_until };
         let Ok(text) = serde_json::to_string(&kept) else {
             return;
         };
@@ -734,8 +780,29 @@ impl AudioCache {
         let _ = tokio::time::timeout(most, self.wake.notified()).await;
     }
 
+    /// How much longer the queue stays stopped after the server pushed back.
+    pub fn blocked_for(&self) -> Option<Duration> {
+        let until = self.inner().pins.blocked_until;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        (until > now).then(|| Duration::from_secs(until - now))
+    }
+
+    fn block(&self, long: Duration) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let mut inner = self.inner();
+        inner.pins.blocked_until = now + long.as_secs().max(1);
+        inner.pins.held = Some(Held::Blocked);
+        self.write_pins(&inner.pins);
+    }
+
     /// One step of the download queue.
     async fn download_next(self: &Arc<Self>, source: &Arc<dyn PinSource>, pace: Pace) {
+        if let Some(left) = self.blocked_for() {
+            self.hold(Some(Held::Blocked));
+            // (Not woken by a new like: the stop is for the whole queue.)
+            tokio::time::sleep(left.min(Duration::from_secs(600))).await;
+            return;
+        }
         let id = match self.next_pinned() {
             Ok(id) => id,
             Err(wait) => {
@@ -772,7 +839,7 @@ impl AudioCache {
             match &outcome {
                 // (Cancelled: unpinned, or asked for by a deck and dropped
                 // with its queue. Not the song's fault.)
-                Ok(_) | Err(Error::Cancelled) => {
+                Ok(_) | Err(Error::Cancelled) | Err(Error::Blocked(_)) => {
                     inner.pins.failed.remove(&id);
                 }
                 Err(_) => {
@@ -783,9 +850,15 @@ impl AudioCache {
             }
         }
         source.ended(&id, &outcome);
-        tokio::time::sleep(pace.gap).await;
+        if matches!(outcome, Err(Error::Blocked(_))) {
+            // The first push-back stops the queue: no second try, no other song.
+            self.block(pace.blocked);
+            return;
+        }
+        tokio::time::sleep(between(pace.gap, pace.gap_most)).await;
     }
 
+    // (One song at a time: the loop awaits each before it looks for the next.)
     async fn download_pinned(self: &Arc<Self>, id: &str, source: &Arc<dyn PinSource>) -> Result<PathBuf, Error> {
         if let Some(path) = self.path_of(id) {
             return Ok(path);
@@ -838,6 +911,7 @@ impl AudioCache {
         match response.status().as_u16() {
             206 => {}
             200 if start == 0 => {}
+            429 => return Err(Error::Blocked("too many requests".into())),
             403 | 404 | 410 => return Err(Error::Expired),
             code => return Err(Error::Failed(format!("answered {code}"))),
         }
@@ -879,6 +953,7 @@ impl AudioCache {
                 .and_then(|text| text.rsplit('/').next())
                 .and_then(|total| total.parse().ok())
                 .ok_or_else(|| Error::Failed("no size".into())),
+            429 => Err(Error::Blocked("too many requests".into())),
             403 | 404 | 410 => Err(Error::Expired),
             200 => Err(Error::Failed("no ranges".into())),
             code => Err(Error::Failed(format!("answered {code}"))),
@@ -1409,6 +1484,8 @@ mod tests {
         link: Mutex<Link>,
         /// Songs that have no stream.
         broken: Mutex<HashSet<String>>,
+        /// Songs the server answers with a bot check.
+        checked: Mutex<HashSet<String>>,
         located: Mutex<Vec<String>>,
         ended: Mutex<Vec<(String, bool)>>,
     }
@@ -1420,6 +1497,7 @@ mod tests {
                 size: size as u64,
                 link: Mutex::new(link),
                 broken: Mutex::new(HashSet::new()),
+                checked: Mutex::new(HashSet::new()),
                 located: Mutex::new(Vec::new()),
                 ended: Mutex::new(Vec::new()),
             })
@@ -1437,7 +1515,9 @@ mod tests {
     impl PinSource for Owner {
         fn locate(&self, id: String) -> Answer<Result<Source, Error>> {
             self.located.lock().unwrap().push(id.clone());
-            let found = if self.broken.lock().unwrap().contains(&id) {
+            let found = if self.checked.lock().unwrap().contains(&id) {
+                Err(Error::Blocked("Sign in to confirm you're not a bot".into()))
+            } else if self.broken.lock().unwrap().contains(&id) {
                 Err(Error::Failed("no stream".into()))
             } else {
                 Ok(Source { url: self.url.clone(), headers: Vec::new(), size: Some(self.size), ext: "webm".into(), key: "251".into() })
@@ -1458,6 +1538,8 @@ mod tests {
     fn quick() -> Pace {
         Pace {
             gap: Duration::from_millis(5),
+            gap_most: Duration::from_millis(15),
+            blocked: Duration::from_secs(3600),
             held: Duration::from_millis(20),
             busy: Duration::from_millis(10),
             retry: Duration::from_millis(150),
@@ -1566,6 +1648,52 @@ mod tests {
         // Pinned later (a song was liked): fetched too, without a new start.
         cache.set_pinned(&ids(&["queue-eeeee", "queue-aaaaa", "queue-bbbbb", "queue-ccccc", "queue-ddddd"]));
         wait("the new one", || cache.path_of("queue-eeeee").is_some());
+    }
+
+    #[test]
+    fn the_first_push_back_stops_the_queue_for_hours() {
+        let rig = Rig::new("queue-blocked");
+        let body = pattern(CHUNK as usize);
+        let server = serve(body.clone());
+        let cache = rig.cache(DEFAULT_LIMIT, false);
+        let owner = Owner::new(&server, body.len(), Link::Free);
+        owner.checked.lock().unwrap().insert("stop-bbbbbb".into());
+        cache.start_downloads(owner.clone(), quick());
+        cache.set_pinned(&ids(&["stop-aaaaaa", "stop-bbbbbb", "stop-cccccc"]));
+        wait("stopped", || cache.downloads().held == Some(Held::Blocked));
+        let requests = server.stats.requests.load(Ordering::SeqCst);
+        // Not tried again, the next one not started, a new like not either.
+        cache.set_pinned(&ids(&["stop-dddddd", "stop-aaaaaa", "stop-bbbbbb", "stop-cccccc"]));
+        cache.poke_downloads();
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(owner.located(), ids(&["stop-aaaaaa", "stop-bbbbbb"]), "asked once, and nothing after it");
+        assert_eq!(server.stats.requests.load(Ordering::SeqCst), requests, "not a request more");
+        assert!(cache.path_of("stop-aaaaaa").is_some() && cache.path_of("stop-cccccc").is_none());
+        let state = cache.downloads();
+        assert_eq!((state.held, state.failed, state.active), (Some(Held::Blocked), 0, None));
+        assert!(cache.blocked_for().is_some_and(|left| left > Duration::from_secs(3000)), "for hours");
+        // A restart does not try sooner: the stop is kept with the pins.
+        let again = rig.cache(DEFAULT_LIMIT, false);
+        assert!(again.blocked_for().is_some_and(|left| left > Duration::from_secs(3000)));
+        // What is played is not the queue: it is still fetched when asked for.
+        assert!(matches!(finish(&rig, again.fetch("stop-cccccc", source(&server, Some(body.len() as u64)), Priority::Now).unwrap()), State::Done(_)));
+    }
+
+    #[test]
+    fn a_push_back_is_told_from_another_failure_and_the_pauses_vary() {
+        for said in ["Sign in to confirm you're not a bot", "YouTube asked to confirm this is not a bot", "HTTP Error 429: Too Many Requests", "LOGIN_REQUIRED"] {
+            assert!(pushed_back(said), "{said}");
+        }
+        for said in ["Video unavailable", "the link expired", "timed out", "it has no file to fetch, only a stream"] {
+            assert!(!pushed_back(said), "{said}");
+        }
+        let (least, most) = (Duration::from_secs(20), Duration::from_secs(60));
+        let pauses: Vec<Duration> = (0..40).map(|_| between(least, most)).collect();
+        assert!(pauses.iter().all(|pause| *pause >= least && *pause <= most));
+        assert!(pauses.iter().collect::<HashSet<_>>().len() > 10, "not the same pause every time");
+        assert_eq!(between(least, least), least);
+        let pace = Pace::default();
+        assert!(pace.gap >= Duration::from_secs(20) && pace.gap_most <= Duration::from_secs(60) && pace.blocked >= Duration::from_secs(3 * 3600));
     }
 
     #[test]

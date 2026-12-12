@@ -123,7 +123,19 @@ impl audio_cache::PinSource for PinsOf {
             let Some(tracks) = tracks else {
                 return Err(audio_cache::Error::Cancelled);
             };
-            let resolved = tracks.resolve(&id, Prio::Later, false).await.map_err(audio_cache::Error::Failed)?;
+            // In the background, a bot check is not answered with the
+            // account: it stops the queue (and one that was just seen while
+            // playing does too). Nothing else is tried either: the lookup is
+            // the one that plays, with its one client.
+            if tracks.resolver.bot_check_held() {
+                return Err(audio_cache::Error::Blocked(resolver::Error::BotCheck.to_string()));
+            }
+            let request = Request { video: id.clone(), prio: Prio::Later, hls: false, cookies: None };
+            let resolved = tracks.resolver.resolve(request).await.map_err(|error| match error {
+                resolver::Error::BotCheck => audio_cache::Error::Blocked(error.to_string()),
+                resolver::Error::Other(why) if audio_cache::pushed_back(&why) => audio_cache::Error::Blocked(why),
+                resolver::Error::Other(why) => audio_cache::Error::Failed(why),
+            })?;
             match resolved.kind {
                 Kind::Direct(direct) => Ok(Source {
                     url: direct.url.clone(),

@@ -37,6 +37,8 @@ pub mod qobject {
         #[qproperty(QString, sync_state)]
         /// Liked songs are downloaded and kept on this computer.
         #[qproperty(bool, download_likes)]
+        /// Friends and messages are on (Settings).
+        #[qproperty(bool, social_on)]
         /// There is an audio cache to keep them in (not in the demo).
         #[qproperty(bool, offline_supported)]
         /// "12 of 80 songs · 340 MB · Downloading".
@@ -77,6 +79,12 @@ pub mod qobject {
         fn poll(self: Pin<&mut MyLibrary>);
         #[qinvokable]
         fn set_download_likes_to(self: Pin<&mut MyLibrary>, on: bool);
+        /// Friends and messages on or off.
+        #[qinvokable]
+        fn set_social_to(self: Pin<&mut MyLibrary>, on: bool);
+        /// The window is on screen (or not): off screen, nothing is synced on a timer.
+        #[qinvokable]
+        fn set_on_screen(self: Pin<&mut MyLibrary>, on: bool);
         /// Deletes the downloaded songs and turns the downloads off. They stay liked.
         #[qinvokable]
         fn remove_downloads(self: Pin<&mut MyLibrary>);
@@ -96,6 +104,7 @@ pub struct MyLibraryRust {
     revision: i32,
     sync_state: QString,
     download_likes: bool,
+    social_on: bool,
     offline_supported: bool,
     offline_line: QString,
     downloaded_json: QString,
@@ -189,6 +198,7 @@ impl qobject::MyLibrary {
     pub fn poll(mut self: Pin<&mut Self>) {
         let offline = lib::offline();
         self.as_mut().set_download_likes(offline.enabled);
+        self.as_mut().set_social_on(lib::social_on());
         self.as_mut().set_offline_supported(offline.supported);
         self.as_mut().set_offline_line(qs(&offline.line));
         self.as_mut().set_downloaded_count(offline.on_disk.len() as i32);
@@ -255,6 +265,15 @@ impl qobject::MyLibrary {
 
     pub fn sync_now(self: Pin<&mut Self>) {
         lib::sync_now();
+    }
+
+    pub fn set_social_to(mut self: Pin<&mut Self>, on: bool) {
+        lib::set_social(on);
+        self.as_mut().set_social_on(on);
+    }
+
+    pub fn set_on_screen(self: Pin<&mut Self>, on: bool) {
+        lib::set_visible(on);
     }
 
     pub fn set_download_likes_to(self: Pin<&mut Self>, on: bool) {
