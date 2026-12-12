@@ -118,9 +118,11 @@ Kinora.KinoraApi {
     }
 
     // ------------------------------------------------------------- looking
+    property double lastLook: 0
     function refresh() {
         if (!signedIn)
             return;
+        lastLook = Date.now();
         refreshed();
         get("/v1/me/profile", (ok, data, status) => {
             unreachable = status === 0;
@@ -291,14 +293,15 @@ Kinora.KinoraApi {
         forget();
         refresh();
     }
-    Component.onCompleted: refresh()
+    // (Signed in already while this was made: asked for then.)
+    Component.onCompleted: if (lastLook === 0) refresh()
 
     // The socket came back: what was missed is asked for.
     property Connections account: Connections {
         target: social.connect
         function onLiveChanged() {
-            // (Not at the start: the first look is already on its way.)
-            if (social.connect.live && (social.loaded || social.unreachable))
+            // (Not at the start, when everything was just asked for.)
+            if (social.connect.live && Date.now() - social.lastLook > 10000)
                 social.refresh();
         }
     }

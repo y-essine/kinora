@@ -42,7 +42,7 @@ Item {
         });
     }
 
-    onActiveChanged: if (active) { chats.want(); chats.refresh(); }
+    onActiveChanged: if (active) { if (chats.wanted) chats.refresh(); else chats.want(); }
     Component.onCompleted: if (active) chats.want()
     onRequestsChanged: if (open && open.request !== requests) openId = ""
     // (A request that was accepted is in the inbox now.)

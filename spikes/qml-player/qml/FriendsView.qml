@@ -67,7 +67,7 @@ Item {
         });
     }
 
-    onActiveChanged: if (active) { social.want(); social.refresh(); }
+    onActiveChanged: if (active) { if (social.wanted) social.refresh(); else social.want(); }
     Component.onCompleted: if (active) social.want()
     Timer { id: wait; interval: 260; onTriggered: friends.search() }
 
