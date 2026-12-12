@@ -47,6 +47,23 @@ Ported in four steps, one commit each. Server contracts (branch `spike/ios`): `s
     Storage (Download liked songs, Remove downloads, Cached songs + Clear).
   - Tests: `cargo test mylib` (merge, conflicts, chunks, another account, a damaged file), the pinned cache
     in `audio_cache.rs`. Checked against a local kinora-server both ways with a made-up second device.
+- **2. Friends.**
+  - `src/social_bridge.rs` is QML's `KinoraApi`: `request(method, path, body)` answers in `answered(ticket,
+    status, json)` through the account's one client, and `pushed(json)` hands on what the socket says about
+    people (`message`, `read`, `follow`, `accepted`, `now`, `unread`; `socket::social_of`). Only `/v1/` paths
+    outside `/v1/auth/` are let through. `qml/Social.qml` wraps it for the screens: the listener's own card,
+    the follow requests, what friends play, the suggestions, the unread counts, and every action.
+  - Screens: the rail's "Friends" (badge: follow requests). Left: people search, Follow requests, Friends
+    listening (live, with a play button), Suggested. Right: a profile (`ProfilePane.qml`: follow / unfollow /
+    requested, followers and following lists, remove a follower, block, report, what they play, profile song,
+    playlists and liked songs, all playable), a friend's playlist (`FriendPlaylist.qml`: play, shuffle, save
+    as one's own), the listener's own profile with Edit profile (`ProfileEdit.qml`: name, bio, profile song
+    from what plays, Public profile, Share what I listen to, Blocked accounts). One pane under 820 px.
+  - What plays here is told to friends (`/v1/me/now`: on a new song, play and pause, every 10 min; not while
+    this computer is a remote for another device, not with "Share what I listen to" off).
+  - Tests: `social_calls_go_out_as_the_account_with_one_refresh_between_them`,
+    `what_the_socket_says_about_people_reaches_the_screen`, `only_what_is_about_people_is_handed_on`
+    (`connect/socket.rs`), `social_bridge::tests`.
 
 ### 2026-12-10: Kinora account and Kinora Connect
 

@@ -14,18 +14,23 @@ Item {
     required property var mine
     // The window's one question sheet.
     required property var ask
-    // Which section is open: "home" or "music".
+    // The social side of the Kinora account (Social).
+    required property var social
+    // The song that is heard: { id, title, artist, cover, duration }; id "" for none.
+    property var heard: ({ id: "", title: "", artist: "", cover: "", duration: 0 })
+    // Which section is open: "home", "music" or "friends".
     property string section: "home"
     // On screen. Home is only asked for once it is.
     property bool active: true
 
-    readonly property bool typing: field.typing
+    readonly property bool typing: field.typing || friendsPage.typing
     // The sections' rail: icons only in a narrow window.
     readonly property bool railWide: width >= 1180
     readonly property real stageWidth: width - rail.width
     readonly property var sections: [
         { key: "home", icon: "home", label: "Home", badge: 0 },
-        { key: "music", icon: "heart", label: "Your music", badge: 0 }
+        { key: "music", icon: "heart", label: "Your music", badge: 0 },
+        { key: "friends", icon: "people", label: "Friends", badge: social.unread.follow_requests || 0 }
     ]
     // The library's controller, for Settings (the account lives there).
     readonly property alias controller: library
@@ -214,6 +219,10 @@ Item {
         target: view.mine
         function onSaid(text) { notice.say(text); }
     }
+    Connections {
+        target: view.social
+        function onSaid(text) { notice.say(text); }
+    }
 
     // ---------------------------------------------------------- the sections
     SideRail {
@@ -354,6 +363,22 @@ Item {
                 opacity: shown ? 1 : 0
                 visible: opacity > 0
                 enabled: shown
+                Behavior on opacity { NumberAnimation { duration: Theme.fast } }
+            }
+
+            FriendsView {
+                id: friendsPage
+                readonly property bool shown: !view.searching && view.section === "friends"
+                anchors.fill: parent
+                social: view.social
+                mine: view.mine
+                view: view
+                ask: view.ask
+                active: shown && view.active
+                opacity: shown ? 1 : 0
+                visible: opacity > 0
+                enabled: shown
+                onSettingsRequested: view.settingsRequested()
                 Behavior on opacity { NumberAnimation { duration: Theme.fast } }
             }
 

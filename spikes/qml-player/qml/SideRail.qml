@@ -117,14 +117,16 @@ Item {
                     id: count
                     readonly property int number: entry.modelData.badge || 0
                     visible: number > 0
-                    anchors.verticalCenter: rail.expanded ? parent.verticalCenter : undefined
-                    x: rail.expanded ? parent.width - width - 10 : parent.width - width - 6
-                    y: rail.expanded ? 0 : 5
-                    width: Math.max(18, countText.implicitWidth + 10)
-                    height: 18
-                    radius: 9
+                    // (On the icon's corner when only the icon shows.)
+                    x: rail.expanded ? parent.width - width - 10 : parent.width - width - 1
+                    y: rail.expanded ? Math.round((parent.height - height) / 2) : 1
+                    width: Math.max(height, countText.implicitWidth + (rail.expanded ? 10 : 8))
+                    height: rail.expanded ? 18 : 15
+                    radius: height / 2
                     color: Theme.accent
-                    Text { id: countText; anchors.centerIn: parent; text: count.number > 99 ? "99+" : count.number; color: Theme.accentInk; font.pixelSize: 11; font.weight: Font.Bold }
+                    border.width: rail.expanded ? 0 : 2
+                    border.color: Theme.bg
+                    Text { id: countText; anchors.centerIn: parent; text: count.number > 99 ? "99+" : count.number; color: Theme.accentInk; font.pixelSize: rail.expanded ? 11 : 9; font.weight: Font.Bold }
                 }
                 MouseArea { id: area; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: rail.picked(entry.modelData.key) }
 

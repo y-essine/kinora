@@ -108,6 +108,31 @@ Window {
         return { id: dj.hasTrack ? (a ? dj.idA : dj.idB) : "", title: a ? dj.titleA : dj.titleB, artist: a ? dj.artistA : dj.artistB,
                  cover: a ? dj.coverA : dj.coverB, duration: dj.duration };
     }
+    // The friends and messages of the Kinora account.
+    Social {
+        id: social
+        connect: connect
+        onSaid: text => { if (root.view !== "library") toast.say(text); }
+    }
+    // What plays here is told to the friends who may see it: on a new song,
+    // on play and pause, and again now and then (the server forgets after 15 minutes).
+    readonly property string nowKey: remote || heard.id.length === 0 || dj.phase === "idle" ? "" : heard.id + (dj.phase === "paused" ? "-" : "+")
+    onNowKeyChanged: nowSoon.restart()
+    Timer {
+        id: nowSoon
+        interval: 2000
+        onTriggered: {
+            if (root.nowKey.length > 0)
+                social.tellNow(root.heard, dj.phase !== "paused");
+            else if (!root.remote)
+                social.tellNow(null, false);
+        }
+    }
+    Timer { interval: 600000; repeat: true; running: root.nowKey.endsWith("+"); onTriggered: social.tellNow(root.heard, true) }
+    Connections {
+        target: social
+        function onLoadedChanged() { if (social.loaded) nowSoon.restart(); }
+    }
     readonly property bool heardLiked: heard.id.length > 0 && mine.liked[heard.id] === true
 
     ToneProbe { id: probeA; source: dj.coverA }
@@ -336,6 +361,8 @@ Window {
         connect: connect
         mine: mine
         ask: ask
+        social: social
+        heard: root.heard
         onSettingsRequested: settings.open = true
         active: root.view === "library"
         opacity: root.view === "library" ? 1 : 0

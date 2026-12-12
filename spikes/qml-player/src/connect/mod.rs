@@ -57,6 +57,14 @@ static POKE: Mutex<Option<Sender<Command>>> = Mutex::new(None);
 /// Tells the Qt side that [`view`], [`status`] or the notices changed.
 static WAKE: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
 
+/// What the account's socket said that is not about devices (messages,
+/// follows, what friends play: `docs/social.md`), as it came, until the
+/// screen takes it.
+static SOCIAL: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static SOCIAL_WAKE: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
+/// More than this unread by the screen: the oldest go (it asks the server again anyway).
+const SOCIAL_KEPT: usize = 200;
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -236,6 +244,29 @@ pub fn view() -> View {
 
 pub fn take_notices() -> Vec<String> {
     SHARED.get().map(|shared| std::mem::take(&mut *lock(&shared.notices))).unwrap_or_default()
+}
+
+/// From the socket: one social event, as its JSON.
+pub fn pushed(event: String) {
+    {
+        let mut waiting = lock(&SOCIAL);
+        if waiting.len() >= SOCIAL_KEPT {
+            waiting.remove(0);
+        }
+        waiting.push(event);
+    }
+    if let Some(wake) = lock(&SOCIAL_WAKE).as_ref() {
+        wake();
+    }
+}
+
+/// Who to tell (on any thread) that [`take_social`] has something.
+pub fn on_social(call: Box<dyn Fn() + Send>) {
+    *lock(&SOCIAL_WAKE) = Some(call);
+}
+
+pub fn take_social() -> Vec<String> {
+    std::mem::take(&mut *lock(&SOCIAL))
 }
 
 /// Something asked on the screen, for the driver.

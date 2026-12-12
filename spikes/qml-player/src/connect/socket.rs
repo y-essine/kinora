@@ -69,6 +69,14 @@ fn read(text: &str, ready: bool) -> Option<Result<Event, End>> {
     }
 }
 
+/// A text from the server that is about people, not devices (a message, a
+/// follow, what a friend plays, the unread counts): it goes to the screen as
+/// it is. Anything else unknown is dropped.
+pub fn social_of(text: &str) -> Option<&str> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    matches!(value.get("t")?.as_str()?, "message" | "read" | "follow" | "accepted" | "now" | "unread").then_some(text)
+}
+
 fn text(value: String) -> Message {
     Message::Text(value.into())
 }
@@ -111,7 +119,11 @@ async fn session(
                         events(event);
                     }
                     Some(Err(end)) => break end,
-                    None => {}
+                    None => {
+                        if is_ready && let Some(event) = social_of(said.as_str()) {
+                            super::pushed(event.to_owned());
+                        }
+                    }
                 }
             }
             message = out.recv() => {
@@ -244,6 +256,14 @@ mod tests {
                 ("POST", "/v1/auth/logout") => (204, Value::Null),
                 ("PATCH", path) if path.starts_with("/v1/me/devices/") && bearer == Some(current.as_str()) => (200, json!({ "devices": [] })),
                 ("PATCH", _) => (401, json!({ "message": "unauthorized" })),
+                // The social side: anything under a user or the account, as the account.
+                (_, path) if (path.starts_with("/v1/users/") || path.starts_with("/v1/me/") || path.starts_with("/v1/conversations")) && bearer != Some(current.as_str()) => {
+                    (401, json!({ "message": "unauthorized" }))
+                }
+                ("GET", "/v1/users/search?q=mi") => (200, json!([{ "id": "u2", "name": "mira" }])),
+                ("POST", "/v1/users/mira/follow") => (200, json!({ "following": "requested" })),
+                ("DELETE", "/v1/users/mira/follow") => (204, Value::Null),
+                ("GET", "/v1/users/hidden/followers") => (403, json!({ "error": "forbidden", "message": "this profile is private" })),
                 _ => (404, json!({ "message": "not found" })),
             }
         }
@@ -479,5 +499,67 @@ mod tests {
         assert!(!w.store.signed_in());
         assert_eq!(w.store.rename("Again").await, Err(ApiError::SignedOut));
         w.end();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn social_calls_go_out_as_the_account_with_one_refresh_between_them() {
+        use reqwest::Method;
+        let w = world("social").await;
+        assert_eq!(w.store.call(Method::GET, "/v1/users/search?q=mi", None).await, Err(ApiError::SignedOut));
+        w.store.claim("ABC123").await.unwrap();
+        w.until("up", |w| w.ready.load(Ordering::Acquire)).await;
+        assert_eq!(w.store.call(Method::GET, "/v1/users/search?q=mi", None).await.unwrap()[0]["name"], "mira");
+        // The access token ends while three screens ask at once: one refresh, and all three answered.
+        w.mock.issued.fetch_add(1, Ordering::SeqCst);
+        let before = w.mock.refreshes.load(Ordering::SeqCst);
+        let (found, followed, hidden) = tokio::join!(
+            w.store.call(Method::GET, "/v1/users/search?q=mi", None),
+            w.store.call(Method::POST, "/v1/users/mira/follow", None),
+            w.store.call(Method::GET, "/v1/users/hidden/followers", None),
+        );
+        assert_eq!(w.mock.refreshes.load(Ordering::SeqCst) - before, 1, "one refresh for the three");
+        assert_eq!(found.unwrap()[0]["id"], "u2");
+        assert_eq!(followed.unwrap()["following"], "requested");
+        assert_eq!(hidden, Err(ApiError::Status(403, "this profile is private".into())));
+        // Nothing in an answer (204) is no error.
+        assert_eq!(w.store.call(Method::DELETE, "/v1/users/mira/follow", None).await, Ok(Value::Null));
+        // The refresh token was used once: the one kept now is the server's newest.
+        let sent: Vec<Value> = w.mock.requests.lock().unwrap().iter().filter(|(what, _)| what == "POST /v1/auth/refresh").map(|(_, body)| body["refresh"].clone()).collect();
+        let mut once = sent.clone();
+        once.dedup();
+        assert_eq!(sent, once, "no refresh token is sent twice");
+        w.end();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_the_socket_says_about_people_reaches_the_screen() {
+        let w = world("pushed").await;
+        w.store.claim("ABC123").await.unwrap();
+        w.until("up", |w| w.ready.load(Ordering::Acquire) && w.mock.say.lock().unwrap().is_some()).await;
+        w.say(json!({ "t": "message", "message": { "id": 77123, "conversation": "c-pushed", "text": "hi" }, "conversation": null }));
+        w.say(json!({ "t": "something.new", "id": 1 }));
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            seen.extend(crate::connect::take_social());
+            if seen.iter().any(|event: &String| event.contains("c-pushed")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(seen.iter().any(|event| event.contains("c-pushed")), "the message is handed on as it came");
+        assert!(!seen.iter().any(|event| event.contains("something.new")));
+        w.end();
+    }
+
+    #[test]
+    fn only_what_is_about_people_is_handed_on() {
+        for t in ["message", "read", "follow", "accepted", "now", "unread"] {
+            let text = json!({ "t": t }).to_string();
+            assert_eq!(social_of(&text), Some(text.as_str()));
+        }
+        for t in ["devices", "pong", "ready", "command", "whatever"] {
+            assert_eq!(social_of(&json!({ "t": t }).to_string()), None);
+        }
+        assert_eq!(social_of("not json"), None);
     }
 }

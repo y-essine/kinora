@@ -39,6 +39,8 @@ mod mylib_sync;
 mod resolver;
 #[allow(dead_code)]
 mod services;
+#[allow(dead_code)]
+mod social_bridge;
 mod sources;
 mod timing;
 mod tracks;
