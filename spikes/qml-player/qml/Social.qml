@@ -10,7 +10,15 @@ Kinora.KinoraApi {
 
     // The Kinora account (ConnectController): signed in or not, the socket.
     required property var connect
-    readonly property bool signedIn: connect.available && connect.signedIn
+    // Friends and messages are on (Settings). Off: nothing here asks the
+    // server anything, and what the socket says is left alone.
+    property bool on: true
+    readonly property bool signedIn: on && connect.available && connect.signedIn
+    // The Friends section was opened once: its lists are asked for from then
+    // on (before, only the listener's card and the counts on the rail are).
+    property bool wanted: false
+    // The window is on screen: only then is anything asked for again on a timer.
+    property bool seen: true
 
     // The listener's own card: UserCard & { share_listening }; null until known.
     property var me: null
@@ -40,6 +48,11 @@ Kinora.KinoraApi {
     property var waiting: ({})
 
     function send(method, path, body, done) {
+        if (!on) {
+            if (done)
+                done(false, null, 0);
+            return;
+        }
         const ticket = request(method, path, body === undefined || body === null ? "" : JSON.stringify(body));
         if (done)
             waiting[ticket] = done;
@@ -117,15 +130,29 @@ Kinora.KinoraApi {
             }
         });
         get("/v1/me/unread", (ok, data) => { if (ok) unread = data; });
+        if (wanted)
+            refreshLists();
+    }
+    function refreshLists() {
         refreshRequests();
         refreshNow();
         get("/v1/users/suggested", (ok, data) => { if (ok) suggested = data; });
     }
+    // The Friends section is on screen for the first time.
+    function want() {
+        if (wanted)
+            return;
+        wanted = true;
+        if (signedIn)
+            refreshLists();
+    }
     function refreshRequests() {
-        get("/v1/me/requests", (ok, data) => { if (ok) requests = data; });
+        if (wanted)
+            get("/v1/me/requests", (ok, data) => { if (ok) requests = data; });
     }
     function refreshNow() {
-        get("/v1/me/friends/now", (ok, data) => { if (ok) friendsNow = data; });
+        if (wanted)
+            get("/v1/me/friends/now", (ok, data) => { if (ok) friendsNow = data; });
     }
 
     function forget() {
@@ -237,6 +264,8 @@ Kinora.KinoraApi {
         } catch (err) {
             return;
         }
+        if (!signedIn)
+            return;
         if (e.t === "unread") {
             unread = { messages: e.messages || 0, requests: e.requests || 0, follow_requests: e.follow_requests || 0 };
         } else if (e.t === "follow" && e.user) {
@@ -248,7 +277,7 @@ Kinora.KinoraApi {
             said(shown(e.user) + " accepted your follow request");
             touched(e.user.name);
             refreshNow();
-        } else if (e.t === "now" && e.user) {
+        } else if (e.t === "now" && e.user && wanted) {
             const others = friendsNow.filter(n => n.user.id !== e.user.id);
             friendsNow = e.now ? [Object.assign({ user: e.user }, e.now)].concat(others) : others;
         } else if (e.t === "message" && e.message) {
@@ -268,7 +297,8 @@ Kinora.KinoraApi {
     property Connections account: Connections {
         target: social.connect
         function onLiveChanged() {
-            if (social.connect.live)
+            // (Not at the start: the first look is already on its way.)
+            if (social.connect.live && (social.loaded || social.unreachable))
                 social.refresh();
         }
     }

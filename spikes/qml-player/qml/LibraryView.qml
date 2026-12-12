@@ -25,11 +25,17 @@ Item {
     // On screen. Home is only asked for once it is.
     property bool active: true
 
-    readonly property bool typing: field.typing || friendsPage.typing || messagesPage.typing || sendSheet.typing
+    readonly property bool typing: field.typing || (friendsPage.item !== null && friendsPage.item.typing)
+        || (messagesPage.item !== null && messagesPage.item.typing) || (sendSheet.item !== null && sendSheet.item.typing)
+    // Friends and messages are on (Settings): their sections are in the rail.
+    readonly property bool sociable: social.on
     // The sections' rail: icons only in a narrow window.
     readonly property bool railWide: width >= 1180
     readonly property real stageWidth: width - rail.width
-    readonly property var sections: [
+    readonly property var sections: !sociable ? [
+        { key: "home", icon: "home", label: "Home", badge: 0 },
+        { key: "music", icon: "heart", label: "Your music", badge: 0 }
+    ] : [
         { key: "home", icon: "home", label: "Home", badge: 0 },
         { key: "music", icon: "heart", label: "Your music", badge: 0 },
         { key: "friends", icon: "people", label: "Friends", badge: social.unread.follow_requests || 0 },
@@ -230,7 +236,7 @@ Item {
         target: view.chats
         function onArrived(message) {
             const me = view.social.me;
-            if (!me || message.author === me.id || (view.active && view.section === "messages" && messagesPage.openId === message.conversation))
+            if (!me || message.author === me.id || (view.active && view.section === "messages" && messagesPage.item !== null && messagesPage.item.openId === message.conversation))
                 return;
             const from = view.chats.find(message.conversation);
             if (from && !from.request)
@@ -380,41 +386,91 @@ Item {
                 Behavior on opacity { NumberAnimation { duration: Theme.fast } }
             }
 
-            FriendsView {
+            // Friends and Messages are made the first time they are opened,
+            // off the frame that opens them, and kept from then on; turned
+            // off in Settings, they are let go.
+            Loader {
                 id: friendsPage
+                // (Inside the component, `view` is the page's own property: the library goes by this name.)
+                readonly property var host: view
                 readonly property bool shown: !view.searching && view.section === "friends"
+                property bool once: false
+                // What to do with it once it is there (a profile asked for from a chat).
+                property var then: null
+                function with_(act) {
+                    if (item !== null)
+                        act(item);
+                    else {
+                        then = act;
+                        once = true;
+                    }
+                }
+                onShownChanged: if (shown) once = true
+                Component.onCompleted: if (shown) once = true
+                onLoaded: {
+                    if (then)
+                        then(item);
+                    then = null;
+                }
                 anchors.fill: parent
-                social: view.social
-                mine: view.mine
-                view: view
-                ask: view.ask
-                active: shown && view.active
-                opacity: shown ? 1 : 0
+                active: once && view.sociable
+                asynchronous: true
+                opacity: shown && status === Loader.Ready ? 1 : 0
                 visible: opacity > 0
                 enabled: shown
-                canMessage: true
-                onSettingsRequested: view.settingsRequested()
-                onMessageRequested: user => { view.go("messages"); messagesPage.openWith(user); }
                 Behavior on opacity { NumberAnimation { duration: Theme.fast } }
+                sourceComponent: FriendsView {
+                    social: friendsPage.host.social
+                    mine: friendsPage.host.mine
+                    view: friendsPage.host
+                    ask: friendsPage.host.ask
+                    active: friendsPage.shown && friendsPage.host.active
+                    canMessage: true
+                    onSettingsRequested: friendsPage.host.settingsRequested()
+                    onMessageRequested: user => { friendsPage.host.go("messages"); messagesPage.with_(page => page.openWith(user)); }
+                }
             }
 
-            MessagesView {
+            Loader {
                 id: messagesPage
+                // (Inside the component, `view` is the page's own property: the library goes by this name.)
+                readonly property var host: view
                 readonly property bool shown: !view.searching && view.section === "messages"
+                property bool once: false
+                property var then: null
+                function with_(act) {
+                    if (item !== null)
+                        act(item);
+                    else {
+                        then = act;
+                        once = true;
+                    }
+                }
+                onShownChanged: if (shown) once = true
+                Component.onCompleted: if (shown) once = true
+                onLoaded: {
+                    if (then)
+                        then(item);
+                    then = null;
+                }
                 anchors.fill: parent
-                social: view.social
-                chats: view.chats
-                mine: view.mine
-                view: view
-                ask: view.ask
-                active: shown && view.active
-                opacity: shown ? 1 : 0
+                active: once && view.sociable
+                asynchronous: true
+                opacity: shown && status === Loader.Ready ? 1 : 0
                 visible: opacity > 0
                 enabled: shown
-                onSettingsRequested: view.settingsRequested()
-                onProfileRequested: name => { view.go("friends"); friendsPage.openProfile(name); }
-                onComposeRequested: sendSheet.openFor(null)
                 Behavior on opacity { NumberAnimation { duration: Theme.fast } }
+                sourceComponent: MessagesView {
+                    social: messagesPage.host.social
+                    chats: messagesPage.host.chats
+                    mine: messagesPage.host.mine
+                    view: messagesPage.host
+                    ask: messagesPage.host.ask
+                    active: messagesPage.shown && messagesPage.host.active
+                    onSettingsRequested: messagesPage.host.settingsRequested()
+                    onProfileRequested: name => { messagesPage.host.go("friends"); friendsPage.with_(page => page.openProfile(name)); }
+                    onComposeRequested: sendSheet.openFor(null)
+                }
             }
 
             LibrarySearch {
@@ -445,11 +501,25 @@ Item {
         onSendRequested: song => sendSheet.openFor(song)
     }
 
-    // Who a song goes to, or who to write to.
-    SendSheet {
+    // Who a song goes to, or who to write to (made the first time it is asked for).
+    Loader {
         id: sendSheet
-        social: view.social
-        chats: view.chats
-        onPicked: user => { view.go("messages"); messagesPage.openWith(user); }
+        readonly property var host: view
+        property bool once: false
+        function openFor(song) {
+            once = true;
+            if (item !== null)
+                item.openFor(song);
+        }
+        anchors.fill: parent
+        active: once && view.sociable
+        sourceComponent: SendSheet {
+            social: sendSheet.host.social
+            chats: sendSheet.host.chats
+            onPicked: user => { sendSheet.host.go("messages"); messagesPage.with_(page => page.openWith(user)); }
+        }
     }
+
+    // (Turned off while one of them was in front: back to the songs.)
+    onSociableChanged: if (!sociable && (section === "friends" || section === "messages")) go("music")
 }

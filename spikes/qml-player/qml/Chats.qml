@@ -13,13 +13,21 @@ QtObject {
     property var requests: []
     property bool loaded: false
     property bool unreachable: false
+    // Messages (or "Send to a friend") was opened once: the lists are asked for from then on.
+    property bool wanted: false
+    function want() {
+        if (wanted)
+            return;
+        wanted = true;
+        refresh();
+    }
     // A message came in (or went out from another device), for an open chat.
     signal arrived(var message)
     // The other side read up to there.
     signal seen(string conversation, var upto)
 
     function refresh() {
-        if (!social.signedIn)
+        if (!social.signedIn || !wanted)
             return;
         social.get("/v1/conversations?requests=0", (ok, data, status) => {
             unreachable = status === 0;
@@ -154,6 +162,7 @@ QtObject {
             else
                 chats.refresh();
             chats.arrived(message);
+            // (Its sound, toast and badge come from here even before Messages was opened.)
         }
         function onMessagesRead(conversation, upto) {
             chats.change(conversation, { seen: upto });
@@ -173,5 +182,4 @@ QtObject {
             chats.refresh();
         }
     }
-    Component.onCompleted: refresh()
 }

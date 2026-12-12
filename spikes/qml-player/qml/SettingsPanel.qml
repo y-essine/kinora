@@ -311,6 +311,32 @@ Item {
                     }
                 }
 
+                // ------------------------------------------------- friends
+                Item { width: 1; height: 14 }
+                Heading { text: "Friends" }
+
+                Rectangle {
+                    width: parent.width
+                    height: sociable.height
+                    radius: 14
+                    color: Theme.surface2
+                    border.width: 1
+                    border.color: Theme.line
+
+                    Line {
+                        id: sociable
+                        title: "Friends and messages"
+                        note: panel.mine.socialOn ? "People, profiles, what friends play and messages, with your Kinora account"
+                                                  : "Off: nothing of them is loaded or asked for"
+                        Switch {
+                            anchors.verticalCenter: parent.verticalCenter
+                            name: "Friends and messages"
+                            on: panel.mine.socialOn
+                            onFlipped: on => panel.mine.setSocialTo(on)
+                        }
+                    }
+                }
+
                 // ------------------------------------------------- storage
                 Item { width: 1; height: 14 }
                 Heading { text: "Storage" }

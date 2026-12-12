@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Window
 
 // Someone's picture: a small record. Its label is the cover of their
 // profile song when they have one, else a colour of their own (from their
@@ -56,7 +57,8 @@ Item {
             anchors.fill: parent
             visible: avatar.cover.length > 0
             radius: width / 2
-            decode: 128
+            // (As large as it is drawn, no more: a 30 px label is not a 128 px picture.)
+            decode: Math.max(48, Math.ceil(width * Screen.devicePixelRatio / 32) * 32)
             sourceA: avatar.cover
             empty: label.color
         }

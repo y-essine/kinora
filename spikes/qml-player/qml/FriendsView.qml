@@ -67,11 +67,13 @@ Item {
         });
     }
 
-    onActiveChanged: if (active) social.refresh()
+    onActiveChanged: if (active) { social.want(); social.refresh(); }
+    Component.onCompleted: if (active) social.want()
     Timer { id: wait; interval: 260; onTriggered: friends.search() }
 
-    // What friends play is asked for again now and then while this is open.
-    Timer { interval: 60000; repeat: true; running: friends.active && friends.social.signedIn; onTriggered: friends.social.refreshNow() }
+    // What friends play comes over the socket; while this is open and on
+    // screen it is also asked for now and then (what stopped is forgotten).
+    Timer { interval: 60000; repeat: true; running: friends.active && friends.social.signedIn && friends.social.seen; onTriggered: friends.social.refreshNow() }
 
     // ----------------------------------------------------------- signed out
     Column {

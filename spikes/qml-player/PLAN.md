@@ -40,7 +40,14 @@ Ported in four steps, one commit each. Server contracts (branch `spike/ios`): `s
     is QML's `MyLibrary`.
   - Offline: the engine changes of `spike/ios` b72b9bc and 590c867 (`audio_cache.rs`, `tracks.rs`,
     `services.rs`): the liked songs are pinned, downloaded in the background, never dropped and not counted
-    in the 2 GB limit. On the desktop they download on any connection (no Wi-Fi rule).
+    in the 2 GB limit. The download queue is gentle on YouTube, because the installed app has the user's
+    account and home address: one song at a time, 20 to 60 s (random) between two (`Pace::gap..gap_most`),
+    never with the account's cookies and no other lookup than the one that plays (`tracks.rs`, `PinsOf`); the
+    first bot check, sign-in check or 429 stops the whole queue for 6 hours, kept in `.pinned.json` over a
+    restart (`Error::Blocked`, `Held::Blocked`); never on a connection that counts its data
+    (`waveform::connection_is_metered`: NetworkManager's `Metered` over D-Bus, and any connection named
+    "iPhone" or tethered over Bluetooth or a modem); at most 4 GB (`mylib_sync::PINNED_CAP`, `capped`): over
+    it the newest likes are kept and the row in Settings says so.
   - Screens: a rail of sections on the left of the library (`SideRail.qml`; icons only under 1180 px),
     "Your music" (`MyMusic.qml`: Liked songs and playlists, two panes), a heart and a menu on every song
     (`SongRow.qml`, `SongMenu.qml`, the search rows, the player bar and the mini bar; key L), Settings >
@@ -81,6 +88,20 @@ Ported in four steps, one commit each. Server contracts (branch `spike/ios`): `s
     already has that email."). Adding an email keeps the sign-in (same tokens, the socket is not restarted).
   - Tests: `an_email_code_signs_in_and_an_email_is_added_without_signing_out` (`connect/socket.rs`),
     `what_went_wrong_with_an_email_is_said_as_on_the_phone`, `an_email_is_told_from_something_else`.
+- **What it costs when unused** (measured: see the end of this entry).
+  - Friends, Messages and "Send to a friend" are Loaders in `LibraryView.qml` (asynchronous), made the first
+    time they are opened; the chat pane the first time a conversation is. At startup only the listener's
+    card and the unread counts are asked for (two calls); the lists come with the section (`Social.want`,
+    `Chats.want`).
+  - Nothing is polled: unread counts and what friends play come over the Connect socket (`unread`, `now`).
+    The one timer of Friends (60 s, what friends play) runs only while that section is in front and the
+    window on screen. The library sync's 60 s turn runs only while signed in and on screen
+    (`mylib_sync::set_visible`); a change made here still goes up at once. Signed out, no timer runs.
+  - Avatars are decoded at the size they are drawn (`Avatar.qml`), covers at 128 to 160 px, through the
+    disk cache of `cpp/net_cache.cpp`.
+  - Settings > Friends > "Friends and messages" (on by default, kept in `kinora-library.json`, never
+    synced): off, `Social.send` refuses every call, the socket's news about people is dropped, the screens
+    are unloaded and the rail shows Home and Your music only.
 - **Not ported:** live sessions and the Spotify import (out of scope); picking a profile song from a search
   (it is set from what plays); push notifications (the phone has none either).
 - **Checking it:** a local kinora-server on a throwaway database (`KINORA_LOG_CODES=1`), the app with

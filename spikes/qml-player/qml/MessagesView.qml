@@ -19,7 +19,7 @@ Item {
     signal composeRequested()
 
     readonly property bool split: width >= 820
-    readonly property bool typing: chat.typing
+    readonly property bool typing: chat.item !== null && chat.item.typing
     // The requests are listed, not the inbox.
     property bool requests: false
     property string openId: ""
@@ -42,7 +42,8 @@ Item {
         });
     }
 
-    onActiveChanged: if (active) chats.refresh()
+    onActiveChanged: if (active) { chats.want(); chats.refresh(); }
+    Component.onCompleted: if (active) chats.want()
     onRequestsChanged: if (open && open.request !== requests) openId = ""
     // (A request that was accepted is in the inbox now.)
     onOpenChanged: if (open && open.request !== requests) requests = open.request === true
@@ -228,20 +229,30 @@ Item {
         height: parent.height
         visible: messages.social.signedIn && (messages.split || messages.openId.length > 0)
 
-        ChatPane {
+        // (Made when a conversation is first opened, kept from then on.)
+        Loader {
             id: chat
+            // (Inside the component, `messages` is the pane's own list: this view goes by this name.)
+            readonly property var host: messages
+            property bool once: false
+            readonly property bool wanted: messages.open !== null
+            onWantedChanged: if (wanted) once = true
+            Component.onCompleted: if (wanted) once = true
             anchors.fill: parent
-            visible: messages.open !== null
-            social: messages.social
-            chats: messages.chats
-            mine: messages.mine
-            view: messages.view
-            ask: messages.ask
-            conversation: messages.open
-            active: messages.active && visible
-            narrow: !messages.split
-            onClosed: messages.openId = ""
-            onProfileRequested: name => messages.profileRequested(name)
+            active: once
+            visible: wanted
+            sourceComponent: ChatPane {
+                social: chat.host.social
+                chats: chat.host.chats
+                mine: chat.host.mine
+                view: chat.host.view
+                ask: chat.host.ask
+                conversation: chat.host.open
+                active: chat.host.active && chat.visible
+                narrow: !chat.host.split
+                onClosed: chat.host.openId = ""
+                onProfileRequested: name => chat.host.profileRequested(name)
+            }
         }
 
         Column {

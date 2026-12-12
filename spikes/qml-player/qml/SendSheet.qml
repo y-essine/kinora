@@ -50,6 +50,7 @@ Item {
         found = [];
         sending = "";
         open = true;
+        chats.want();
         field.forceActiveFocus();
         if (social.me)
             social.get(social.user(social.me.name) + "/following", (ok, data) => { if (ok) friends = data; });

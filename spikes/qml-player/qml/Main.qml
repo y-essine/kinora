@@ -116,6 +116,8 @@ Window {
     Social {
         id: social
         connect: connect
+        on: mine.socialOn
+        seen: root.seen
         onSaid: text => { if (root.view !== "library") toast.say(text); }
     }
     Chats {
@@ -125,7 +127,7 @@ Window {
     // What plays here is told to the friends who may see it: on a new song,
     // on play and pause, and again now and then (the server forgets after 15 minutes).
     readonly property string nowKey: remote || heard.id.length === 0 || dj.phase === "idle" ? "" : heard.id + (dj.phase === "paused" ? "-" : "+")
-    onNowKeyChanged: nowSoon.restart()
+    onNowKeyChanged: if (social.signedIn) nowSoon.restart()
     Timer {
         id: nowSoon
         interval: 2000
@@ -136,7 +138,7 @@ Window {
                 social.tellNow(null, false);
         }
     }
-    Timer { interval: 600000; repeat: true; running: root.nowKey.endsWith("+"); onTriggered: social.tellNow(root.heard, true) }
+    Timer { interval: 600000; repeat: true; running: root.nowKey.endsWith("+") && social.signedIn; onTriggered: social.tellNow(root.heard, true) }
     Connections {
         target: social
         function onLoadedChanged() { if (social.loaded) nowSoon.restart(); }
