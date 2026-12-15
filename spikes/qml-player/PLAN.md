@@ -25,6 +25,65 @@ key claims checked by hand. [checked] = verified in code or data; [likely] = rea
   - Library calls retry once with freshly read cookies on "not logged in".
 - **Not a bug:** echo beat vs live rate. A deck always eases home to rate 1 before it is the outgoing one.
 
+### 2026-12-15: Watch mode
+
+A second mode beside Music, for watching YouTube videos. The rail has a Music | Watch switch (Ctrl+1, Ctrl+2,
+Ctrl+Tab; kept in `window.ini`). Watch mode is one lazy `Loader` in `Main.qml`: a session that only plays music
+never builds it, its controller or its mpv. Never two things sounding: a video that starts pauses the DJ, music
+that starts pauses the video (and takes the media keys back).
+
+- **Data.** `kinora-core/src/watch.rs` (rustypipe: search, a video's page with likes, chapters and "up next",
+  a channel, a playlist, the subscriptions feed; `chapters_in` reads chapters from a description).
+  `kstream` hands the player response's captions (`Caption`, WebVTT links), author, description and views, and
+  picks a picture by height (`Playback::heights`, `video_at`: avc1 up to 1080p first, because it is what
+  hardware decodes everywhere). The account only reads feeds; playback is anonymous as before.
+- **Playback.** Not a DASH manifest: the picture's link is mpv's file and the sound is `audio-files`, the same
+  path for the local fixtures and for YouTube; a live stream is its HLS link. Another quality is the other link
+  at the same second. `MpvItem` grew what a video needs (speed, mute, captions, chapters, frame step, scrub,
+  `ended`). A file opened before the item was drawn once had no picture (mpv: "No render context set"), so
+  `load` waits for the renderer's first frame.
+- **Fast start.** Left on Auto at 720p or more, a video starts on its 360p picture (`Play.start`) and the sharp
+  one takes over once the first frame shows (`MpvItem::sharpen`: mpv's `video-add … select`, the sound never
+  stops); a quality the user picked plays from its first frame, and so does 480p and below (metered). A DASH
+  manifest was tried for this and dropped: mpv's reader (ffmpeg) opens every rendition before the first frame
+  and then keeps one, it does not adapt (seen with a local manifest of the fixtures). The streams are looked up
+  ahead (`Backend::warm`) when the pointer rests 250 ms on a card or the keys are on it, and for the next
+  video when 20 s are left: once per video an hour, never metered, never for a whole screen of cards; a click
+  during a lookup waits for it instead of asking twice. mpv plays at its first frame (`cache-pause-initial=no`).
+  Each start is timed: `Watch: first frame in N ms (lookup M ms, warm yes/no)` on stderr and in the dev log.
+- **`src/watch.rs`, `src/watch_bridge.rs`.** `Backend` is YouTube (`CoreBackend`) or the fixtures
+  (`DemoBackend`, `KQ_WATCH_DEMO`). What was watched and how far is local (`cache/watch/seen.json`: Continue
+  watching, History, every card's red bar, resume); Home's feed is kept 15 min. `WatchController` is QML's side.
+- **Screens** (`qml/Watch*.qml`): Home (Continue watching, Subscriptions, Watch later, Recommended), Subscriptions,
+  History, search (channels, playlists, videos; a pasted link plays), a channel, a playlist played as a queue,
+  and the player: auto-hiding controls and pointer, chapters on the seek bar and under the description (whose
+  timestamps and links can be clicked), menu for quality / speed / captions / autoplay, theater, fullscreen,
+  a countdown card to the next video, and the video kept in a corner card while browsing.
+- **System.** MPRIS: the one player shows the video while it has the controls (`media_session::video`).
+  The screen stays awake while a video plays, asked twice because desktops differ: Wayland's idle-inhibit on the
+  window's surface (`WindowExposure.keepAwake` in `cpp/mpv_item.cpp`; what Hyprland and the shell's idle monitor
+  honour, and nothing owns `org.freedesktop.ScreenSaver` here) and D-Bus (`src/idle.rs`: ScreenSaver's `Inhibit`,
+  else the portal's). `KQ_NO_INHIBIT` turns both off. On a metered connection Auto is 480p with a note in the controls (`waveform::connection_is_metered`;
+  `run.sh` and the installed launcher still force `KQ_METERED=no`).
+- **Live reload (dev).** With `KQ_LIVE=1` and `KQ_QML_DIR` (what `dev/watch.sh` sets), `LiveReload`
+  (`cpp/mpv_item.cpp`) watches the QML folder; 150 ms after a save Watch mode's view is let go, the component
+  cache cleared and the view built again where it was (section, page, search, queue, the open video at its
+  second), and stderr says `qml reloaded in N ms` or the error (save again to retry). Music mode's screens and
+  `Main.qml` itself still need a restart. For Rust, `vps-quick.sh` builds without the tests. A `[profile.fast]`
+  (this crate at O1, incremental, 256 units; what it depends on at O3) was measured and left out: after a
+  one-line change it took 624 s against 460 s for release (VPS under load both times), and its first build 27 min.
+- **Keys:** K/Space, J/L 10 s, Left/Right 5 s, Up/Down volume (the wheel scrolls, it never changes the volume), M, C, F, T (theater), I (corner), `<` `>` speed,
+  `,` `.` one frame when paused, 0-9, Home/End, N/P next/previous, `/` search, Esc one step back.
+- **Offline dev path:** `dev/watch-fixtures.sh` makes the videos (ffmpeg `testsrc2`/`sine`, chapters, captions)
+  and a made-up feed; `dev/watch.sh [SCENE]` runs the app on them with its own XDG dirs, no sound, no inhibit,
+  its own MPRIS name; `KQ_WATCH_SCENE` scripts the screens for pictures (steps in `WatchView.qml`).
+- **Not tested against YouTube** (by rule, only fixtures): the VisionOs links as mpv's file + `audio-files`,
+  caption links, rustypipe's search / channel / playlist / details / subscriptions / Watch later, live HLS,
+  the 360p start with the sharp picture taking over, and what the lookups ahead save.
+- **Later:** SponsorBlock (one GET per video, skip segments on the seek bar: cheap), send a video to a friend
+  (the chat's song message with a video id: cheap), storyboard previews on the seek bar, a pop-out PiP window,
+  marking videos watched on the account (not done on purpose: the account only reads).
+
 ### 2026-12-12: the account's features from the iPhone app
 
 Ported in four steps, one commit each. Server contracts (branch `spike/ios`): `spikes/backend/src/library.rs`,
