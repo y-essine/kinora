@@ -113,6 +113,7 @@ Item {
         }
 
         ListView {
+            SmoothScroll {}
             id: list
             anchors { top: head.bottom; topMargin: 10; bottom: parent.bottom }
             x: messages.view.gutter - 8

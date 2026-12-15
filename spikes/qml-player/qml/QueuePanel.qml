@@ -141,6 +141,7 @@ Item {
     }
 
     ListView {
+        SmoothScroll {}
         id: list
 
         anchors {

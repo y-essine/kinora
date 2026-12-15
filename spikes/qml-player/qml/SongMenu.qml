@@ -69,6 +69,7 @@ Item {
         MouseArea { anchors.fill: parent; hoverEnabled: true }
 
         Flickable {
+            SmoothScroll {}
             anchors { fill: parent; margins: 6 }
             contentHeight: items.height
             clip: true

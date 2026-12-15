@@ -114,6 +114,7 @@ Item {
         }
 
         Flickable {
+            SmoothScroll {}
             anchors { top: head.bottom; left: parent.left; right: parent.right; bottom: parent.bottom }
             contentHeight: body.height + 32
             clip: true

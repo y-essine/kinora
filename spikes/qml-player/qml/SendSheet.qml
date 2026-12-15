@@ -170,6 +170,7 @@ Item {
         }
 
         ListView {
+            SmoothScroll {}
             id: list
             anchors { top: box.bottom; topMargin: 8; bottom: parent.bottom; bottomMargin: 10; left: parent.left; leftMargin: 8; right: parent.right; rightMargin: 8 }
             clip: true

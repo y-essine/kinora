@@ -113,6 +113,7 @@ Item {
     }
 
     ListView {
+        SmoothScroll {}
         id: list
 
         readonly property real gutter: search.view.gutter

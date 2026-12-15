@@ -68,9 +68,7 @@ Item {
         cursorShape: Qt.PointingHandCursor
         onPressed: mouse => { held = -1; take(mouse.x); }
         onPositionChanged: mouse => { if (pressed) take(mouse.x); }
-        onWheel: wheel => {
-            const step = slider.steps > 0 ? 1 / slider.steps : 0.05;
-            slider.moved(Math.max(0, Math.min(1, slider.value + (wheel.angleDelta.y > 0 ? step : -step))));
-        }
+        // A wheel passing over it scrolls what is around it, it doesn't move it.
+        onWheel: wheel => wheel.accepted = false
     }
 }

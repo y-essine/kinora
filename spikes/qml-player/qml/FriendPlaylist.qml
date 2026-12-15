@@ -106,6 +106,7 @@ Item {
     }
 
     ListView {
+        SmoothScroll {}
         id: rows
         anchors { top: head.bottom; topMargin: 8; bottom: parent.bottom }
         x: pane.view.gutter - 8

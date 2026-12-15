@@ -35,6 +35,7 @@ Item {
     }
 
     Flickable {
+        SmoothScroll {}
         anchors.fill: parent
         contentHeight: form.height + 40
         clip: true

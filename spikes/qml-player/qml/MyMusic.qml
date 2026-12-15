@@ -56,6 +56,7 @@ Item {
         visible: music.split || !music.inside
 
         Flickable {
+            SmoothScroll {}
             anchors.fill: parent
             contentHeight: side.height + 24
             clip: true
@@ -280,6 +281,7 @@ Item {
         }
 
         ListView {
+            SmoothScroll {}
             id: list
             anchors { top: head.bottom; bottom: parent.bottom }
             x: music.view.gutter - 8

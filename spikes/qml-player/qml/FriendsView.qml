@@ -140,6 +140,7 @@ Item {
         }
 
         Flickable {
+            SmoothScroll {}
             anchors { top: box.bottom; topMargin: 10; bottom: parent.bottom; left: parent.left; right: parent.right }
             contentHeight: column.height + 24
             clip: true

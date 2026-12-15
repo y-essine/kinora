@@ -57,6 +57,7 @@ Item {
     }
 
     ListView {
+        SmoothScroll {}
         id: list
         y: 40
         width: parent.width

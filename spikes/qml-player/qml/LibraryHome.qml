@@ -131,6 +131,7 @@ Item {
     }
 
     GridView {
+        SmoothScroll {}
         id: grid
 
         readonly property bool nearEnd: contentHeight > 0 && contentY + height > originY + contentHeight - cellHeight * 2
@@ -451,6 +452,7 @@ Item {
                     }
                 }
                 ListView {
+                    SmoothScroll {}
                     width: parent.width
                     height: visible ? 34 : 0
                     visible: !home.bare && home.phase === "ready" && home.chips.length > 1

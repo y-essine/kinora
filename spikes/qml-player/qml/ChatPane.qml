@@ -171,6 +171,7 @@ Item {
 
     // ------------------------------------------------------ the messages
     ListView {
+        SmoothScroll {}
         id: list
         anchors { top: head.bottom; topMargin: 7; bottom: foot.top; left: parent.left; right: parent.right }
         clip: true

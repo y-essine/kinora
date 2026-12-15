@@ -108,6 +108,7 @@ Item {
 
     // ----------------------------------------------------------- the profile
     Flickable {
+        SmoothScroll {}
         id: scroll
         anchors.fill: parent
         visible: pane.phase === "ready" && pane.profile !== null

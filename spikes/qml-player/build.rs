@@ -9,7 +9,7 @@ use cxx_qt_build::{CxxQtBuilder, QmlFile, QmlModule};
 const QML: &[&str] = &[
     "Main", "TwoDeck", "Ambient", "Art", "BeatSync", "Controls", "Glyph", "IconButton", "NowPlaying", "PlayButton",
     "QueuePanel", "QueueRow", "Record", "SeekBar", "Shadow", "Spinner", "StatusCard", "TextButton", "TinySlider",
-    "ToggleChip", "ToneProbe", "DecksView", "DecksBoard", "DecksLane", "DecksHeader", "DecksMix",
+    "ToggleChip", "ToneProbe", "SmoothScroll", "DecksView", "DecksBoard", "DecksLane", "DecksHeader", "DecksMix",
     // The library: Home, search, and the bar that says what plays.
     "LibraryView", "LibraryHome", "LibrarySearch", "LibraryCard", "LibraryShelf", "LibraryRow", "LibraryTile",
     "LibraryIcon", "LibraryButton", "LibraryField", "LibraryChip", "LibraryNotice", "MiniPlayer",
