@@ -284,7 +284,7 @@ pub async fn mark_watched(cookies: &Path, video_id: &str) -> Result<(), Error> {
 }
 
 /// Hand the account's cookies to RustyPipe, again only when they changed.
-async fn sign_in(rp: &RustyPipe, cookies: &Path) -> Result<(), Error> {
+pub(crate) async fn sign_in(rp: &RustyPipe, cookies: &Path) -> Result<(), Error> {
     static CURRENT: Mutex<Option<String>> = Mutex::const_new(None);
     let txt = tokio::fs::read_to_string(cookies).await?;
     let mut current = CURRENT.lock().await;

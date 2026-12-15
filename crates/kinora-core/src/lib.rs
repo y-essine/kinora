@@ -21,6 +21,7 @@ pub mod player;
 pub mod playlist;
 pub mod search;
 pub mod streams;
+pub mod watch;
 pub mod youtube;
 
 use std::time::Duration;
@@ -220,6 +221,52 @@ impl Core {
             .await?
             .ok_or("No YouTube account is set up.")?;
         account::playlists(self.paths.rustypipe_dir(), cookies).await
+    }
+
+    // ---- Watching ----
+
+    /// A video's page (description, chapters, the channel, what comes next):
+    /// Up next is the account's under the same rule as [`Self::up_next`].
+    pub async fn watch_details(&self, account: &AccountConfig, video_id: &str) -> Result<watch::Details, Error> {
+        use builtin::account::{ID, PERSONAL_UP_NEXT};
+        let personal = self.account_active(account)
+            && self.extensions.value(ID, PERSONAL_UP_NEXT) == Some(SettingValue::Bool(true));
+        let cookies = if personal {
+            account.cookies().await.unwrap_or_else(|e| {
+                log::warn!("Watch: {e}");
+                None
+            })
+        } else {
+            None
+        };
+        watch::details(self.paths.rustypipe_dir(), cookies, video_id).await
+    }
+
+    /// Videos, channels and playlists for a query, anonymously.
+    pub async fn watch_search(&self, query: &str) -> Result<watch::Found, Error> {
+        watch::search(self.paths.rustypipe_dir(), query).await
+    }
+
+    /// A channel and its latest uploads, anonymously.
+    pub async fn watch_channel(&self, channel_id: &str) -> Result<watch::ChannelPage, Error> {
+        watch::channel(self.paths.rustypipe_dir(), channel_id).await
+    }
+
+    /// A playlist's videos, to play as a queue. Signed in when the account
+    /// is active ("Watch later", "Liked videos" and private playlists need it).
+    pub async fn watch_playlist(&self, account: &AccountConfig, playlist_id: &str) -> Result<watch::ListPage, Error> {
+        let cookies = if self.account_active(account) { account.cookies().await? } else { None };
+        watch::playlist(self.paths.rustypipe_dir(), cookies, playlist_id).await
+    }
+
+    /// The latest uploads of the channels the account follows. Fails without
+    /// an active account ([`Self::account_active`]).
+    pub async fn watch_subscriptions(&self, account: &AccountConfig) -> Result<Vec<watch::Clip>, Error> {
+        if !self.account_active(account) {
+            return Err("No YouTube account is in use. Connect one in the preferences.".into());
+        }
+        let cookies = account.cookies().await?.ok_or("No YouTube account is set up.")?;
+        watch::subscription_feed(self.paths.rustypipe_dir(), cookies).await
     }
 
     // ---- Search ----
