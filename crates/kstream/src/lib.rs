@@ -25,7 +25,7 @@ pub mod player;
 pub mod profile;
 pub mod visitor;
 
-pub use model::{Attempt, Playback, Stream};
+pub use model::{Attempt, Caption, Playback, Stream};
 pub use player::{PlayerOptions, Youtube};
 pub use profile::ProfileId;
 

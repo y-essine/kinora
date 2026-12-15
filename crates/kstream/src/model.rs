@@ -29,6 +29,28 @@ pub struct Playback {
     pub format_count: usize,
     /// The watch-history beacons the browser would send (see `Tracking`).
     pub tracking: Option<Tracking>,
+    /// Who uploaded it, as the player response names them.
+    pub author: String,
+    pub channel_id: String,
+    /// The description as plain text.
+    pub description: String,
+    pub views: Option<u64>,
+    /// The caption tracks YouTube offers, the uploader's own before the
+    /// automatic ones.
+    pub captions: Vec<Caption>,
+}
+
+/// One caption track of a video.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caption {
+    /// Where its WebVTT text is.
+    pub url: Url,
+    /// The language code, e.g. `en` or `pt-BR`.
+    pub lang: String,
+    /// The name to show, e.g. `English (auto-generated)`.
+    pub name: String,
+    /// Made by speech recognition.
+    pub auto: bool,
 }
 
 /// The two `s.youtube.com` beacons a browser sends so the account's watch
@@ -164,6 +186,49 @@ impl Playback {
         Vec::new()
     }
 
+    /// The picture heights a player can be given directly, highest first:
+    /// what a quality menu lists.
+    pub fn heights(&self) -> Vec<u32> {
+        let mut heights: Vec<u32> = self
+            .video
+            .iter()
+            .filter(|s| s.direct())
+            .filter_map(|s| s.height)
+            .collect();
+        heights.sort_unstable_by(|a, b| b.cmp(a));
+        heights.dedup();
+        heights
+    }
+
+    /// The video-only stream to play at `max_height` at most (the lowest one
+    /// when all are higher): H.264 up to 1080p (decoded by hardware almost
+    /// everywhere), then VP9, then AV1; within a codec the higher frame rate,
+    /// then the higher bitrate. Never HDR.
+    pub fn video_at(&self, max_height: u32) -> Option<&Stream> {
+        let heights = self.heights();
+        let height = heights
+            .iter()
+            .copied()
+            .find(|h| *h <= max_height)
+            .or(heights.last().copied())?;
+        let rank = |s: &Stream| {
+            let codec = if s.codec.starts_with("avc1") && height <= 1080 {
+                3
+            } else if s.codec.starts_with("vp09") || s.codec.starts_with("vp9") {
+                2
+            } else if s.codec.starts_with("av01") {
+                1
+            } else {
+                0
+            };
+            (codec, s.fps.unwrap_or(30).min(60), s.bitrate)
+        };
+        self.video
+            .iter()
+            .filter(|s| s.direct() && s.height == Some(height))
+            .max_by_key(|s| rank(s))
+    }
+
     /// The best original-language audio stream (Opus preferred, else AAC).
     pub fn best_audio(&self) -> Option<&Stream> {
         self.audio
@@ -239,6 +304,11 @@ impl Stream {
             && self.init_range.is_some()
             && self.index_range.is_some()
             && self.url.scheme().starts_with("http")
+    }
+
+    /// Whether a player can be handed this stream's link as it is.
+    pub fn direct(&self) -> bool {
+        !self.ciphered && !self.hdr && self.url.scheme().starts_with("http")
     }
 
     pub fn mime_type(&self) -> &str {

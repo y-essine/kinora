@@ -193,6 +193,11 @@ mod tests {
             visitor_data: None,
             format_count: 3,
             tracking: None,
+            author: String::new(),
+            channel_id: String::new(),
+            description: String::new(),
+            views: None,
+            captions: Vec::new(),
         }
     }
 
@@ -218,6 +223,33 @@ mod tests {
         let mpd = preview_manifest(&playback(), true).unwrap();
         assert!(mpd.contains(r#"id="140""#));
         assert!(!mpd.contains(r#"id="139""#));
+    }
+
+    #[test]
+    fn the_quality_menu_lists_heights_and_picks_what_hardware_decodes() {
+        let mut playback = playback();
+        let mut at = |itag, codec: &str, height, fps, bitrate| {
+            let mut s = stream(itag, &format!("video/mp4; codecs=\"{codec}\""), codec, bitrate);
+            s.height = Some(height);
+            s.fps = Some(fps);
+            playback.video.push(s);
+        };
+        at(136, "avc1.4d401f", 720, 30, 1_200_000);
+        at(247, "vp09.00.31.08", 720, 30, 900_000);
+        at(298, "avc1.4d4020", 720, 60, 2_000_000);
+        at(135, "avc1.4d401e", 480, 30, 600_000);
+        at(313, "vp09.00.50.08", 2160, 30, 12_000_000);
+        at(401, "av01.0.12M.08", 2160, 30, 9_000_000);
+        playback.video[0].height = Some(1080);
+        assert_eq!(playback.heights(), vec![2160, 1080, 720, 480]);
+        assert_eq!(playback.video_at(1080).unwrap().itag, 137);
+        // The higher frame rate of the same codec, H.264 before VP9.
+        assert_eq!(playback.video_at(720).unwrap().itag, 298);
+        assert_eq!(playback.video_at(600).unwrap().itag, 135);
+        // Nothing that low: the lowest there is.
+        assert_eq!(playback.video_at(144).unwrap().itag, 135);
+        // Above 1080p H.264 is not offered: VP9 before AV1.
+        assert_eq!(playback.video_at(4320).unwrap().itag, 313);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use reqwest::header::{ACCEPT_LANGUAGE, CONTENT_TYPE, USER_AGENT};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::model::Tracking;
+use crate::model::{Caption, Tracking};
 use crate::profile::ProfileId;
 use crate::visitor;
 use crate::{Attempt, Error, Playback, Stream};
@@ -389,6 +389,11 @@ impl Youtube {
             visitor_data: self.visitor_data(),
             format_count: formats.len(),
             tracking: parse_tracking(&json["playbackTracking"]),
+            author: text_of(&json["videoDetails"]["author"]),
+            channel_id: text_of(&json["videoDetails"]["channelId"]),
+            description: text_of(&json["videoDetails"]["shortDescription"]),
+            views: parse_u64(&json["videoDetails"]["viewCount"]),
+            captions: parse_captions(&json["captions"]),
         };
         Ok(playback)
     }
@@ -454,6 +459,49 @@ fn parse_stream(format: &Value) -> Option<Stream> {
     })
 }
 
+fn text_of(value: &Value) -> String {
+    value.as_str().unwrap_or("").to_owned()
+}
+
+/// The caption tracks of a player response (`captions`), as WebVTT links:
+/// the uploader's own tracks first, the automatic ones after.
+fn parse_captions(value: &Value) -> Vec<Caption> {
+    let Some(tracks) = value["playerCaptionsTracklistRenderer"]["captionTracks"].as_array() else {
+        return Vec::new();
+    };
+    let mut captions: Vec<Caption> = tracks
+        .iter()
+        .filter_map(|track| {
+            let mut url = Url::parse(track["baseUrl"].as_str()?).ok()?;
+            if !url.scheme().starts_with("http") {
+                return None;
+            }
+            let pairs: Vec<(String, String)> = url
+                .query_pairs()
+                .filter(|(key, _)| key != "fmt")
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect();
+            url.query_pairs_mut().clear().extend_pairs(pairs).append_pair("fmt", "vtt");
+            let lang = text_of(&track["languageCode"]);
+            let name = track["name"]["simpleText"]
+                .as_str()
+                .or_else(|| track["name"]["runs"][0]["text"].as_str())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(&lang)
+                .trim()
+                .to_owned();
+            Some(Caption {
+                url,
+                lang,
+                name,
+                auto: track["kind"].as_str() == Some("asr"),
+            })
+        })
+        .collect();
+    captions.sort_by_key(|caption| caption.auto);
+    captions
+}
+
 fn parse_tracking(value: &Value) -> Option<Tracking> {
     Some(Tracking {
         playback_url: Url::parse(value["videostatsPlaybackUrl"]["baseUrl"].as_str()?).ok()?,
@@ -500,6 +548,23 @@ fn is_hdr(format: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn caption_tracks_come_as_webvtt_links_the_uploaders_first() {
+        let captions = parse_captions(&json!({ "playerCaptionsTracklistRenderer": { "captionTracks": [
+            { "baseUrl": "https://www.youtube.com/api/timedtext?v=abc&lang=en&kind=asr&fmt=srv3",
+              "name": { "runs": [{ "text": "English (auto-generated)" }] }, "languageCode": "en", "kind": "asr" },
+            { "baseUrl": "https://www.youtube.com/api/timedtext?v=abc&lang=fr",
+              "name": { "simpleText": "French" }, "languageCode": "fr" },
+            { "baseUrl": "not a link", "languageCode": "de" },
+        ] } }));
+        assert_eq!(captions.len(), 2);
+        assert_eq!((captions[0].name.as_str(), captions[0].lang.as_str(), captions[0].auto), ("French", "fr", false));
+        assert!(captions[0].url.as_str().ends_with("v=abc&lang=fr&fmt=vtt"));
+        assert!(captions[1].auto);
+        assert!(captions[1].url.as_str().ends_with("fmt=vtt") && !captions[1].url.as_str().contains("srv3"));
+        assert!(parse_captions(&json!(null)).is_empty());
+    }
 
     #[test]
     fn parses_a_direct_stream() {
