@@ -7,6 +7,8 @@ Item {
     id: panel
 
     required property var dj
+    // The list itself, for the player that folds above it.
+    readonly property alias view: list
     property bool framed: true
     readonly property real rowHeight: 58
     // A row is in the hand: the queue waits with what the DJ says meanwhile.

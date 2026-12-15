@@ -49,6 +49,19 @@ Window {
     property bool incomingIsB: false
 
     // Where things are.
+    // Narrow window: how far the player is folded into a bar at the top
+    // (0 open, 1 folded), so the queue below it gets the height. The wheel
+    // folds it first, then scrolls the queue; back at the queue's top, it opens.
+    // `foldGoal` is where the wheel took it, `fold` follows it smoothly.
+    property real foldGoal: 0
+    property real fold: foldGoal
+    readonly property bool folds: !wide && view === "player"
+    readonly property real foldTravel: Math.max(120, Math.min(280, column.height - 72))
+    Behavior on fold { NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
+    onFoldsChanged: if (!folds) foldGoal = 0
+    function foldBy(pixels) {
+        foldGoal = Math.max(0, Math.min(1, foldGoal + pixels / foldTravel));
+    }
     readonly property real queueWidth: wide ? Math.round(Math.max(340, Math.min(460, width * 0.28))) : 0
     readonly property real stageWidth: wide ? width - queueWidth - gutter * 3 : width - gutter * 2
     readonly property real barHeight: 44
@@ -207,7 +220,7 @@ Window {
 
         anchors.fill: parent
         opacity: root.view === "player" ? 1 : 0
-        visible: opacity > 0
+        visible: opacity > 0 && !decksView.covering
         enabled: root.view === "player"
 
         Behavior on opacity { NumberAnimation { duration: Theme.slow } }
@@ -315,9 +328,13 @@ Window {
         Column {
             id: column
             x: root.gutter + Math.round((root.stageWidth - width) / 2)
-            y: root.columnY
+            y: root.columnY - Math.round(queue.shift)
             width: Math.min(root.stageWidth, 760)
             spacing: root.wide ? 26 : 10
+            opacity: Math.max(0, 1 - root.fold * 1.6)
+            scale: 1 - root.fold * 0.06
+            transformOrigin: Item.Top
+            visible: opacity > 0
 
             NowPlaying {
                 width: parent.width
@@ -342,13 +359,61 @@ Window {
             }
         }
 
+        // The folded player: the line the library shows at its bottom, pinned
+        // under the top bar. A click on it opens the player again.
+        MiniPlayer {
+            id: foldBar
+            x: root.gutter
+            y: Math.round(bar.y + bar.height + 6 + (1 - root.fold) * 16)
+            width: root.stageWidth
+            dj: dj
+            connect: connect
+            liked: root.heardLiked
+            canLike: root.heard.id.length > 0
+            onLikeRequested: mine.toggle(root.heard)
+            onOpened: root.foldGoal = 0
+            onDevicesRequested: devices.open = !devices.open
+            opacity: Math.max(0, root.fold * 2 - 1)
+            visible: root.folds && opacity > 0
+            enabled: root.foldGoal >= 1
+        }
+
         QueuePanel {
+            id: queue
             dj: dj
             framed: root.wide
             x: root.wide ? root.width - root.queueWidth - root.gutter : root.gutter
-            y: root.wide ? root.gutter : column.y + column.height + 12
+            // Folding moves the column and the queue up together, as a page
+            // scrolls; the folded bar settles in over them.
+            readonly property real openY: root.columnY + column.height + 12
+            readonly property real foldedY: bar.y + bar.height + 6 + foldBar.height + 10
+            readonly property real shift: root.wide ? 0 : Math.max(0, openY - foldedY) * root.fold
+            y: root.wide ? root.gutter : Math.round(openY - shift)
             width: root.wide ? root.queueWidth : root.stageWidth
             height: root.height - y - (root.wide ? root.gutter : 10)
+            // Until the player is folded, the wheel folds it (handled below).
+            view.interactive: root.wide || root.foldGoal >= 1
+        }
+
+        // Narrow window: the wheel folds the player before the queue scrolls,
+        // and opens it again from the queue's top.
+        WheelHandler {
+            enabled: root.folds
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: event => {
+                // A wheel's notches (multiples of 120) fold a good third each;
+                // a touchpad's pixels fold as far as the fingers go.
+                const a = event.angleDelta.y;
+                const notch = a !== 0 && a % 120 === 0;
+                const d = notch || event.pixelDelta.y === 0 ? a / 120 * 100 : event.pixelDelta.y;
+                const list = queue.view;
+                if (d < 0 && root.foldGoal < 1)
+                    root.foldBy(-d);
+                else if (d > 0 && root.foldGoal > 0 && list.atYBeginning)
+                    root.foldBy(-d);
+                else if (root.foldGoal >= 1)
+                    list.contentY = Math.max(0, Math.min(list.contentHeight - list.height, list.contentY - d));
+            }
         }
     }
 
@@ -357,6 +422,7 @@ Window {
         id: decksView
         anchors.fill: parent
         dj: dj
+        backdrop: player
         open: root.decks && root.view === "player"
         seen: root.seen
         onCloseRequested: root.decks = false
