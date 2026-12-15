@@ -64,7 +64,11 @@ QtObject {
         location: StandardPaths.writableLocation(StandardPaths.GenericConfigLocation) + "/kinora-qml/window.ini"
         category: "window"
         property real windowAlpha: 0.8
+        // "music" or "watch": the mode the app was left in.
+        property string mode: "music"
     }
+    // The watched part of a video, on its card and in a list.
+    readonly property color seen: "#ff4e45"
     readonly property color surface1: "#121419"
     readonly property color surface2: "#1a1d24"
     readonly property color surface3: "#252a33"

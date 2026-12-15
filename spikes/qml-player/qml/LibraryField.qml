@@ -7,6 +7,9 @@ Rectangle {
 
     property alias text: field.text
     property bool busy: false
+    // What an empty field says, with room and without.
+    property string placeholder: "Search songs, albums and playlists, or paste a link"
+    property string shortPlaceholder: "Search or paste a link"
     readonly property bool typing: field.activeFocus
     readonly property bool isLink: field.text.indexOf("youtu") >= 0 || field.text.indexOf("http") === 0
     signal edited(string text)
@@ -69,7 +72,7 @@ Rectangle {
             anchors.verticalCenter: parent.verticalCenter
             width: parent.width
             visible: field.text.length === 0 && field.preeditText.length === 0
-            text: parent.width > 330 ? "Search songs, albums and playlists, or paste a link" : "Search or paste a link"
+            text: parent.width > 330 ? box.placeholder : box.shortPlaceholder
             color: Theme.textFaint
             elide: Text.ElideRight
             font.pixelSize: 15

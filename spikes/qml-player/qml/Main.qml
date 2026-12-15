@@ -21,7 +21,14 @@ Window {
     property string page: "library"
     // The two decks and their waveforms, over the player.
     property bool decks: false
+    // "music" or "watch": which of the app's two halves is in front. Kept
+    // across restarts.
+    readonly property string mode: Theme.saved.mode === "watch" ? "watch" : "music"
+    // Watch mode, once it was opened (it is not built before).
+    readonly property var watch: watchLoader.item
     readonly property string view: {
+        if (mode === "watch")
+            return "watch";
         if (!dj.connected)
             return "offline";
         if (page === "library" || dj.phase === "idle")
@@ -30,7 +37,7 @@ Window {
             return "error";
         return dj.hasTrack ? "player" : "loading";
     }
-    readonly property bool typing: library.typing || settings.typing || ask.typing
+    readonly property bool typing: library.typing || settings.typing || ask.typing || (watch !== null && watch.typing)
     // Kinora Connect: another device of the account has the music, and this
     // window shows and steers it.
     readonly property bool remote: dj.remoteName.length > 0
@@ -73,6 +80,17 @@ Window {
         ? Math.round(barY + barHeight + Math.max(8, (height - barY - barHeight - gutter - column.height) / 2 - 6))
         : barY + barHeight + 6
 
+    function setMode(next) {
+        if (next === mode)
+            return;
+        // The video waits while the music is in front.
+        if (next === "music" && watch !== null)
+            watch.leave();
+        decks = false;
+        settings.open = false;
+        Theme.saved.mode = next;
+    }
+
     // To the library, with the search field ready when asked.
     function browse(search) {
         decks = false;
@@ -93,9 +111,15 @@ Window {
     minimumHeight: 560
     visible: true
     color: Theme.bgGlass
-    title: dj.hasTrack ? dj.title + " · " + dj.artist + " – Kinora" : "Kinora DJ"
+    title: view === "watch" ? (watch !== null && watch.hasVideo && watch.current.title.length > 0 ? watch.current.title + " – Kinora" : "Kinora Watch")
+                            : (dj.hasTrack ? dj.title + " · " + dj.artist + " – Kinora" : "Kinora DJ")
 
-    Kinora.WindowExposure { id: exposure; window: root }
+    Kinora.WindowExposure {
+        id: exposure
+        window: root
+        // A video plays: the screen does not dim or lock under it.
+        keepAwake: root.watch !== null && root.watch.deck.playing
+    }
     onSeenChanged: {
         dj.windowSeen(seen);
         // (Off screen, the library is not synced on a timer.)
@@ -105,6 +129,8 @@ Window {
     Kinora.DjController {
         id: dj
         onMixingChanged: if (mixing) root.incomingIsB = blend < 0.5
+        // Never two things sounding: music that starts here stops the video.
+        onPlayingChanged: if (playing && !root.remote && root.watch !== null) root.watch.yieldSound()
     }
 
     // The Kinora account and its devices (Kinora Connect).
@@ -171,8 +197,19 @@ Window {
     Shortcut { sequence: "Left"; enabled: root.keys && !dj.mixing; onActivated: dj.seek(Math.max(0, dj.position - 5)) }
     Shortcut { sequence: "Up"; enabled: root.keys; onActivated: dj.setVolume(Math.pow(Math.min(1, Math.cbrt(dj.master) + 0.05), 3)) }
     Shortcut { sequence: "Down"; enabled: root.keys; onActivated: dj.setVolume(Math.pow(Math.max(0, Math.cbrt(dj.master) - 0.05), 3)) }
-    Shortcut { sequence: "/"; enabled: !root.typing && dj.connected; onActivated: root.browse(true) }
-    Shortcut { sequence: "Ctrl+K"; enabled: dj.connected; onActivated: root.browse(true) }
+    Shortcut { sequence: "/"; enabled: !root.typing && dj.connected && root.view !== "watch"; onActivated: root.browse(true) }
+    Shortcut { sequence: "Ctrl+K"; enabled: dj.connected && root.view !== "watch"; onActivated: root.browse(true) }
+    Shortcut { sequence: "/"; enabled: !root.typing && root.view === "watch" && root.watch !== null && !settings.open; onActivated: root.watch.focusSearch() }
+    Shortcut { sequence: "Ctrl+K"; enabled: root.view === "watch" && root.watch !== null && !settings.open; onActivated: root.watch.focusSearch() }
+    // The two modes: Ctrl+1 the music, Ctrl+2 the videos, Ctrl+Tab the other one.
+    Shortcut { sequence: "Ctrl+1"; onActivated: root.setMode("music") }
+    Shortcut { sequence: "Ctrl+2"; onActivated: root.setMode("watch") }
+    Shortcut { sequence: "Ctrl+Tab"; onActivated: root.setMode(root.mode === "watch" ? "music" : "watch") }
+    Shortcut {
+        sequence: "Escape"
+        enabled: root.view === "watch" && root.watch !== null && !root.typing && !settings.open && !devices.open
+        onActivated: root.watch.stepBack()
+    }
     Shortcut { sequence: "Ctrl+,"; onActivated: settings.open = !settings.open }
     Shortcut { sequence: "Escape"; enabled: devices.open; onActivated: devices.open = false }
     // Escape leaves the player for the library; in the library, with music
@@ -191,7 +228,7 @@ Window {
     }
     Shortcut {
         sequence: "Escape"
-        enabled: !root.typing && !root.decks && !settings.open && !devices.open && dj.connected && dj.phase !== "idle"
+        enabled: !root.typing && !root.decks && !settings.open && !devices.open && dj.connected && dj.phase !== "idle" && root.view !== "watch"
         onActivated: root.page = root.page === "library" ? "player" : "library"
     }
 
@@ -220,6 +257,7 @@ Window {
 
         anchors.fill: parent
         opacity: root.view === "player" ? 1 : 0
+        // Under the Decks view only its frozen, blurred picture is shown.
         visible: opacity > 0 && !decksView.covering
         enabled: root.view === "player"
 
@@ -441,6 +479,7 @@ Window {
         chats: chats
         heard: root.heard
         onSettingsRequested: settings.open = true
+        onModeRequested: mode => root.setMode(mode)
         active: root.view === "library"
         opacity: root.view === "library" ? 1 : 0
         visible: opacity > 0
@@ -467,6 +506,100 @@ Window {
         onDevicesRequested: devices.open = !devices.open
 
         Behavior on opacity { NumberAnimation { duration: Theme.slow } }
+    }
+
+    // ---------------------------------------------------------- watch mode
+    // Built the first time the mode is opened, and kept after that (a video
+    // may wait in it); a session that only plays music never pays for it.
+    Loader {
+        id: watchLoader
+
+        property bool once: root.mode === "watch"
+        // Fullscreen goes back to what the window was (maximised, or not).
+        property int before: Window.Windowed
+        // (Inside the view, `dj` is its own property.)
+        readonly property var music: dj
+        // What a live reload puts back: where the view was, and its video.
+        property var kept: null
+
+        function build() {
+            if (once && status === Loader.Null)
+                setSource(Qt.resolvedUrl("WatchView.qml"), { dj: music });
+        }
+
+        // Development (KQ_LIVE): a QML file was saved. The view is let go,
+        // read again from the files and put back where it was.
+        function reload() {
+            // (Never opened: only forgotten, to be read when it is.)
+            if (!once) {
+                live.clear();
+                live.finished("");
+                return;
+            }
+            // (After a reload that failed there is no view, and what it was is still kept.)
+            if (item !== null)
+                kept = item.snapshot();
+            source = "";
+            live.busy = true;
+            Qt.callLater(() => {
+                live.clear();
+                build();
+                if (status === Loader.Error)
+                    live.finished("Watch mode did not load (the lines above say why); save again to retry");
+            });
+        }
+
+        anchors.fill: parent
+        opacity: root.view === "watch" ? 1 : 0
+        visible: opacity > 0
+        enabled: root.view === "watch"
+        Behavior on opacity { NumberAnimation { duration: Theme.slow } }
+
+        onOnceChanged: build()
+        Component.onCompleted: build()
+        onLoaded: {
+            if (kept !== null) {
+                item.restore(kept);
+                kept = null;
+            }
+            if (live.enabled && live.busy) {
+                live.busy = false;
+                live.finished("");
+            }
+        }
+
+        Connections {
+            target: root
+            function onModeChanged() { if (root.mode === "watch") watchLoader.once = true; }
+        }
+
+        Binding { target: watchLoader.item; property: "active"; value: root.view === "watch"; when: watchLoader.item !== null }
+        Binding { target: watchLoader.item; property: "blocked"; value: settings.open || devices.open || ask.open; when: watchLoader.item !== null }
+        Binding { target: watchLoader.item; property: "fullscreen"; value: root.visibility === Window.FullScreen; when: watchLoader.item !== null }
+
+        Connections {
+            target: watchLoader.item
+            function onModeRequested(mode) { root.setMode(mode); }
+            function onSettingsRequested() { settings.open = true; }
+            // Never two things sounding: a video that starts stops the music.
+            function onSoundTaken() { if (dj.playing && !root.remote) dj.pause(); }
+            function onFullscreenRequested(on) {
+                if (on && root.visibility !== Window.FullScreen) {
+                    watchLoader.before = root.visibility;
+                    root.visibility = Window.FullScreen;
+                } else if (!on && root.visibility === Window.FullScreen) {
+                    root.visibility = watchLoader.before === Window.Maximized ? Window.Maximized : Window.Windowed;
+                }
+            }
+        }
+    }
+
+    // Development: with KQ_LIVE, saved QML shows without a restart (Watch mode's screens).
+    Kinora.LiveReload {
+        id: live
+        // A reload is on its way (its end is said once).
+        property bool busy: false
+        onChanged: watchLoader.reload()
     }
 
     // ---------------------------------------------------- loading, trouble
@@ -522,6 +655,8 @@ Window {
         connect: connect
         mine: mine
         ask: ask
+        // (An account added or removed there changes what Watch mode's Home can show.)
+        onOpenChanged: if (!open && root.watch !== null && root.view === "watch") root.watch.controller.open()
     }
 
     // One question at a time, over everything ("Remove downloads?", a playlist's name).

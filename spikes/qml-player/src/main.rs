@@ -17,6 +17,8 @@ mod connect_bridge;
 mod decks_bridge;
 mod devlog;
 #[allow(dead_code)]
+mod idle;
+#[allow(dead_code)]
 mod dj_bridge;
 mod key;
 #[allow(dead_code)]
@@ -53,6 +55,10 @@ mod marks;
 #[allow(dead_code)]
 mod structure;
 mod vocal;
+#[allow(dead_code)]
+mod watch;
+#[allow(dead_code)]
+mod watch_bridge;
 
 use std::path::PathBuf;
 use std::sync::Arc;

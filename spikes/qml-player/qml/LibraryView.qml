@@ -44,6 +44,7 @@ Item {
     // The library's controller, for Settings (the account lives there).
     readonly property alias controller: library
     signal settingsRequested()
+    signal modeRequested(string mode)
     readonly property real gutter: stageWidth < 720 ? 16 : 24
     readonly property real gap: stageWidth < 720 ? 12 : 16
     // Cards are at least 184 wide (216 on a large screen); a wider window
@@ -255,6 +256,8 @@ Item {
         footNote: !view.connect || !view.connect.available ? "" : (view.connect.signedIn ? "Likes and playlists sync" : "Not signed in")
         onPicked: key => view.go(key)
         onFootPicked: view.settingsRequested()
+        mode: "music"
+        onModePicked: mode => view.modeRequested(mode)
     }
 
     Item {

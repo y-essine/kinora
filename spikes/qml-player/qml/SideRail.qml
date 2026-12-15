@@ -16,6 +16,11 @@ Item {
     property string footNote
     signal picked(string key)
     signal footPicked()
+    // "music" or "watch": the switch between the app's two modes, under the
+    // name; empty shows none.
+    property string mode
+    signal modePicked(string mode)
+    readonly property real listY: mode.length > 0 ? 122 : 72
 
     implicitWidth: expanded ? 196 : 64
 
@@ -57,18 +62,29 @@ Item {
     Rectangle {
         readonly property int at: Math.max(0, rail.items.findIndex(item => item.key === rail.current))
         x: 10
-        y: 72 + at * 48
+        y: rail.listY + at * 48
         width: rail.width - 20
         height: 44
         radius: 12
+        visible: rail.items.some(item => item.key === rail.current)
         color: Theme.alpha(Theme.accent, 0.14)
         Behavior on y { NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
+    }
+
+    ModeSwitch {
+        visible: rail.mode.length > 0
+        x: 10
+        y: 66
+        width: rail.width - 20
+        mode: rail.mode
+        expanded: rail.expanded
+        onPicked: mode => rail.modePicked(mode)
     }
 
     Column {
         id: list
         x: 10
-        y: 72
+        y: rail.listY
         width: rail.width - 20
         spacing: 4
 

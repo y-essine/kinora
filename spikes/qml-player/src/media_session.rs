@@ -79,6 +79,95 @@ impl MediaSession {
     }
 }
 
+/// A video of Watch mode on the same media controls. While one is shown
+/// here, the bar, the media keys and `playerctl` see and steer the video
+/// instead of the DJ: there is one player for the whole app, and it is
+/// whatever was started last (the screens never let both sound at once).
+pub mod video {
+    use super::*;
+
+    /// The video as the controls show it.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct Now {
+        pub id: String,
+        pub title: String,
+        pub channel: String,
+        /// Its picture, a link or a file.
+        pub art: String,
+        pub position: f64,
+        /// 0 when unknown (live).
+        pub duration: f64,
+        pub playing: bool,
+        /// `0.0..=1.0`.
+        pub volume: f64,
+        /// How fast it plays: the position moves on that much faster between reports.
+        pub rate: f64,
+        pub can_go_previous: bool,
+    }
+
+    type Steer = Box<dyn Fn(Command) + Send + Sync>;
+    static HELD: Mutex<Option<(Now, Instant)>> = Mutex::new(None);
+    static STEER: Mutex<Option<Steer>> = Mutex::new(None);
+
+    /// The video is this now. Told on every change and now and then while it
+    /// plays; in between the position is counted on from the last report.
+    pub fn show(now: Now) {
+        *lock(&HELD) = Some((now, Instant::now()));
+    }
+
+    /// No video has the controls any more: they are the DJ's again.
+    pub fn clear() {
+        *lock(&HELD) = None;
+    }
+
+    /// Who gets the controls' commands while a video is shown. Called on the
+    /// D-Bus thread: it should only hand them over to the UI thread.
+    pub fn steer_with(steer: impl Fn(Command) + Send + Sync + 'static) {
+        *lock(&STEER) = Some(Box::new(steer));
+    }
+
+    pub(super) fn view_at(held: &(Now, Instant), at: Instant) -> View {
+        let (now, since) = held;
+        let mut position = now.position;
+        if now.playing {
+            position += at.saturating_duration_since(*since).as_secs_f64() * if now.rate > 0.0 { now.rate } else { 1.0 };
+        }
+        if now.duration > 0.0 {
+            position = position.min(now.duration);
+        }
+        View {
+            track: Some(TrackView {
+                id: now.id.clone(),
+                title: now.title.clone(),
+                artist: now.channel.clone(),
+                cover: Some(now.art.clone()).filter(|art| !art.is_empty()),
+                duration: Some(now.duration).filter(|d| *d > 0.0),
+            }),
+            position: if position.is_finite() { position.max(0.0) } else { 0.0 },
+            duration: Some(now.duration).filter(|d| *d > 0.0),
+            status: if now.playing { Status::Playing } else { Status::Paused },
+            volume: if now.volume.is_finite() { now.volume.clamp(0.0, 1.0) } else { 1.0 },
+            can_go_previous: now.can_go_previous,
+        }
+    }
+
+    /// What the controls show, when a video has them.
+    pub(super) fn view() -> Option<View> {
+        lock(&HELD).as_ref().map(|held| view_at(held, Instant::now()))
+    }
+
+    /// Hands a command to the video when it has the controls; `false`: it is the DJ's.
+    pub(super) fn take(command: &Command) -> bool {
+        if lock(&HELD).is_none() {
+            return false;
+        }
+        if let Some(steer) = lock(&STEER).as_ref() {
+            steer(command.clone());
+        }
+        true
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -426,10 +515,14 @@ mod linux {
 
     impl Shared {
         fn view(&self) -> View {
-            View::of(&lock(&self.latest))
+            // A video of Watch mode has the controls while it is shown.
+            video::view().unwrap_or_else(|| View::of(&lock(&self.latest)))
         }
 
         fn send(&self, command: Command) {
+            if video::take(&command) {
+                return;
+            }
             // The engine may be gone already, on quit: nothing to do then.
             let _ = self.commands.send(command);
         }
@@ -863,6 +956,34 @@ mod tests {
             && path
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '/')
+    }
+
+    #[test]
+    fn a_video_shows_as_a_track_and_its_position_moves_on_between_reports() {
+        let now = video::Now {
+            id: "dQw4w9WgXcQ".into(),
+            title: "A video".into(),
+            channel: "A channel".into(),
+            art: String::new(),
+            position: 10.0,
+            duration: 60.0,
+            playing: true,
+            volume: 0.5,
+            rate: 2.0,
+            can_go_previous: false,
+        };
+        let told = Instant::now();
+        let view = video::view_at(&(now.clone(), told), told + Duration::from_secs(5));
+        assert_eq!(view.status, Status::Playing);
+        assert!((view.position - 20.0).abs() < 1e-9);
+        let meta = view.meta();
+        assert_eq!((meta.title.as_deref(), meta.artists.first().map(String::as_str)), (Some("A video"), Some("A channel")));
+        assert_eq!(meta.art_url, None);
+        // Never past its end; paused, it stays where it was reported.
+        assert_eq!(video::view_at(&(now.clone(), told), told + Duration::from_secs(500)).position, 60.0);
+        let paused = video::Now { playing: false, ..now };
+        let view = video::view_at(&(paused, told), told + Duration::from_secs(5));
+        assert_eq!((view.status, view.position), (Status::Paused, 10.0));
     }
 
     #[test]

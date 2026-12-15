@@ -21,6 +21,9 @@ const QML: &[&str] = &[
     "Mine", "SideRail", "MyMusic", "SongRow", "SongMenu", "Sheet", "Switch",
     "Social", "Avatar", "PersonRow", "FollowButton", "ActionMenu", "FriendsView", "ProfilePane", "PeoplePane", "FriendPlaylist", "ProfileEdit",
     "Chats", "MessagesView", "ChatPane", "SendSheet", "EmailSteps",
+    // Watch mode: videos, with their own Home, search and player.
+    "ModeSwitch", "WatchView", "WatchHome", "WatchCard", "WatchShelf", "WatchSearch", "WatchPage", "WatchPlayer", "WatchStage",
+    "WatchControls", "WatchSeekBar", "WatchMenu", "WatchNextCard", "WatchRow",
 ];
 const SHADERS: &[&str] = &["ambient", "art", "shadow", "vinyl", "wave", "waveform"];
 
@@ -36,6 +39,19 @@ fn qsb() -> PathBuf {
         .or_else(|| from_qmake("qmake"))
         .or_else(|| ["/usr/lib/qt6/bin/qsb", "/usr/lib64/qt6/bin/qsb"].iter().map(PathBuf::from).find(|p| p.exists()))
         .unwrap_or_else(|| PathBuf::from("qsb"))
+}
+
+/// Where this Qt keeps `qpa/qplatformnativeinterface.h`.
+fn qt_platform_headers() -> Option<PathBuf> {
+    let ask = |qmake: &str, what: &str| {
+        let out = Command::new(qmake).args(["-query", what]).output().ok()?;
+        Some(String::from_utf8(out.stdout).ok()?.trim().to_owned()).filter(|answer| !answer.is_empty())
+    };
+    let named = std::env::var("QMAKE").ok();
+    named.iter().map(String::as_str).chain(["qmake6", "qmake"]).find_map(|qmake| {
+        let dir = PathBuf::from(ask(qmake, "QT_INSTALL_HEADERS")?).join("QtGui").join(ask(qmake, "QT_VERSION")?).join("QtGui");
+        dir.join("qpa/qplatformnativeinterface.h").exists().then_some(dir)
+    })
 }
 
 fn main() {
@@ -87,20 +103,31 @@ fn main() {
         .file("src/connect_bridge.rs")
         .file("src/mylib_bridge.rs")
         .file("src/social_bridge.rs")
+        .file("src/watch_bridge.rs")
         .cpp_file("cpp/mpv_item.h")
         .cpp_file("cpp/mpv_item.cpp")
         .cpp_file("cpp/net_cache.cpp")
         .qrc(&extras);
 
-    // SAFETY: only adds this crate's own header folder to the C++ include path.
+    // Keeping the screen awake during a video asks the Wayland compositor on
+    // the window's own surface, which Qt only hands out through its platform
+    // headers (`qpa/`, in the versioned include folder).
+    let platform_headers = cfg!(target_os = "linux").then(qt_platform_headers).flatten();
+    // SAFETY: only adds this crate's own header folder and Qt's own to the C++ include path.
     let builder = unsafe {
         builder.cc_builder(|cc| {
             cc.include("cpp");
+            if let Some(dir) = &platform_headers {
+                cc.include(dir);
+            }
         })
     };
     builder.build();
 
     println!("cargo:rustc-link-lib=mpv");
+    if cfg!(target_os = "linux") {
+        println!("cargo:rustc-link-lib=wayland-client");
+    }
     println!("cargo:rerun-if-changed=cpp/net_cache.h");
     for name in QML.iter().chain(&["Theme"]) {
         println!("cargo:rerun-if-changed={}", Path::new("qml").join(format!("{name}.qml")).display());
