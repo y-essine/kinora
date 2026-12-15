@@ -80,6 +80,10 @@ that starts pauses the video (and takes the media keys back).
 - **Not tested against YouTube** (by rule, only fixtures): the VisionOs links as mpv's file + `audio-files`,
   caption links, rustypipe's search / channel / playlist / details / subscriptions / Watch later, live HLS,
   the 360p start with the sharp picture taking over, and what the lookups ahead save.
+- **Tests.** 399 passed on the builds of the morning; the last full run (VPS load 16) failed two that time
+  themselves and that this work does not touch: `tracks::tracks_further_ahead_are_fetched_too…` (passed alone
+  afterwards: a load flake) and `analysis::one_pass_gives_the_waveform…` (its 4 s budget: 4.8 s, then 7.1 s
+  alone at load 9; it wants a quiet machine, or a wider budget there).
 - **Later:** SponsorBlock (one GET per video, skip segments on the seek bar: cheap), send a video to a friend
   (the chat's song message with a video id: cheap), storyboard previews on the seek bar, a pop-out PiP window,
   marking videos watched on the account (not done on purpose: the account only reads).
