@@ -5,6 +5,7 @@
 #include <QtCore/QMetaObject>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QOpenGLContext>
+#include <QtGui/QOpenGLFunctions>
 #include <QtGui/qguiapplication_platform.h>
 #include <QtOpenGL/QOpenGLFramebufferObject>
 #include <QtQuick/QQuickOpenGLUtils>
@@ -19,8 +20,22 @@
 #include <mpv/client.h>
 #include <mpv/render_gl.h>
 
+#include <atomic>
 #include <clocale>
 #include <vector>
+
+// What draws the window, told once (src/perf_bridge.rs): a CPU rasteriser means Light.
+extern "C" void kq_perf_renderer(const char *renderer);
+
+void MpvItem::setRenderLimit(int limit)
+{
+    limit = qMax(0, limit);
+    if (limit == m_renderLimit)
+        return;
+    m_renderLimit = limit;
+    Q_EMIT renderLimitChanged();
+    update();
+}
 
 extern "C" void kq_setup()
 {
@@ -114,7 +129,21 @@ public:
     {
         if (!m_context)
             createContext();
-        return new QOpenGLFramebufferObject(size);
+        // Held to `renderLimit` (Light: no more pixels than the picture has);
+        // Qt stretches it over the item.
+        QSize drawn = size;
+        if (m_limit > 0 && size.height() > m_limit)
+            drawn = QSize(qMax(1, size.width() * m_limit / size.height()), m_limit);
+        return new QOpenGLFramebufferObject(drawn);
+    }
+
+    void synchronize(QQuickFramebufferObject *item) override
+    {
+        const int limit = static_cast<MpvItem *>(item)->renderLimit();
+        if (limit != m_limit) {
+            m_limit = limit;
+            invalidateFramebufferObject();
+        }
     }
 
     void render() override
@@ -167,6 +196,7 @@ private:
     std::shared_ptr<mpv_handle> m_mpv;
     std::shared_ptr<MpvUpdateGate> m_gate;
     mpv_render_context *m_context = nullptr;
+    int m_limit = 0;
 };
 
 } // namespace
@@ -551,8 +581,24 @@ void WindowExposure::setWindow(QQuickWindow *window)
     if (m_window)
         m_window->removeEventFilter(this);
     m_window = window;
-    if (m_window)
+    if (m_window) {
         m_window->installEventFilter(this);
+        // Once, on the render thread with the context current: what draws
+        // (llvmpipe is the CPU). Told for the first window only.
+        static std::atomic<bool> told{false};
+        if (!told.load()) {
+            auto connection = std::make_shared<QMetaObject::Connection>();
+            *connection = QObject::connect(m_window, &QQuickWindow::beforeRendering, m_window, [connection] {
+                if (told.exchange(true))
+                    return;
+                if (auto *context = QOpenGLContext::currentContext()) {
+                    const auto *renderer = reinterpret_cast<const char *>(context->functions()->glGetString(GL_RENDERER));
+                    kq_perf_renderer(renderer ? renderer : "");
+                }
+                QObject::disconnect(*connection);
+            }, Qt::DirectConnection);
+        }
+    }
     update();
     inhibit(m_keepAwake);
     emit windowChanged();

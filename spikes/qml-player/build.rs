@@ -104,6 +104,7 @@ fn main() {
         .file("src/mylib_bridge.rs")
         .file("src/social_bridge.rs")
         .file("src/watch_bridge.rs")
+        .file("src/perf_bridge.rs")
         .cpp_file("cpp/mpv_item.h")
         .cpp_file("cpp/mpv_item.cpp")
         .cpp_file("cpp/net_cache.cpp")

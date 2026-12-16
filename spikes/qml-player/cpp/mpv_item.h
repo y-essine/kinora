@@ -44,6 +44,9 @@ class MpvItem : public QQuickFramebufferObject {
     Q_PROPERTY(QVariantList chapters READ chapters NOTIFY chaptersChanged)
     Q_PROPERTY(QVariantList subtitles READ subtitles NOTIFY subtitlesChanged)
     Q_PROPERTY(int subtitle READ subtitle WRITE setSubtitle NOTIFY subtitleChanged)
+    /// The tallest picture mpv draws (0: the item's own size); Qt stretches it
+    /// over the item. Light holds it to the video's own height.
+    Q_PROPERTY(int renderLimit READ renderLimit WRITE setRenderLimit NOTIFY renderLimitChanged)
 
 public:
     explicit MpvItem(QQuickItem *parent = nullptr);
@@ -80,6 +83,8 @@ public:
     /// The subtitle track that shows; 0 for none.
     int subtitle() const { return m_subtitle; }
     void setSubtitle(int id);
+    int renderLimit() const { return m_renderLimit; }
+    void setRenderLimit(int limit);
 
     Q_INVOKABLE void seek(double seconds);
     /// Plays `video` from `start` seconds, with `audio` (a link or a file;
@@ -126,6 +131,7 @@ Q_SIGNALS:
     void chaptersChanged();
     void subtitlesChanged();
     void subtitleChanged();
+    void renderLimitChanged();
     void loaded();
     void playbackRestarted();
     void failed(const QString &message);
@@ -161,6 +167,7 @@ private:
     bool m_seeking = false;
     double m_speed = 1;
     int m_subtitle = 0;
+    int m_renderLimit = 0;
     QVariantList m_chapters;
     QVariantList m_subtitles;
 };

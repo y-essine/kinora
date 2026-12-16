@@ -60,6 +60,9 @@ Item {
             sheet.forceActiveFocus();
             if (library.accountsState !== "loading")
                 library.listAccounts();
+            // (Development: KQ_SETTINGS_AT=performance opens it at that section, for pictures.)
+            if (panel.dj.env("KQ_SETTINGS_AT") === "performance")
+                Qt.callLater(() => settingsFlick.contentY = Math.max(0, Math.min(perfHeading.y - 8, settingsFlick.contentHeight - settingsFlick.height)));
         }
     }
 
@@ -81,13 +84,16 @@ Item {
         id: sheet
         width: Math.min(420, panel.width - 24)
         height: panel.height
-        x: panel.open ? panel.width - width : panel.width + 12
+        // (Light: it fades in where it stands instead of sliding.)
+        x: panel.open || !Theme.motion ? panel.width - width : panel.width + 12
+        opacity: panel.open || Theme.motion ? 1 : 0
         color: Theme.surface1
         border.width: 1
         border.color: Theme.line
         focus: panel.open
 
-        Behavior on x { NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
+        Behavior on x { enabled: Theme.motion; NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
+        Behavior on opacity { NumberAnimation { duration: Theme.normal } }
 
         Keys.onEscapePressed: panel.close()
         // Clicks on the sheet stay on it.
@@ -116,6 +122,7 @@ Item {
         }
 
         Flickable {
+            id: settingsFlick
             SmoothScroll {}
             anchors { top: head.bottom; left: parent.left; right: parent.right; bottom: parent.bottom }
             contentHeight: body.height + 32
@@ -471,6 +478,47 @@ Item {
                     lineHeight: 1.15
                 }
 
+                // --------------------------------------------- performance
+                Item { width: 1; height: 14 }
+                Heading { id: perfHeading; text: "Performance" }
+                Segmented {
+                    readonly property var keys: ["auto", "full", "light"]
+                    width: parent.width
+                    options: ["Automatic", "Full", "Light"]
+                    current: Math.max(0, keys.indexOf(Theme.perf.choice))
+                    onPicked: index => Theme.setPerformance(keys[index])
+                }
+                Text {
+                    width: parent.width
+                    topPadding: 8
+                    wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText
+                    readonly property var perf: Theme.perf
+                    readonly property string why: perf.reasons.split("\n").map(r => "· " + r).join("\n")
+                    text: {
+                        const now = perf.light ? "Light" : "Full";
+                        if (perf.forced.length > 0)
+                            return now + " (KQ_TIER=" + perf.forced + " decides while it is set).";
+                        if (perf.choice === "auto")
+                            return perf.autoLight ? "Light now, because:\n" + why : "Full now. This machine:\n" + why;
+                        return now + ", picked here. Automatic would be " + (perf.autoLight ? "Light:\n" + why : "Full (" + perf.reasons + ").");
+                    }
+                    color: Theme.textDim
+                    font.pixelSize: 12
+                    lineHeight: 1.15
+                }
+                Text {
+                    width: parent.width
+                    topPadding: 6
+                    wrapMode: Text.WordWrap
+                    text: "Light keeps the look and drops what costs: the light behind the record and the record itself stand still, "
+                        + "no blur, smaller pictures, short fades instead of movement, videos at 720p at most (480p without hardware decoding), "
+                        + "no split view, and fewer downloads and analysis threads at once."
+                    color: Theme.textFaint
+                    font.pixelSize: 12
+                    lineHeight: 1.15
+                }
+
                 // -------------------------------------------------- mixing
                 Item { width: 1; height: 14 }
                 Heading { text: "Mixing" }
@@ -645,7 +693,7 @@ Item {
             color: Theme.alpha(Theme.accent, 0.2)
             border.width: 1
             border.color: Theme.alpha(Theme.accent, 0.45)
-            Behavior on x { NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
+            Behavior on x { enabled: Theme.motion; NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
         }
         Row {
             x: 3

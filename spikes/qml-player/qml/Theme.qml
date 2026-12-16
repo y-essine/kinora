@@ -1,6 +1,7 @@
 pragma Singleton
 import QtQuick
 import QtCore
+import org.kinora.spike as Kinora
 
 // Kinora's tokens (docs/design.md): one dark stage, one warm light.
 QtObject {
@@ -66,6 +67,26 @@ QtObject {
         property real windowAlpha: 0.8
         // "music" or "watch": the mode the app was left in.
         property string mode: "music"
+        // Settings › Performance: "auto", "full" or "light" (Rust reads it at start, src/perf.rs).
+        property string performance: "auto"
+    }
+
+    // Full or Light (a low-spec mode): picked by hand, or worked out from the
+    // machine, the renderer and the power profile (src/perf.rs; KQ_TIER overrides).
+    // Light keeps the look and drops what costs: nothing loops while music plays
+    // (no drift, no turning record, a flat wave), static effects are drawn once
+    // and kept, no blur, smaller pictures, shorter fades without movement.
+    readonly property Kinora.PerfController perf: Kinora.PerfController {}
+    readonly property bool lite: perf.light
+    // Things may move (slide, grow); in Light they only fade.
+    readonly property bool motion: !lite
+    function setPerformance(choice) {
+        saved.performance = choice;
+        perf.choose(choice);
+    }
+    // The side a picture is decoded at: smaller in Light.
+    function decodeSide(side) {
+        return lite ? Math.max(48, Math.round(side * 0.6 / 8) * 8) : side;
     }
     // The watched part of a video, on its card and in a list.
     readonly property color seen: "#ff4e45"
@@ -82,9 +103,9 @@ QtObject {
     readonly property color glass: Qt.rgba(1, 1, 1, 0.07)
     readonly property color glassHover: Qt.rgba(1, 1, 1, 0.13)
 
-    readonly property int fast: 150
-    readonly property int normal: 200
-    readonly property int slow: 250
+    readonly property int fast: lite ? 100 : 150
+    readonly property int normal: lite ? 120 : 200
+    readonly property int slow: lite ? 150 : 250
     // cubic-bezier(0.2, 0.8, 0.2, 1)
     readonly property var ease: [0.2, 0.8, 0.2, 1, 1, 1]
 

@@ -52,6 +52,9 @@ mod waveform;
 mod settings;
 #[allow(dead_code)]
 mod marks;
+mod perf;
+#[allow(dead_code)]
+mod perf_bridge;
 #[allow(dead_code)]
 mod structure;
 mod vocal;
@@ -190,6 +193,8 @@ fn install_dj() -> Option<MediaSession> {
 
 fn main() {
     timing::begin();
+    // Full or Light, before anything that reads it starts (downloads, analysis).
+    perf::start();
     // SAFETY: takes no arguments and runs once, before any Qt object is created.
     unsafe { kq_setup() };
 
