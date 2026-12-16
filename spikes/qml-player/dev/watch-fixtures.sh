@@ -1,7 +1,7 @@
 #!/bin/sh
 # Writes Watch mode's made-up YouTube to target/dev/watch and prints that path:
 # three short videos (test patterns, picture and sound apart as YouTube hands
-# them out, at 720p and 360p), captions, pictures for the cards and a feed.json
+# them out, at 720p and 360p), captions, sponsor segments, pictures for the cards and a feed.json
 # that lists them as two dozen videos, channels and playlists. Run the app on
 # it with KQ_WATCH_DEMO=<that path>: nothing is asked of YouTube (dev/watch.sh).
 cd "$(dirname "$0")/.." || exit 1
@@ -73,6 +73,12 @@ titles = [
 media = [("a", 150), ("b", 240), ("c", 60)]
 ages = ["3 hours ago", "1 day ago", "2 days ago", "5 days ago", "1 week ago", "3 weeks ago", "1 month ago", "4 months ago", "1 year ago", "3 years ago"]
 chapters = "0:00 Intro\n0:20 What it is\n0:45 Taking it apart\n1:20 Putting it back (mostly)\n2:05 Does it work?"
+# As a much-translated video has them: its own language by hand and by machine, and a long list of others.
+many = [{"url": "a.en.vtt", "lang": "en", "name": "English"}, {"url": "a.en.vtt", "lang": "en", "name": "English (auto-generated)", "auto": True}]
+many += [{"url": "a.fr.vtt" if code == "fr" else "a.en.vtt", "lang": code, "name": word, "auto": code in ("id", "vi")} for code, word in [
+    ("ar", "Arabic"), ("zh-Hans", "Chinese (Simplified)"), ("nl", "Dutch"), ("fr", "French"), ("de", "German"), ("hi", "Hindi"),
+    ("id", "Indonesian"), ("it", "Italian"), ("ja", "Japanese"), ("ko", "Korean"), ("pl", "Polish"), ("pt-BR", "Portuguese (Brazil)"),
+    ("ru", "Russian"), ("es", "Spanish"), ("tr", "Turkish"), ("vi", "Vietnamese")]]
 clips = []
 for i, title in enumerate(titles):
     name, seconds = media[i % 3]
@@ -87,7 +93,12 @@ for i, title in enumerate(titles):
         "seconds": seconds, "views": [1840, 48200, 913000, 2400000, 15600000, 720][i % 6] * (1 + i % 4), "age": ages[i % len(ages)], "live": False,
         "description": description, "likes": 1200 * (i + 1),
         "renditions": {"720": f"{name}-720.mp4", "360": f"{name}-360.mp4"}, "audio": f"{name}.m4a",
-        "captions": [{"url": "a.en.vtt", "lang": "en", "name": "English"}, {"url": "a.fr.vtt", "lang": "fr", "name": "French"}] if name == "a" else [],
+        "captions": many if name == "a" else [],
+        # What SponsorBlock would say (nothing is asked of it): skipped parts, and ones only offered.
+        "segments": {"a": [{"start": 0, "end": 8, "category": "intro"}, {"start": 30, "end": 48, "category": "sponsor"},
+                           {"start": 100, "end": 108, "category": "interaction"}],
+                     "b": [{"start": 60, "end": 80, "category": "selfpromo"}, {"start": 222, "end": 240, "category": "outro"}],
+                     "c": []}[name],
     })
 # One that YouTube refuses, one whose file is gone.
 clips.append({"id": "blocked-demo", "title": "A video YouTube only plays signed in", "channel": channels[1][1], "channel_id": channels[1][0],

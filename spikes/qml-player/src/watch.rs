@@ -22,6 +22,7 @@ use tokio::runtime::Runtime;
 
 use crate::account::Account;
 use crate::library::{self, friendly};
+pub use crate::sponsor::Segment;
 
 /// What Auto plays at most: sharp on a laptop, decoded by hardware everywhere.
 pub const AUTO_HEIGHT: u32 = 1080;
@@ -121,6 +122,11 @@ pub trait Backend: Send + Sync + 'static {
     /// finds them there: once per video, and never on a connection that
     /// counts its data.
     fn warm(&self, id: &str);
+    /// The parts of a video people marked as not the video (SponsorBlock,
+    /// see `crate::sponsor`); none when nothing is known, whatever the reason.
+    fn segments(&self, _id: &str) -> Vec<Segment> {
+        Vec::new()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -137,6 +143,8 @@ pub struct CoreBackend {
     looking: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// The videos looked up ahead, and when.
     warmed: Mutex<HashMap<String, Instant>>,
+    /// Where SponsorBlock's answers are kept for a day.
+    sponsor_dir: PathBuf,
 }
 
 impl CoreBackend {
@@ -158,7 +166,17 @@ impl CoreBackend {
             let _inside = runtime.enter();
             kstream::Youtube::new(options).map_err(|e| eprintln!("Watch: {e}")).ok()
         };
-        Ok(Self { core: Arc::new(Core::new(Paths::new(cache_dir))), account: account.into(), youtube, runtime: Some(runtime), looking: Mutex::default(), warmed: Mutex::default() })
+        let sponsor_dir = cache_dir.join("sponsor");
+        crate::sponsor::Cache::new(sponsor_dir.clone()).sweep(library::now());
+        Ok(Self {
+            core: Arc::new(Core::new(Paths::new(cache_dir))),
+            account: account.into(),
+            youtube,
+            runtime: Some(runtime),
+            looking: Mutex::default(),
+            warmed: Mutex::default(),
+            sponsor_dir,
+        })
     }
 
     fn runtime(&self) -> &Runtime {
@@ -342,6 +360,10 @@ impl Backend for CoreBackend {
         // (What it says, if it fails, is said when the video is opened.)
         let _ = self.look(youtube, id, false);
     }
+
+    fn segments(&self, id: &str) -> Vec<Segment> {
+        crate::sponsor::segments(&self.sponsor_dir, self.runtime(), id, library::now())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -359,6 +381,8 @@ struct DemoClip {
     audio: String,
     captions: Vec<CaptionView>,
     likes: Option<u32>,
+    /// What SponsorBlock would say of it.
+    segments: Vec<Segment>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -526,6 +550,11 @@ impl Backend for DemoBackend {
             return;
         }
         Self::pause(250);
+    }
+
+    fn segments(&self, id: &str) -> Vec<Segment> {
+        Self::pause(200);
+        self.find(id).map(|clip| clip.segments.clone()).unwrap_or_default()
     }
 
     fn play(&self, id: &str, wanted: u32, chosen: bool, _fresh: bool) -> Result<Play, String> {
@@ -1024,7 +1053,8 @@ mod tests {
               "clips": [
                 {"id": "one", "title": "Tea, slowly", "channel": "Kettle", "channel_id": "UCkettle", "thumb": "one.jpg", "seconds": 90, "views": 1200, "age": "2 days ago", "live": false,
                  "description": "0:00 Intro\n0:30 Water\n1:00 Leaves", "renditions": {"360": "one-360.mp4", "720": "one-720.mp4"}, "audio": "one.m4a",
-                 "captions": [{"url": "one.en.vtt", "lang": "en", "name": "English"}]},
+                 "captions": [{"url": "one.en.vtt", "lang": "en", "name": "English"}],
+                 "segments": [{"start": 20, "end": 35, "category": "sponsor"}, {"start": 0, "end": 8, "category": "intro"}]},
                 {"id": "two", "title": "Bread at home", "channel": "Oven", "channel_id": "UCoven", "thumb": "two.jpg", "seconds": 200, "views": null, "age": "", "live": false,
                  "renditions": {"720": "two-720.mp4"}},
                 {"id": "blocked1", "title": "Not for everyone", "channel": "Oven", "channel_id": "UCoven", "thumb": "", "seconds": 10, "age": "", "live": false}
@@ -1075,6 +1105,8 @@ mod tests {
         let warm = demo.play("two", 0, false, false).unwrap();
         assert!(warm.warm && warm.lookup_ms < 200);
         assert!(demo.play("blocked1", 0, false, false).err().unwrap().contains("age-restricted"));
+        assert_eq!(demo.segments("one")[0], Segment { start: 20.0, end: 35.0, category: "sponsor".into() });
+        assert!(demo.segments("two").is_empty() && demo.segments("nowhere").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

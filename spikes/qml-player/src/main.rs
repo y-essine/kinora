@@ -56,6 +56,8 @@ mod marks;
 mod structure;
 mod vocal;
 #[allow(dead_code)]
+mod sponsor;
+#[allow(dead_code)]
 mod watch;
 #[allow(dead_code)]
 mod watch_bridge;
