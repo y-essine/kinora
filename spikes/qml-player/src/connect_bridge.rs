@@ -59,6 +59,11 @@ pub mod qobject {
         /// A song another device had, to go on with here (`id`, `name`,
         /// `kind`, `title`, `artist`, `cover`, `key`); "" when there is none.
         #[qproperty(QString, resume_json)]
+        /// A video another device has or had open, to go on with here
+        /// (`device`, `name`, `kind`, `online`, `id`, `title`, `channel`,
+        /// `thumb`, `position`, `duration`, `paused`, `at`, `left`, `key`);
+        /// "" when there is none.
+        #[qproperty(QString, watch_json)]
         type ConnectController = super::ConnectControllerRust;
 
         /// One line to tell the listener ("<device> isn't answering").
@@ -120,6 +125,7 @@ pub struct ConnectControllerRust {
     remote_kind: QString,
     moving: QString,
     resume_json: QString,
+    watch_json: QString,
 
     shown: Option<(connect::Status, connect::driver::View)>,
 }
@@ -192,6 +198,10 @@ impl qobject::ConnectController {
             if old.resume != view.resume {
                 let json = view.resume.as_ref().and_then(|resume| serde_json::to_string(resume).ok()).unwrap_or_default();
                 self.as_mut().set_resume_json(qs(&json));
+            }
+            if old.watch != view.watch {
+                let json = view.watch.as_ref().and_then(|offer| serde_json::to_string(offer).ok()).unwrap_or_default();
+                self.as_mut().set_watch_json(qs(&json));
             }
         }
         self.as_mut().rust_mut().shown = Some((status, view));

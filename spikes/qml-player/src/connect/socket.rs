@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(w.events.lock().unwrap()[0], Event::Up);
 
         // Both ways.
-        w.out.send(Out::State { state: StateOut { track: None, position: 0.0, playing: false, volume: 0.4, queue: Vec::new(), mixing: false } }).unwrap();
+        w.out.send(Out::State { state: StateOut { track: None, position: 0.0, playing: false, volume: 0.4, queue: Vec::new(), mixing: false, video: None } }).unwrap();
         w.out.send(Out::Command { to: "other".into(), id: "c1".into(), cmd: Cmd::Pause }).unwrap();
         w.until("the server hears it", |w| w.mock.heard.lock().unwrap().iter().filter(|m| m["t"] != "ping").count() == 2).await;
         let heard = w.mock.heard.lock().unwrap().clone();

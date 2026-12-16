@@ -24,6 +24,36 @@ pub struct Track {
     pub duration: Option<f64>,
 }
 
+/// Reads what it can: something that makes no sense is `None`, not an error
+/// (the device stays on the list).
+fn if_sound<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(from)?).ok())
+}
+
+/// The video a device has open in Watch mode: it sits beside `track`, which
+/// is `null` meanwhile, so another device can offer to go on with it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Video {
+    pub id: String,
+    #[serde(default, deserialize_with = "or_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "or_default")]
+    pub channel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb: Option<String>,
+    /// Seconds, true at `at`.
+    #[serde(default, deserialize_with = "or_default")]
+    pub position: f64,
+    #[serde(default, deserialize_with = "or_default")]
+    pub duration: f64,
+    #[serde(default, deserialize_with = "or_default")]
+    pub paused: bool,
+    /// The server's clock (ms) when the position was true: it stamps it on
+    /// receipt, as it does the state's, so it is never sent.
+    #[serde(default, deserialize_with = "or_default", skip_serializing)]
+    pub at: f64,
+}
+
 /// What a device plays, as others see it.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct DeviceState {
@@ -44,6 +74,8 @@ pub struct DeviceState {
     pub queue: Vec<Track>,
     #[serde(default, deserialize_with = "or_default")]
     pub mixing: bool,
+    #[serde(default, deserialize_with = "if_sound")]
+    pub video: Option<Video>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -125,6 +157,9 @@ pub struct StateOut {
     pub volume: f64,
     pub queue: Vec<Track>,
     pub mixing: bool,
+    /// The video open in Watch mode; left out when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video: Option<Video>,
 }
 
 /// Client to server.
@@ -183,11 +218,17 @@ mod tests {
         let ack = serde_json::to_value(Out::Ack { id: "1".into(), ok: true, error: None }).unwrap();
         assert_eq!(ack, json!({"t":"ack","id":"1","ok":true}));
         let state = serde_json::to_value(Out::State {
-            state: StateOut { track: None, position: 0.0, playing: false, volume: 0.4, queue: Vec::new(), mixing: false },
+            state: StateOut { track: None, position: 0.0, playing: false, volume: 0.4, queue: Vec::new(), mixing: false, video: None },
         })
         .unwrap();
         assert_eq!(state["t"], "state");
         assert_eq!(state["state"]["track"], Value::Null);
+        // Without a video nothing of one goes out: the music's report is what it was.
+        assert!(state["state"].get("video").is_none());
+        let video = Video { id: "vid".into(), title: "T".into(), channel: "C".into(), thumb: None, position: 61.5, duration: 600.0, paused: true, at: 1700.0 };
+        let watching = serde_json::to_value(StateOut { track: None, position: 0.0, playing: false, volume: 0.4, queue: Vec::new(), mixing: false, video: Some(video) }).unwrap();
+        assert_eq!(watching["video"], json!({"id":"vid","title":"T","channel":"C","position":61.5,"duration":600.0,"paused":true}));
+        assert_eq!(watching["track"], Value::Null);
     }
 
     #[test]
@@ -203,5 +244,17 @@ mod tests {
         assert_eq!(devices[0].state.as_ref().unwrap().track.as_ref().unwrap().title, "");
         assert_eq!(devices[0].state.as_ref().unwrap().at, 1000.0);
         assert!(devices[1].state.is_none() && !devices[1].online);
+        assert!(devices[0].state.as_ref().unwrap().video.is_none());
+        // A video beside a null track; one that makes no sense costs only itself.
+        let watching = devices_of(&json!([
+            {"id":"a","online":true,"state":{"track":null,"position":0,"playing":false,"at":5,
+             "video":{"id":"v1","title":"A video","channel":null,"thumb":"https://i/x.jpg","position":42.5,"duration":600,"paused":false,"at":1000}}},
+            {"id":"b","online":true,"state":{"track":null,"video":{"title":"no id"}}},
+            {"id":"c","online":true,"state":{"track":null,"video":"what"}}
+        ]));
+        assert_eq!(watching.len(), 3);
+        let video = watching[0].state.as_ref().unwrap().video.clone().unwrap();
+        assert_eq!((video.id.as_str(), video.channel.as_str(), video.position, video.paused, video.at), ("v1", "", 42.5, false, 1000.0));
+        assert!(watching[1].state.as_ref().unwrap().video.is_none() && watching[2].state.as_ref().unwrap().video.is_none());
     }
 }

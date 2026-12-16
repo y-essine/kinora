@@ -26,7 +26,7 @@ use kinora_core::dj::{Artist, DjSeed, Track as CoreTrack, TrackKind};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::proto::{Cmd, Device, DeviceState, Out, StateOut, Track};
+use super::proto::{Cmd, Device, DeviceState, Out, StateOut, Track, Video};
 use crate::engine::api::{BeatView, Command, DjDriver, Phase, Snapshot, TrackView, plain_fade_for};
 
 /// A report at least this often while it plays (ms).
@@ -78,6 +78,8 @@ pub enum Event {
     PlayHere(String),
     /// From the screen: a device's volume, `0.0..=1.0` as a slider shows it.
     Volume(String, f64),
+    /// From Watch mode: the video open here and where it is; `None` when it was closed.
+    Video(Option<Video>),
 }
 
 /// The driver's ways out.
@@ -127,6 +129,33 @@ pub struct ContinueView {
     pub key: String,
 }
 
+/// A video another device has (or had) open, to go on with here.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct WatchOffer {
+    /// The device.
+    pub device: String,
+    pub name: String,
+    pub kind: String,
+    pub online: bool,
+    /// The video.
+    pub id: String,
+    pub title: String,
+    pub channel: String,
+    pub thumb: String,
+    /// Seconds, true at `at` (this computer's clock, ms since 1970).
+    pub position: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub at: f64,
+    /// When the device left (this computer's clock, ms since 1970); 0 while it is there.
+    pub left: f64,
+    /// Which offer this is (device and video): to hide one that was dismissed.
+    pub key: String,
+}
+
+/// How long a video another device had is offered.
+pub const WATCH_OFFERED: f64 = 12.0 * 60.0 * 60_000.0;
+
 /// What the screen shows of Kinora Connect.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct View {
@@ -143,6 +172,8 @@ pub struct View {
     /// A transfer on its way, by target device.
     pub moving: String,
     pub resume: Option<ContinueView>,
+    /// The video another device had last, within [`WATCH_OFFERED`].
+    pub watch: Option<WatchOffer>,
 }
 
 fn has_session(snapshot: &Snapshot) -> bool {
@@ -336,6 +367,9 @@ pub struct ConnectDriver {
     dirty: bool,
     /// What of the engine the published view was made from.
     local_key: String,
+    /// The video open in Watch mode here, and how many times it was told.
+    video: Option<Video>,
+    video_told: u64,
 }
 
 impl ConnectDriver {
@@ -373,6 +407,8 @@ impl ConnectDriver {
             shown: None,
             dirty: true,
             local_key: String::new(),
+            video: None,
+            video_told: 0,
         }
     }
 
@@ -668,15 +704,22 @@ impl ConnectDriver {
             return;
         }
         let mixing = local.phase == Phase::Mixing;
-        let session = has_session(local);
+        let playing = has_session(local) && active(local);
+        // A video is open in Watch mode and no music sounds: the device has
+        // no song for the others, it has the video.
+        let watching = self.video.is_some() && !playing;
+        let session = has_session(local) && !watching;
         let track = if session { local.current.as_ref() } else { None };
-        let playing = session && active(local);
         let level = level_of(local.master);
         let queue: Vec<Track> = if session { local.queue.iter().take(20).map(wire).collect() } else { Vec::new() };
         let mut key = format!("{}|{playing}|{mixing}|{}|", track.map_or("", |track| track.id.as_str()), (level * 50.0).round());
         for queued in &queue {
             key.push_str(&queued.id);
             key.push(',');
+        }
+        if self.video.is_some() {
+            // (Watch mode says when there is something new: every time it does, a report.)
+            key.push_str(&format!("|video {}", self.video_told));
         }
         let position = if session { local.position } else { 0.0 };
         let (changed, jumped, due) = match &self.sent {
@@ -701,6 +744,7 @@ impl ConnectDriver {
             volume: (level * 100.0).round() / 100.0,
             queue,
             mixing,
+            video: self.video.clone(),
         };
         if !self.send(Out::State { state }) {
             return;
@@ -993,6 +1037,10 @@ impl ConnectDriver {
                 }
             }
             Event::Volume(id, level) => self.set_volume(&id, level, now),
+            Event::Video(video) => {
+                self.video = video;
+                self.video_told += 1;
+            }
         }
     }
 
@@ -1054,7 +1102,7 @@ impl ConnectDriver {
         }
     }
 
-    fn view(&self, local: &Snapshot, _now: f64) -> View {
+    fn view(&self, local: &Snapshot, now: f64) -> View {
         let session = has_session(local);
         let here = active(local);
         let remote = self.remote_device();
@@ -1106,6 +1154,36 @@ impl ConnectDriver {
                 key: format!("{}/{}/{}", d.id, track.id, state.at),
             });
 
+        // The video another device had last (it may be off: the server keeps its last state).
+        let server_now = now + self.offset;
+        let watch = self
+            .others()
+            .filter_map(|d| {
+                let state = d.state.as_ref()?;
+                let video = state.video.as_ref().filter(|video| !video.id.is_empty())?;
+                // (Offered for twelve hours after the device was last seen with it.)
+                let seen = if d.online { server_now } else { d.since };
+                (server_now - seen < WATCH_OFFERED).then_some((d, state, video))
+            })
+            .max_by(|a, b| a.2.at.total_cmp(&b.2.at))
+            .map(|(d, _, video)| WatchOffer {
+                device: d.id.clone(),
+                name: d.name.clone(),
+                kind: d.kind.clone(),
+                online: d.online,
+                id: video.id.clone(),
+                title: video.title.clone(),
+                channel: video.channel.clone(),
+                thumb: video.thumb.clone().unwrap_or_default(),
+                position: video.position,
+                duration: video.duration,
+                paused: video.paused,
+                // (The server stamped them by its clock: said by this one's.)
+                at: video.at - self.offset,
+                left: if d.online { 0.0 } else { d.since - self.offset },
+                key: format!("{}/{}", d.id, video.id),
+            });
+
         View {
             live: self.live,
             others: self.others().any(|d| d.online),
@@ -1115,6 +1193,7 @@ impl ConnectDriver {
             remote_kind: remote.map(|d| d.kind.clone()).unwrap_or_default(),
             moving: self.moving.clone().unwrap_or_default(),
             resume,
+            watch,
         }
     }
 }
@@ -1302,6 +1381,7 @@ mod tests {
                 volume: Some(0.8),
                 queue: vec![wire(&song("pq1")), wire(&song("pq2"))],
                 mixing: false,
+                video: None,
             };
             Device { id: PHONE.into(), name: "iPhone".into(), kind: "phone".into(), app: "kinora".into(), play: true, online: true, state: Some(state), since: 0.0 }
         }
@@ -1792,5 +1872,84 @@ mod tests {
         rig.event(Event::Devices(vec![me, phone]));
         assert!(rig.driver.snapshot().remote.is_some());
         assert_eq!(Rig::states(&rig.sent()).len(), 1, "a new connection hears the state again");
+    }
+
+    fn video(id: &str, position: f64, paused: bool, at: f64) -> Video {
+        Video { id: id.into(), title: format!("Video {id}"), channel: "A channel".into(), thumb: Some(format!("https://i/{id}.jpg")), position, duration: 600.0, paused, at }
+    }
+
+    #[test]
+    fn a_video_open_in_watch_mode_is_told_beside_a_null_track_and_dropped_when_closed() {
+        // A song waits, paused, while a video is watched.
+        let mut rig = Rig::new(Snapshot { phase: Phase::Paused, current: Some(song("a")), position: 30.0, ..Snapshot::default() });
+        rig.join(None);
+        let first = rig.sent();
+        let states = Rig::states(&first);
+        assert!(states.last().unwrap().track.is_some() && states.last().unwrap().video.is_none(), "the music's report is what it was");
+
+        rig.pass(1000.0);
+        rig.event(Event::Video(Some(video("v", 12.0, false, 77.0))));
+        let out = rig.sent();
+        let states = Rig::states(&out);
+        assert_eq!(states.len(), 1);
+        assert!(states[0].track.is_none() && states[0].queue.is_empty() && !states[0].playing);
+        assert_eq!(states[0].video, Some(video("v", 12.0, false, 77.0)));
+
+        // Nothing new from Watch mode: nothing is said again.
+        rig.pass(20_000.0);
+        assert!(Rig::states(&rig.sent()).is_empty());
+        // Every time it tells (a pause, a seek, its 15 s), one report.
+        rig.event(Event::Video(Some(video("v", 27.0, true, 99.0))));
+        let out = rig.sent();
+        assert_eq!(Rig::states(&out).last().unwrap().video.as_ref().map(|v| (v.position, v.paused)), Some((27.0, true)));
+
+        // Closed: the video is gone from the report, the song is back.
+        rig.pass(1000.0);
+        rig.event(Event::Video(None));
+        let out = rig.sent();
+        let states = Rig::states(&out);
+        assert_eq!(states.len(), 1);
+        assert!(states[0].video.is_none() && states[0].track.as_ref().is_some_and(|track| track.id == "a"));
+    }
+
+    #[test]
+    fn music_that_plays_keeps_its_track_beside_the_video() {
+        let mut rig = Rig::playing("a");
+        rig.join(None);
+        rig.sent();
+        rig.pass(1000.0);
+        rig.event(Event::Video(Some(video("v", 5.0, true, 1.0))));
+        let out = rig.sent();
+        let state = Rig::states(&out).last().copied().expect("a report").clone();
+        assert!(state.playing && state.track.is_some_and(|track| track.id == "a") && state.video.is_some());
+    }
+
+    #[test]
+    fn a_video_another_device_had_is_offered_for_twelve_hours() {
+        let mut rig = Rig::new(Snapshot::default());
+        let mut phone = rig.phone(None, false, 0.0);
+        phone.state.as_mut().unwrap().video = Some(video("v", 120.0, false, 5.0));
+        phone.online = false;
+        phone.since = 7_000.0;
+        rig.join(Some(phone.clone()));
+        let view = rig.view();
+        assert!(view.resume.is_none(), "no song to go on with");
+        assert_eq!(rig.driver.snapshot().remote, None, "a video makes no remote");
+        let offer = view.watch.expect("its video is offered");
+        assert_eq!((offer.device.as_str(), offer.name.as_str(), offer.id.as_str(), offer.title.as_str()), (PHONE, "iPhone", "v", "Video v"));
+        assert_eq!((offer.position, offer.duration, offer.paused, offer.at, offer.left, offer.online), (120.0, 600.0, false, 5.0, 7_000.0, false));
+        assert_eq!(offer.key, format!("{PHONE}/v"));
+
+        // Thirteen hours later the list comes again: too old to offer.
+        rig.pass(13.0 * 3_600_000.0);
+        let me = rig.me();
+        rig.event(Event::Devices(vec![me, phone.clone()]));
+        assert!(rig.view().watch.is_none());
+
+        // It has no video any more: nothing to offer.
+        let mut rig = Rig::new(Snapshot::default());
+        phone.state.as_mut().unwrap().video = None;
+        rig.join(Some(phone));
+        assert!(rig.view().watch.is_none());
     }
 }

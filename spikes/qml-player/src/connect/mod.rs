@@ -197,7 +197,7 @@ fn demo_events(scene: &str, me: &str, name: &str) -> Vec<Event> {
         since: now,
     };
     let playing = scene == "remote";
-    let phone = DeviceState { track: Some(track(6)), position: 48.0, playing, at: now, volume: Some(0.7), queue: (7..12).map(track).collect(), mixing: false };
+    let phone = DeviceState { track: Some(track(6)), position: 48.0, playing, at: now, volume: Some(0.7), queue: (7..12).map(track).collect(), mixing: false, video: None };
     let mut list = vec![device(me, name, "desktop", true, None)];
     match scene {
         "idle" => list.push(device("demo-phone", "Yessine’s iPhone", "phone", false, Some(phone))),
@@ -205,9 +205,47 @@ fn demo_events(scene: &str, me: &str, name: &str) -> Vec<Event> {
             list.push(device("demo-phone", "Yessine’s iPhone", "phone", true, Some(phone)));
             list.push(device("demo-pad", "iPad", "tablet", true, None));
         }
+        // `watch` or `watch:ID`: the phone is off, with a video left 40 minutes ago.
+        scene if scene == "watch" || scene.starts_with("watch:") => {
+            let id = scene.strip_prefix("watch:").unwrap_or("demo-06-a");
+            let mut video = demo_video(id, now - 40.0 * 60_000.0);
+            // (As the server keeps a device that left: paused where it was.)
+            video.paused = true;
+            let mut phone = device("demo-phone", "Yessine’s iPhone", "phone", false, Some(DeviceState { at: video.at, video: Some(video), ..DeviceState::default() }));
+            phone.since = now - 39.0 * 60_000.0;
+            list.push(phone);
+        }
         _ => list.push(device("demo-phone", "Yessine’s iPhone", "phone", true, None)),
     }
     vec![Event::Up, Event::Devices(list)]
+}
+
+/// A video of Watch mode's made-up feed (`KQ_WATCH_DEMO`), as a device would report it.
+fn demo_video(id: &str, at: f64) -> proto::Video {
+    let feed = std::env::var_os("KQ_WATCH_DEMO").map(std::path::PathBuf::from);
+    let clips = feed
+        .as_ref()
+        .and_then(|dir| std::fs::read_to_string(dir.join("feed.json")).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .map(|feed| feed["clips"].clone());
+    let clip = clips.as_ref().and_then(|clips| clips.as_array()?.iter().find(|clip| clip["id"] == id)).cloned().unwrap_or_default();
+    let text = |key: &str| clip[key].as_str().unwrap_or("").to_owned();
+    proto::Video {
+        id: id.to_owned(),
+        title: if clip.is_null() { "A video from the phone".to_owned() } else { text("title") },
+        channel: text("channel"),
+        thumb: feed.filter(|_| !text("thumb").is_empty()).map(|dir| format!("file://{}", dir.join(text("thumb")).display())),
+        position: 48.0,
+        duration: clip["seconds"].as_f64().unwrap_or(150.0),
+        paused: false,
+        at,
+    }
+}
+
+/// This device's video in Watch mode, for the account's other devices
+/// (`None`: it was closed). Goes out with the next report.
+pub fn share_video(video: Option<proto::Video>) {
+    act(Event::Video(video));
 }
 
 /// The account's tokens and its one HTTP client (every call to Kinora's
