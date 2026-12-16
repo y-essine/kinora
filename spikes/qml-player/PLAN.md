@@ -25,6 +25,52 @@ key claims checked by hand. [checked] = verified in code or data; [likely] = rea
   - Library calls retry once with freshly read cookies on "not logged in".
 - **Not a bug:** echo beat vs live rate. A deck always eases home to rate 1 before it is the outgoing one.
 
+### 2026-12-16: Watch mode: sponsor skip, continue from another device, tabs, split view, captions list
+
+- **Sponsor skip.** `src/sponsor.rs`: SponsorBlock's privacy lookup (`/api/skipSegments/<first 4 hex of
+  sha256(id)>`, the video picked out of the answers; the hash is written here, no new crate), once per video,
+  kept a day in `cache/sponsor/<id>.json`, 6 s timeout, in the background after the video started; any error is
+  "no segments". `Backend::segments`; the fixtures carry segments (`dev/watch-fixtures.sh`), no test or script
+  calls the service. Sponsor / self-promotion / interaction reminders are jumped over with a toast
+  "Skipped sponsor · Undo" (4 s; Undo goes back and stops skipping for that video); a seek into a segment plays
+  it. Intro / outro / preview are offered as a "Skip intro" pill. Segments are tinted on the seek bar.
+  Settings › Watch: "Skip sponsors" and "Ask before skipping" (then everything is a pill).
+  `KQ_WATCH_SPONSOR=off|ask|on` overrides the setting (dev). It is also asked on a metered connection (one small
+  JSON per video played).
+- **Continue from another device (Kinora Connect).** A device's state may carry `video` (`proto::Video`: id,
+  title, channel, thumb, position, duration, paused; the server stamps `at`) beside `track: null` while a video
+  is open in Watch mode (music that plays keeps its track). Told on open, pause/play, seek, every 15 s while
+  playing, and dropped on close (`WatchController::share`, `connect::share_video`, `Event::Video`). The other
+  way: `View.watch` (`WatchOffer`) is the newest video another device has, or had when it left less than 12 h
+  ago; Watch Home shows "Continue from <device>" (`WatchContinue.qml`) with its picture, title and progress; a
+  click opens it at `position + (paused ? 0 : now - at)`, the cross hides it for that video.
+  `KQ_CONNECT_DEMO=watch[:ID]` is the fixture.
+- **Tabs.** Up to 3 open videos in a strip above the player (`WatchTabs.qml`; shown from the second one).
+  Ctrl+click, middle click, the card's right-click menu or its hover button open in a new tab; middle click on
+  a tab closes it. One decoder: a tab in the background is its last frame (`grabToImage`) and its state
+  (second, quality, speed), opened again where it was when it is picked.
+- **Split view.** Two tabs side by side: drag a tab to the right edge, "Split" in the strip, or "Split with…"
+  in a tab's menu. The second player is a second `WatchStage` (`side: true`) with its own mpv and its own
+  lookup (`WatchController::look`, so the main player's state is not touched); the stream is warmed as split
+  turns on. Draggable divider (kept), swap (a visual flip, nothing reloads), the sound follows the pointer or
+  is locked to a side, compact controls on each side, keys go to the focused side (outlined), fullscreen
+  shows both. Esc or closing a side goes back to one video.
+- **Captions menu.** Off, then at most 4 that matter (the video's own language, the one picked last, the
+  system's languages, French, English; a machine-written track only where nobody wrote one, marked "(auto)"),
+  then "More languages (N)" which opens in place with a filter field. The language picked by hand is remembered
+  and shown again on the next video that has it.
+- **Keys added:** Ctrl+W close tab, Ctrl+T / Ctrl+Shift+T reopen the last closed, Ctrl+PgDn / Ctrl+PgUp next /
+  previous tab, Alt+1..3 a tab, S split on/off, X swap sides, A lock the sound to this side, Tab the other
+  side, Esc ends split. (Ctrl+Tab and Ctrl+1/2 stay Music / Watch.)
+- **Scene steps added** (`KQ_WATCH_SCENE`): `tab:ID`, `switch:N`, `closetab`, `reopen`, `split[:N]`, `unsplit`,
+  `swap`, `ratio:R`, `side:main|side`, `lock`, `key:toggle|jump=N|seek=N`, `undo`, `skip`, `continue`,
+  `menu-card:ID`, `drag:N`, `morelangs[:FILTER]`, `settings`.
+- **Not tested against the real services** (by rule): SponsorBlock's answer for a real video, which caption
+  track YouTube marks as machine-written when it also offers translations, two real YouTube streams decoding at
+  once in split, and a real second device (see the report of the day).
+- **Known limits:** the page under a split (title, description, Up next) is the main tab's, whichever side has
+  the keys; a background tab keeps no decoder, so switching to it is a fresh start at its second.
+
 ### 2026-12-15: Watch mode
 
 A second mode beside Music, for watching YouTube videos. The rail has a Music | Watch switch (Ctrl+1, Ctrl+2,
@@ -84,7 +130,7 @@ that starts pauses the video (and takes the media keys back).
   themselves and that this work does not touch: `tracks::tracks_further_ahead_are_fetched_too…` (passed alone
   afterwards: a load flake) and `analysis::one_pass_gives_the_waveform…` (its 4 s budget: 4.8 s, then 7.1 s
   alone at load 9; it wants a quiet machine, or a wider budget there).
-- **Later:** SponsorBlock (one GET per video, skip segments on the seek bar: cheap), send a video to a friend
+- **Later:** send a video to a friend
   (the chat's song message with a video id: cheap), storyboard previews on the seek bar, a pop-out PiP window,
   marking videos watched on the account (not done on purpose: the account only reads).
 
