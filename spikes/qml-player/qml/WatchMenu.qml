@@ -17,7 +17,41 @@ Rectangle {
     // What the quality line says: the choice, and what it comes to.
     readonly property string qualityNow: view.saved.quality === 0 || heights.indexOf(view.saved.quality) < 0
         ? "Auto" + (playing > 0 ? " (" + playing + "p)" : "") : playing + "p"
-    readonly property string captionNow: stage.caption >= 0 && stage.captions[stage.caption] ? stage.captions[stage.caption].name : "Off"
+    readonly property string captionNow: stage.caption >= 0 && stage.captions[stage.caption] ? stage.captionLabel(stage.captions[stage.caption]) : "Off"
+    // The captions' other languages are listed (under "More languages").
+    property bool moreOpen: false
+    property string filter: ""
+    readonly property bool typing: filterInput.activeFocus
+    readonly property var moreShown: {
+        const all = stage.captionOrder.more;
+        const words = filter.trim().toLowerCase();
+        if (words.length === 0)
+            return all;
+        return all.filter(index => stage.captions[index].name.toLowerCase().indexOf(words) >= 0 || stage.captions[index].lang.toLowerCase().indexOf(words) === 0);
+    }
+
+    // (For a scene: the other languages, opened, with a filter typed.)
+    function showMore(words) {
+        pane = "captions";
+        moreOpen = true;
+        filterInput.text = words || "";
+        filter = filterInput.text;
+    }
+
+    function pickCaption(index) {
+        stage.setCaption(index, true);
+        pane = "";
+    }
+
+    onPaneChanged: {
+        if (pane !== "captions") {
+            moreOpen = false;
+            filter = "";
+            filterInput.text = "";
+            if (filterInput.activeFocus)
+                view.forceActiveFocus();
+        }
+    }
 
     function pickQuality(height) {
         view.saved.quality = height;
@@ -43,6 +77,15 @@ Rectangle {
 
     // (A click on the menu is not a click on the video.)
     MouseArea { anchors.fill: parent; onWheel: wheel => wheel.accepted = true }
+    // (Opening the rest of the languages puts the keys in their filter.)
+    onMoreShownChanged: Qt.callLater(() => others.positionViewAtBeginning())
+    onMoreOpenChanged: {
+        Qt.callLater(() => others.positionViewAtBeginning());
+        if (moreOpen)
+            filterInput.forceActiveFocus();
+        else if (filterInput.activeFocus)
+            view.forceActiveFocus();
+    }
 
     component Line: Item {
         id: line
@@ -237,22 +280,163 @@ Rectangle {
         }
 
         // ----------------------------------------------------------- captions
+        // Off, the few that matter here (the video's own language, the
+        // listener's, the one picked last), and the rest behind "More languages".
         Column {
             width: parent.width
             visible: menu.pane === "captions"
 
             Head { label: "Captions" }
             Item { width: 1; height: 4 }
-            Line { choice: true; chosen: menu.stage.caption < 0; label: "Off"; onActivated: { menu.stage.setCaption(-1); menu.pane = ""; } }
+            Line { choice: true; chosen: menu.stage.caption < 0; label: "Off"; height: 36; onActivated: { menu.stage.setCaption(-1); menu.pane = ""; } }
             Repeater {
-                model: menu.stage.captions
+                model: menu.stage.captionOrder.top
                 Line {
-                    required property var modelData
-                    required property int index
+                    required property int modelData
+                    readonly property var track: menu.stage.captions[modelData] || ({ name: "", lang: "" })
                     choice: true
-                    chosen: menu.stage.caption === index
-                    label: modelData.name
-                    onActivated: { menu.stage.setCaption(index); menu.pane = ""; }
+                    chosen: menu.stage.caption === modelData
+                    label: menu.stage.captionLabel(track)
+                    height: 36
+                    onActivated: menu.pickCaption(modelData)
+                }
+            }
+
+            Item {
+                width: parent.width
+                height: 7
+                visible: more.visible
+                Rectangle { anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
+                    height: 1
+                    color: Theme.line
+                }
+            }
+            Item {
+                id: more
+                width: parent.width
+                height: 38
+                visible: menu.stage.captionOrder.more.length > 0
+                activeFocusOnTab: true
+                Accessible.role: Accessible.Button
+                Accessible.name: "More languages, " + menu.stage.captionOrder.more.length
+                Keys.onReturnPressed: menu.moreOpen = !menu.moreOpen
+                Keys.onSpacePressed: menu.moreOpen = !menu.moreOpen
+
+                Rectangle {
+                    anchors { fill: parent; leftMargin: 6; rightMargin: 6 }
+                    radius: 9
+                    color: moreArea.containsMouse ? Theme.glassHover : "transparent"
+                    border.width: more.activeFocus ? 2 : 0
+                    border.color: Theme.accent
+                }
+                Text {
+                    anchors { left: parent.left; leftMargin: 48; verticalCenter: parent.verticalCenter }
+                    text: "More languages (" + menu.stage.captionOrder.more.length + ")"
+                    color: Theme.textDim
+                    font.pixelSize: 13
+                    font.weight: Font.DemiBold
+                }
+                LibraryIcon {
+                    anchors { right: parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter }
+                    name: "down"
+                    size: 18
+                    color: Theme.textFaint
+                    rotation: menu.moreOpen ? 180 : 0
+                    Behavior on rotation { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                }
+                MouseArea { id: moreArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: menu.moreOpen = !menu.moreOpen }
+            }
+
+            // The rest, opened in place: a filter, then the list, which scrolls.
+            Item {
+                id: rest
+                // (No taller than the picture leaves room for.)
+                readonly property real listHeight: Math.max(72, Math.min(216, menu.stage.height - 150 - (menu.stage.captionOrder.top.length + 3) * 36 - 42))
+                width: parent.width
+                height: menu.moreOpen ? 40 + listHeight : 0
+                visible: height > 0
+                clip: true
+                Behavior on height { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+
+                Rectangle {
+                    x: 12
+                    y: 2
+                    width: parent.width - 24
+                    height: 32
+                    radius: 9
+                    color: Theme.glass
+                    border.width: 1
+                    border.color: filterInput.activeFocus ? Theme.alpha(Theme.accent, 0.7) : Theme.line
+
+                    LibraryIcon { x: 9; anchors.verticalCenter: parent.verticalCenter; name: "search"; size: 15; color: Theme.textFaint }
+                    TextInput {
+                        id: filterInput
+                        anchors { left: parent.left; right: parent.right; leftMargin: 32; rightMargin: 10; verticalCenter: parent.verticalCenter }
+                        color: Theme.text
+                        selectionColor: Theme.alpha(Theme.accent, 0.5)
+                        font.pixelSize: 13
+                        clip: true
+                        selectByMouse: true
+                        Accessible.name: "Filter languages"
+                        onTextEdited: menu.filter = text
+                        // Enter takes the first one left; Escape gives the keys back to the player.
+                        onAccepted: { if (menu.moreShown.length > 0) menu.pickCaption(menu.moreShown[0]); }
+                        Keys.onEscapePressed: {
+                            if (text.length > 0) {
+                                text = "";
+                                menu.filter = "";
+                            } else {
+                                menu.view.forceActiveFocus();
+                            }
+                        }
+                    }
+                    Text {
+                        anchors { left: filterInput.left; verticalCenter: parent.verticalCenter }
+                        visible: filterInput.text.length === 0
+                        text: "Filter languages"
+                        color: Theme.textFaint
+                        font.pixelSize: 13
+                    }
+                }
+
+                ListView {
+                    SmoothScroll {}
+                    id: others
+                    y: 40
+                    width: parent.width
+                    height: rest.listHeight
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    model: menu.moreOpen ? menu.moreShown : []
+                    delegate: Line {
+                        required property int modelData
+                        readonly property var track: menu.stage.captions[modelData] || ({ name: "", lang: "" })
+                        width: others.width
+                        choice: true
+                        chosen: menu.stage.caption === modelData
+                        label: menu.stage.captionLabel(track)
+                        height: 34
+                        onActivated: menu.pickCaption(modelData)
+                    }
+
+                    Text {
+                        anchors { horizontalCenter: parent.horizontalCenter; top: parent.top; topMargin: 18 }
+                        visible: menu.moreOpen && menu.moreShown.length === 0
+                        text: "No language like that"
+                        color: Theme.textFaint
+                        font.pixelSize: 13
+                    }
+                    // (More below: a thin bar says where the list is.)
+                    Rectangle {
+                        visible: others.contentHeight > others.height
+                        anchors.right: parent.right
+                        anchors.rightMargin: 3
+                        y: others.visibleArea.yPosition * others.height
+                        width: 3
+                        height: Math.max(18, others.visibleArea.heightRatio * others.height)
+                        radius: 1.5
+                        color: Qt.rgba(1, 1, 1, 0.28)
+                    }
                 }
             }
         }

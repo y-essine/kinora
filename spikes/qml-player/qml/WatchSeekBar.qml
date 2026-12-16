@@ -12,7 +12,13 @@ Item {
     property real ahead: 0
     // { name, start } each, in order; none for a video without chapters.
     property var chapters: []
+    // The parts that are not the video (SponsorBlock): { start, end, category } each, tinted on the line.
+    property var segments: []
     property color tone: Theme.accent
+
+    function tint(category) {
+        return ({ sponsor: "#00d400", selfpromo: "#ffe100", interaction: "#cc5cff", intro: "#00e5ff", outro: "#3d6bff", preview: "#2aa8e8" })[category] || "#00d400";
+    }
     // The hand moves along it: to the nearest keyframe, fast.
     signal scrub(real seconds)
     // Let go: exactly there.
@@ -94,6 +100,20 @@ Item {
             }
         }
 
+        // The parts that are not the video, over what was played too.
+        Repeater {
+            model: bar.duration > 0 ? bar.segments : []
+            delegate: Rectangle {
+                required property var modelData
+                x: Math.round(track.width * Math.max(0, Math.min(1, modelData.start / bar.duration)))
+                width: Math.max(3, Math.round(track.width * Math.max(0, Math.min(1, modelData.end / bar.duration))) - x)
+                height: track.height
+                radius: height / 2
+                color: bar.tint(modelData.category)
+                opacity: 0.85
+            }
+        }
+
         Rectangle {
             x: Math.round(track.width * bar.at - width / 2)
             anchors.verticalCenter: parent.verticalCenter
@@ -108,7 +128,14 @@ Item {
     // The time under the pointer, and the chapter it is in.
     Rectangle {
         id: tip
-        readonly property string chapter: bar.chapterAt(bar.held ? area.fraction : area.hover)
+        readonly property string chapter: {
+            const at = (bar.held ? area.fraction : area.hover) * bar.duration;
+            for (const s of bar.segments) {
+                if (at >= s.start && at < s.end)
+                    return ({ sponsor: "Sponsor", selfpromo: "Self-promotion", interaction: "Reminder", intro: "Intro", outro: "Outro", preview: "Preview" })[s.category] || "";
+            }
+            return bar.chapterAt(bar.held ? area.fraction : area.hover);
+        }
         visible: bar.hot && bar.duration > 0
         x: Math.max(0, Math.min(bar.width - width, track.width * (bar.held ? area.fraction : area.hover) - width / 2))
         anchors { bottom: track.top; bottomMargin: 12 }

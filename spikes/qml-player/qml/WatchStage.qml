@@ -10,14 +10,34 @@ import org.kinora.spike as Kinora
 // It also owns how the video plays: loading it where it was left, the volume
 // and speed, captions, what is told to the system (media keys, a screen that
 // stays awake) and what is remembered (how far it was watched).
+//
+// A split screen has two of these. The second (`side`) plays a video beside
+// the main one: its `view` is a stand-in with that video (see `sideView` in
+// WatchView), it asks for its streams apart and tells the system nothing.
 Item {
     id: stage
 
     required property var view
     required property var watch
+    // The WatchView itself (for the second player `view` is a stand-in).
+    property var host: view
+    property bool side: false
     // "page", "mini" or "full".
     property string layout: "page"
     readonly property bool mini: layout === "mini"
+    // One half of a split: fewer buttons, and the split's own.
+    property bool compact: false
+    // The other half has the sound.
+    property bool silenced: false
+    // The keys are this half's.
+    property bool focused: false
+    // The picture a tab was left on, shown until it plays again.
+    property string frozen: ""
+    // The height picked for this video (0: none was, the remembered choice holds).
+    property int pickedHeight: 0
+    // The pointer came onto it; it was pressed.
+    signal entered()
+    signal pressed()
 
     readonly property var mpv: deck.item
     // The file is open and shows.
@@ -57,6 +77,8 @@ Item {
     // (Held open by a scene, for a picture.)
     property bool pin: false
     readonly property bool menuOpen: menu.pane.length > 0
+    // Something is typed in the menu (the captions' filter): the keys are its own.
+    readonly property bool typing: menu.typing
     readonly property bool shown: !mini && (pin || awake || menuOpen || controls.held || !playing || busy)
 
     // ---------------------------------------------------------- the video
@@ -71,7 +93,46 @@ Item {
         }
     }
 
+    function clipJson() {
+        const c = view.current;
+        return JSON.stringify({ id: c.vid, title: c.title, channel: c.channel, channel_id: c.channelId, thumb: c.thumb, seconds: c.seconds,
+                                views: c.views >= 0 ? c.views : null, age: c.age, live: c.live });
+    }
+
+    // Asks for the video's streams: the answer comes back to WatchView, which calls `start`.
+    function ask(height, chosen, fresh) {
+        if (view.current === null)
+            return;
+        if (side)
+            watch.look("side", clipJson(), height, chosen, fresh);
+        else
+            watch.play(clipJson(), height, chosen, fresh);
+    }
+
+    // Where it is and how, for a tab that is put away.
+    function snapshot() {
+        const at = ready && mpv !== null ? (mpv.ended ? 0 : mpv.position) : (carryOn >= 0 ? carryOn : resumeAt);
+        return { position: at, playing: wanted, height: pickedHeight };
+    }
+
+    // The picture as it shows now, small (a tab keeps it while its video is put away).
+    function grab(done) {
+        if (!ready || mpv === null || deck.width < 16 || deck.height < 16 || !deck.visible) {
+            done(null);
+            return;
+        }
+        const scale = Math.min(1, 540 / deck.height);
+        if (!deck.grabToImage(done, Qt.size(Math.round(deck.width * scale), Math.round(deck.height * scale))))
+            done(null);
+    }
+
     function begin() {
+        skipOff = false;
+        byHand = -1;
+        skip.clear();
+        frozen = "";
+        pickedHeight = 0;
+        seekedAt = 0;
         ready = false;
         sharper = "";
         asked = Date.now();
@@ -127,16 +188,15 @@ Item {
             return;
         if (ready && mpv !== null)
             carryOn = mpv.ended ? 0 : mpv.position;
-        const c = view.current;
         ready = false;
         failure = "";
-        watch.play(JSON.stringify({ id: c.vid, title: c.title, channel: c.channel, channel_id: c.channelId, thumb: c.thumb, seconds: c.seconds,
-                                    views: c.views >= 0 ? c.views : null, age: c.age, live: c.live }), height, chosen, fresh);
+        pickedHeight = chosen ? height : 0;
+        ask(height, chosen, fresh);
     }
 
     function retry() {
         tries = 0;
-        reload(view.saved.quality, false, true);
+        reload(pickedHeight > 0 ? pickedHeight : view.saved.quality, pickedHeight > 0, true);
     }
 
     // Nothing plays any more.
@@ -176,6 +236,7 @@ Item {
     function seekTo(seconds) {
         if (mpv === null || !ready || live)
             return;
+        seekedAt = Date.now();
         mpv.seek(Math.max(0, Math.min(duration > 0 ? duration - 0.2 : seconds, seconds)));
         wake();
         tellSoon.restart();
@@ -186,6 +247,7 @@ Item {
             return;
         if (mpv.ended && seconds > 0)
             return;
+        seekedAt = Date.now();
         mpv.seekBy(seconds);
         osd.say((seconds > 0 ? "+" : "−") + Math.abs(seconds) + " s");
         wake();
@@ -230,8 +292,75 @@ Item {
         wake();
     }
 
+    // ------------------------------------------------------------ captions
+    function baseLang(lang) {
+        return String(lang || "").toLowerCase().split(/[-_]/)[0];
+    }
+
+    function captionLabel(track) {
+        return track.auto && !/auto/i.test(track.name) ? track.name + " (auto)" : track.name.replace(/\s*\(auto-generated\)/i, " (auto)");
+    }
+
+    // The languages that matter here, the most wanted first: the one the
+    // video is spoken in (the one YouTube wrote captions for by machine),
+    // the one picked last, the system's, then French and English.
+    readonly property var captionLangs: {
+        const wanted = [];
+        const add = lang => {
+            const base = baseLang(lang);
+            if (base.length > 0 && base !== "c" && wanted.indexOf(base) < 0)
+                wanted.push(base);
+        };
+        const spoken = captions.find(track => track.auto === true);
+        if (spoken)
+            add(spoken.lang);
+        add(view.saved.captionLang);
+        for (const lang of Qt.locale().uiLanguages)
+            add(lang);
+        add("fr");
+        add("en");
+        return wanted;
+    }
+
+    // The tracks as the menu lists them: `top`, a handful that matter (see
+    // `captionLangs`), and `more`, the rest by name. Indexes into `captions`.
+    // A track written by machine is listed only where nobody wrote one.
+    readonly property var captionOrder: {
+        const byHand = {};
+        captions.forEach(track => { if (!track.auto) byHand[baseLang(track.lang)] = true; });
+        const listed = [];
+        captions.forEach((track, index) => { if (!track.auto || !byHand[baseLang(track.lang)]) listed.push(index); });
+        const top = [];
+        for (const lang of captionLangs) {
+            if (top.length >= 4)
+                break;
+            const found = listed.find(index => baseLang(captions[index].lang) === lang && top.indexOf(index) < 0);
+            if (found !== undefined)
+                top.push(found);
+        }
+        // (The one that shows is never hidden behind "More".)
+        if (caption >= 0 && top.indexOf(caption) < 0 && listed.indexOf(caption) >= 0)
+            top.push(caption);
+        const more = listed.filter(index => top.indexOf(index) < 0);
+        more.sort((a, b) => captions[a].name.localeCompare(captions[b].name));
+        return { top: top, more: more };
+    }
+
+    // The track to show when captions are turned on: the remembered
+    // language when the video has it, else the first that matters; -1 for none.
+    function bestCaption() {
+        const mine = baseLang(view.saved.captionLang);
+        const order = captionOrder;
+        const all = order.top.concat(order.more);
+        const same = all.find(index => baseLang(captions[index].lang) === mine);
+        if (same !== undefined)
+            return same;
+        return order.top.length > 0 ? order.top[0] : -1;
+    }
+
     // Shows the caption track at `index` of the video's own; -1 shows none.
-    function setCaption(index) {
+    // `kept`: the language is remembered for the next videos (it was picked by hand).
+    function setCaption(index, kept) {
         if (mpv === null)
             return;
         if (index < 0 || index >= captions.length) {
@@ -243,7 +372,8 @@ Item {
         const track = captions[index];
         caption = index;
         view.saved.captions = true;
-        view.saved.captionLang = track.lang;
+        if (kept !== false)
+            view.saved.captionLang = track.lang;
         // Fetched the first time it is asked for, found again after that.
         const known = mpv.subtitles.find(sub => sub.title === track.name);
         if (known)
@@ -259,15 +389,21 @@ Item {
             setCaption(-1);
             osd.say("Captions off");
         } else {
-            const mine = captions.findIndex(track => track.lang === view.saved.captionLang);
-            setCaption(Math.max(0, mine));
-            osd.say("Captions: " + captions[caption].name);
+            const best = bestCaption();
+            setCaption(best >= 0 ? best : 0, false);
+            osd.say("Captions: " + captionLabel(captions[caption]));
         }
         wake();
     }
 
     function openMenu(pane) {
         menu.pane = pane || "main";
+        wake();
+    }
+
+    // (For a scene: the captions' other languages, opened, with a filter typed.)
+    function moreLanguages(words) {
+        menu.showMore(words);
         wake();
     }
 
@@ -281,9 +417,10 @@ Item {
     }
 
     // ----------------------------------------------------- told and kept
-    // The video sounds: the music stops, the media keys are the video's.
+    // The video sounds: the music stops, the media keys are the video's
+    // (the main one's: the second player of a split has none).
     function take() {
-        owns = true;
+        owns = !side;
         view.soundTaken();
         tell();
     }
@@ -296,20 +433,115 @@ Item {
         }
         remember(true);
         owns = false;
-        watch.sessionEnd();
+        if (!side)
+            watch.sessionEnd();
     }
 
     function tell() {
+        share();
         if (!owns || view.current === null)
             return;
         watch.session(position, live ? 0 : duration, playing, view.saved.muted ? 0 : view.saved.volume / 100, speed, view.canGoBack);
+    }
+
+    // The account's other devices are told where the video is (Kinora
+    // Connect), so one of them can go on with it: when it opens, on a pause,
+    // a seek, and now and then while it plays.
+    function share() {
+        if (side || view.current === null || !ready || mpv === null || live)
+            return;
+        watch.share(mpv.ended ? duration : mpv.position, duration, !playing);
     }
 
     // How far it was watched, for the next time.
     function remember(publish) {
         if (mpv === null || !ready || live || duration <= 0)
             return;
-        watch.note(mpv.ended ? duration : mpv.position, duration, publish);
+        if (side)
+            watch.noteClip(clipJson(), mpv.ended ? duration : mpv.position, duration, publish);
+        else
+            watch.note(mpv.ended ? duration : mpv.position, duration, publish);
+    }
+
+    // -------------------------------------------- the parts that are not the video
+    // SponsorBlock's segments of this video: a sponsor's word, self-promotion
+    // and "subscribe!" are jumped over, with a moment to take it back; an
+    // intro, an outro or a preview is only offered.
+    readonly property var segments: view.current !== null && host.sponsorOn && !live ? (host.sponsorMap[view.current.vid] || []) : []
+    // Which of them plays now; -1 for none.
+    readonly property int segmentAt: {
+        if (!ready || segments.length === 0)
+            return -1;
+        for (let i = 0; i < segments.length; i++) {
+            const s = segments[i];
+            if (position >= s.start && position < Math.min(s.end, duration > 0 ? duration : s.end) - 0.4)
+                return i;
+        }
+        return -1;
+    }
+    readonly property var segmentNow: segmentAt >= 0 && segmentAt < segments.length ? segments[segmentAt] : null
+    // "Undo" was pressed: nothing more is skipped by itself in this video.
+    property bool skipOff: false
+    // The segment a seek landed in: the hand put it there, it is not jumped out of.
+    property int byHand: -1
+    property real seekedAt: 0
+    // Where the last jump was made from (what Undo goes back to).
+    property real skipFrom: 0
+    readonly property bool jumps: segmentNow !== null && !skipOff && !host.sponsorAsk && segmentAt !== byHand
+                                  && ["sponsor", "selfpromo", "interaction"].indexOf(segmentNow.category) >= 0
+    // What is offered instead: "Skip intro".
+    readonly property var offered: segmentNow !== null && !jumps ? segmentNow : null
+
+    function segmentName(category) {
+        return ({ sponsor: "sponsor", selfpromo: "self-promotion", interaction: "reminder", intro: "intro", outro: "outro", preview: "preview" })[category] || "segment";
+    }
+
+    function skipOver(segment, said) {
+        if (mpv === null || !ready)
+            return;
+        const from = mpv.position;
+        skipFrom = from;
+        mpv.seek(Math.min(segment.end, duration > 0 ? duration - 0.3 : segment.end));
+        if (said)
+            skip.say("Skipped " + segmentName(segment.category), from);
+        tellSoon.restart();
+    }
+
+    function undoSkip(from) {
+        skipOff = true;
+        if (mpv !== null && ready)
+            mpv.seek(from);
+        skip.clear();
+        tellSoon.restart();
+    }
+
+    // A segment begins (or the video plays again inside one): jumped over,
+    // unless a seek landed inside it (that was meant), skipping is off or asks first.
+    // (Read from `segmentAt` itself: what is bound to it may not have followed yet.)
+    function meetSegment() {
+        const at = segmentAt;
+        const now = at >= 0 && at < segments.length ? segments[at] : null;
+        if (now === null) {
+            byHand = -1;
+            return;
+        }
+        if (Date.now() - seekedAt < 1200 && position > now.start + 1.5) {
+            byHand = at;
+            return;
+        }
+        if (!skipOff && !host.sponsorAsk && at !== byHand && ["sponsor", "selfpromo", "interaction"].indexOf(now.category) >= 0
+                && playing && !controls.held)
+            skipOver(now, true);
+    }
+
+    onSegmentAtChanged: meetSegment()
+    onPlayingChanged: {
+        host.awake();
+        tell();
+        if (playing) {
+            wake();
+            meetSegment();
+        }
     }
 
     // The system's media controls ask for something.
@@ -332,12 +564,6 @@ Item {
             setVolume(value * 100);
     }
 
-    onPlayingChanged: {
-        watch.keepAwake(playing);
-        tell();
-        if (playing)
-            wake();
-    }
     onEndedChanged: {
         if (ended) {
             remember(true);
@@ -350,7 +576,9 @@ Item {
         menu.pane = "";
         wake();
     }
-    Component.onDestruction: watch.keepAwake(false)
+    Component.onDestruction: if (!side) watch.keepAwake(false)
+
+    HoverHandler { onHoveredChanged: if (hovered) stage.entered() }
 
     Timer { id: sleep; interval: 2600; onTriggered: stage.awake = false }
     // While it plays: where it is, kept every few seconds and told to the
@@ -374,7 +602,7 @@ Item {
             sourceComponent: Kinora.MpvItem {
                 video: true
                 volume: stage.view.saved.volume
-                muted: stage.view.saved.muted
+                muted: stage.view.saved.muted || stage.silenced
                 speed: stage.speed
                 Component.onCompleted: {
                     // The end of a video is a still picture, not a pause of its own.
@@ -398,16 +626,22 @@ Item {
                     stage.ready = true;
                     stage.tries = 0;
                     stage.tell();
+                    // (Its skippable parts, asked for beside the video: it never waits for them.)
+                    if (stage.host.sponsorOn && !stage.live && stage.view.current !== null)
+                        stage.host.askSegments(stage.view.current.vid);
+                    // Captions were on: the remembered language when this video has it,
+                    // else one that matters here (the remembered one stays remembered).
                     if (stage.view.saved.captions && stage.captions.length > 0) {
-                        const mine = stage.captions.findIndex(track => track.lang === stage.view.saved.captionLang);
-                        stage.setCaption(Math.max(0, mine));
+                        const best = stage.bestCaption();
+                        if (best >= 0)
+                            stage.setCaption(best, false);
                     }
                 }
                 onFailed: message => {
                     // Links run out: asked for once more, where it was.
                     if (stage.tries === 0) {
                         stage.tries = 1;
-                        stage.reload(stage.view.saved.quality, false, true);
+                        stage.reload(stage.pickedHeight > 0 ? stage.pickedHeight : stage.view.saved.quality, stage.pickedHeight > 0, true);
                     } else {
                         stage.fail("This video stopped loading. Check the connection and try again.");
                     }
@@ -424,13 +658,15 @@ Item {
             visible: !stage.ready || stage.ended
 
             Image {
+                // (A tab that comes back shows the picture it was left on.)
+                readonly property bool still: !stage.ready && stage.frozen.length > 0
                 anchors.fill: parent
-                visible: stage.view.current !== null && stage.view.current.thumb.length > 0
-                source: visible ? stage.view.current.thumb : ""
-                sourceSize: Qt.size(960, 540)
-                fillMode: Image.PreserveAspectCrop
-                asynchronous: true
-                opacity: 0.45
+                visible: still || (stage.view.current !== null && stage.view.current.thumb.length > 0)
+                source: still ? stage.frozen : (visible ? stage.view.current.thumb : "")
+                sourceSize: still ? undefined : Qt.size(960, 540)
+                fillMode: still ? Image.PreserveAspectFit : Image.PreserveAspectCrop
+                asynchronous: !still
+                opacity: still ? 0.8 : 0.45
             }
         }
 
@@ -443,7 +679,10 @@ Item {
             acceptedButtons: Qt.LeftButton
             cursorShape: stage.mini ? Qt.PointingHandCursor : (stage.shown ? Qt.ArrowCursor : Qt.BlankCursor)
             onPositionChanged: stage.wake()
-            onPressed: stage.view.forceActiveFocus()
+            onPressed: {
+                stage.view.forceActiveFocus();
+                stage.pressed();
+            }
             onClicked: {
                 if (stage.mini)
                     stage.view.expand();
@@ -587,6 +826,26 @@ Item {
             anchors { right: parent.right; bottom: parent.bottom; rightMargin: 14; bottomMargin: controls.height - 2 }
             stage: stage
             view: stage.view
+        }
+
+        WatchSkip {
+            id: skip
+            anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 18; rightMargin: 18; bottomMargin: controls.height + 10 }
+            visible: !stage.mini && !stage.menuOpen
+            stage: stage
+            offered: stage.offered !== null && !stage.ended ? "Skip " + stage.segmentName(stage.offered.category) : ""
+            onSkipRequested: if (stage.offered !== null) stage.skipOver(stage.offered, false)
+            onUndone: from => stage.undoSkip(from)
+        }
+
+        // The keys are this half's.
+        Rectangle {
+            anchors.fill: parent
+            visible: stage.compact && stage.focused
+            color: "transparent"
+            border.width: 2
+            border.color: Theme.alpha(Theme.accent, 0.85)
+            z: 4
         }
 
         WatchNextCard {

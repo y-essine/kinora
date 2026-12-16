@@ -3,7 +3,9 @@ import QtQuick
 // The player's page: the video, under it what it is (title, who made it, the
 // description with its timestamps, the chapters), beside it what plays next
 // (the queue of a playlist, or YouTube's suggestions). In theater the video
-// takes the page's whole width and the rest moves under it.
+// takes the page's whole width and the rest moves under it. With more than
+// one video open, their tabs lie over it; a split takes the width as theater
+// does, for two pictures side by side.
 Item {
     id: player
 
@@ -13,13 +15,17 @@ Item {
     // Where the video itself sits (WatchView puts it there).
     readonly property alias slot: videoSlot
 
-    readonly property bool theater: view.theater || width < 1040
+    readonly property bool theater: view.theater || width < 1040 || view.splitShown
+    readonly property bool tabbed: view.tabs.length > 1
+    readonly property real room: height - (tabbed ? tabs.height : 0)
     readonly property real gutter: view.gutter
     readonly property real sideWidth: theater ? 0 : Math.max(340, Math.min(420, Math.round(width * 0.27)))
     readonly property real mainWidth: theater ? width : width - gutter * 3 - sideWidth
     // The video: as wide as its column, never taller than the page leaves room for.
-    readonly property real videoHeight: Math.round(theater ? Math.min(width * 9 / 16, height - 108)
-                                                           : Math.min(mainWidth * 9 / 16, height - 132))
+    // (Two pictures side by side are each half as wide.)
+    readonly property real videoHeight: Math.round(view.splitShown ? Math.min((width - view.splitGap) * 9 / 32, room - 108)
+                                                   : (theater ? Math.min(width * 9 / 16, room - 108)
+                                                              : Math.min(mainWidth * 9 / 16, room - 132)))
     readonly property var now: view.current || ({ vid: "", title: "", channel: "", channelId: "", views: -1, age: "", live: false })
     readonly property var channel: view.details.channel || ({})
     readonly property bool hasQueue: view.queue.length > 0
@@ -67,10 +73,17 @@ Item {
     // (The way to the clipboard from QML: a text that is never shown.)
     TextEdit { id: clipboard; visible: false }
 
+    WatchTabs {
+        id: tabs
+        width: parent.width
+        view: player.view
+        visible: player.tabbed
+    }
+
     Flickable {
         SmoothScroll {}
         id: flick
-        anchors.fill: parent
+        anchors { fill: parent; topMargin: player.tabbed ? tabs.height : 0 }
         contentHeight: Math.max(main.y + main.height, side.visible ? side.y + side.height : 0) + 28
         boundsBehavior: Flickable.StopAtBounds
         flickDeceleration: 4200

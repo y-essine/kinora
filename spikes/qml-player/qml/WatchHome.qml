@@ -167,6 +167,13 @@ Item {
                     }
                 }
 
+                // ---- From another device of the Kinora account ----
+                WatchContinue {
+                    width: parent.width
+                    view: home.view
+                    visible: height > 0 && home.section === "home"
+                }
+
                 // ------------------------------------------------------ Home
                 WatchShelf {
                     width: parent.width

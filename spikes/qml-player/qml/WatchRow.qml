@@ -31,7 +31,23 @@ Item {
         border.color: Theme.accent
         Behavior on color { ColorAnimation { duration: Theme.fast } }
     }
-    MouseArea { id: area; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: row.activated() }
+    // (With Ctrl or the middle button: in a new tab; the right button has its menu.)
+    MouseArea {
+        id: area
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
+        onClicked: mouse => {
+            const c = row.view.norm(row.video);
+            if (mouse.button === Qt.RightButton)
+                row.view.menuFor(area, mouse.x, mouse.y, c);
+            else if (mouse.button === Qt.MiddleButton || (mouse.modifiers & Qt.ControlModifier))
+                row.view.openInTab(c);
+            else
+                row.activated();
+        }
+    }
     // The pointer rests on it (or the keys are on it): its streams are looked
     // up ahead, so a click plays at once. Only this one, and only once.
     Timer {

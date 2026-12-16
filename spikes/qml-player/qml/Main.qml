@@ -1,4 +1,5 @@
 import QtQuick
+import QtCore
 import QtQuick.Window
 import org.kinora.spike as Kinora
 
@@ -202,6 +203,7 @@ Window {
     Shortcut { sequence: "/"; enabled: !root.typing && root.view === "watch" && root.watch !== null && !settings.open; onActivated: root.watch.focusSearch() }
     Shortcut { sequence: "Ctrl+K"; enabled: root.view === "watch" && root.watch !== null && !settings.open; onActivated: root.watch.focusSearch() }
     // The two modes: Ctrl+1 the music, Ctrl+2 the videos, Ctrl+Tab the other one.
+    // (Watch mode's tabs keep clear of these: Ctrl+PgUp/PgDn and Alt+1..3, see WatchView.)
     Shortcut { sequence: "Ctrl+1"; onActivated: root.setMode("music") }
     Shortcut { sequence: "Ctrl+2"; onActivated: root.setMode("watch") }
     Shortcut { sequence: "Ctrl+Tab"; onActivated: root.setMode(root.mode === "watch" ? "music" : "watch") }
@@ -508,6 +510,17 @@ Window {
         Behavior on opacity { NumberAnimation { duration: Theme.slow } }
     }
 
+    // What Settings › Watch keeps (beside what Watch mode keeps of its own, in the same file).
+    Settings {
+        id: watchOptions
+        location: StandardPaths.writableLocation(StandardPaths.GenericConfigLocation) + "/kinora-qml/window.ini"
+        category: "watch"
+        // Sponsors, self-promotion and "subscribe!" are jumped over (SponsorBlock).
+        property bool sponsorSkip: true
+        // ...only after a click on "Skip".
+        property bool sponsorAsk: false
+    }
+
     // ---------------------------------------------------------- watch mode
     // Built the first time the mode is opened, and kept after that (a video
     // may wait in it); a session that only plays music never pays for it.
@@ -524,7 +537,7 @@ Window {
 
         function build() {
             if (once && status === Loader.Null)
-                setSource(Qt.resolvedUrl("WatchView.qml"), { dj: music });
+                setSource(Qt.resolvedUrl("WatchView.qml"), { dj: music, connect: connect, options: watchOptions });
         }
 
         // Development (KQ_LIVE): a QML file was saved. The view is let go,
@@ -655,6 +668,7 @@ Window {
         connect: connect
         mine: mine
         ask: ask
+        watchOptions: watchOptions
         // (An account added or removed there changes what Watch mode's Home can show.)
         onOpenChanged: if (!open && root.watch !== null && root.view === "watch") root.watch.controller.open()
     }

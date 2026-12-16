@@ -23,7 +23,7 @@ const QML: &[&str] = &[
     "Chats", "MessagesView", "ChatPane", "SendSheet", "EmailSteps",
     // Watch mode: videos, with their own Home, search and player.
     "ModeSwitch", "WatchView", "WatchHome", "WatchCard", "WatchShelf", "WatchSearch", "WatchPage", "WatchPlayer", "WatchStage",
-    "WatchControls", "WatchSeekBar", "WatchMenu", "WatchNextCard", "WatchRow",
+    "WatchControls", "WatchSeekBar", "WatchMenu", "WatchNextCard", "WatchRow", "WatchTabs", "WatchSkip", "WatchContinue",
 ];
 const SHADERS: &[&str] = &["ambient", "art", "shadow", "vinyl", "wave", "waveform"];
 

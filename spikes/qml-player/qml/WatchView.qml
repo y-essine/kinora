@@ -15,6 +15,10 @@ Item {
     id: view
 
     required property var dj
+    // The Kinora account's devices (Kinora Connect): "Continue from <device>".
+    property var connect: null
+    // What Settings › Watch keeps (the window's): `sponsorSkip`, `sponsorAsk`.
+    property var options: null
     // On screen: the mode is Watch and the window is seen.
     property bool active: true
     // A sheet lies over the window (Settings): the keys are not ours.
@@ -40,6 +44,55 @@ Item {
     property string queueTitle
     // What played before in this session, to go back to.
     property var played: []
+
+    // The open videos, three at most, as tabs over the player. One plays in
+    // the player (`mainKey`); in a split another plays beside it (`sideKey`);
+    // the rest are put away: no decoder, only where they were and the
+    // picture they were left on. Each: { key, clip, position (-1: where it
+    // was last left), playing, height (picked for it; 0: none), queue,
+    // queueAt, queueTitle, played, frame }.
+    property var tabs: []
+    property string mainKey: ""
+    property string sideKey: ""
+    property int tabSeq: 0
+    readonly property int maxTabs: 3
+    // What was closed, the latest last (Ctrl+T).
+    property var closedTabs: []
+    // The pictures tabs were left on, by key (kept alive here).
+    property var frames: ({})
+    // A tab is being put away (its picture is taken first).
+    property var afterFreeze: null
+    // A tab is dragged: which, and where the pointer is (in this view).
+    property string dragKey: ""
+    property point dragAt: Qt.point(0, 0)
+
+    // Two videos side by side.
+    readonly property bool split: sideKey.length > 0
+    readonly property bool splitShown: split && page === "player"
+    // The main video is on the right.
+    property bool flipped: false
+    // Which half the keys act on, and which one is heard: "main" or "side".
+    // The sound follows the pointer unless it is locked to a half.
+    property string focusSide: "main"
+    property string audioSide: "main"
+    property bool audioLock: false
+    property bool sideResume: false
+    readonly property string activeKey: splitShown && focusSide === "side" ? sideKey : mainKey
+    // The player the keys act on.
+    readonly property var deckNow: splitShown && focusSide === "side" ? sidePane : stage
+
+    // SponsorBlock: skip what is not the video (Settings › Watch; KQ_WATCH_SPONSOR=off|ask|on says so instead).
+    readonly property string sponsorEnv: dj.env("KQ_WATCH_SPONSOR")
+    readonly property bool sponsorOn: sponsorEnv.length > 0 ? sponsorEnv !== "off" : (options ? options.sponsorSkip : true)
+    readonly property bool sponsorAsk: sponsorEnv.length > 0 ? sponsorEnv === "ask" : (options ? options.sponsorAsk : false)
+    // The segments of the videos that were opened: { id: [{ start, end, category }] }.
+    property var sponsorMap: ({})
+    property var sponsorAsked: ({})
+
+    // A video another device of the account has, or had in the last 12 hours,
+    // with `now`: where it is by now. Null when there is none to offer.
+    property real clock: Date.now()
+    readonly property var watchOffer: offerAt(clock)
     // What the player loads, and the video's page, once they are there.
     property var play: ({})
     property var details: ({})
@@ -53,7 +106,7 @@ Item {
     readonly property bool immersive: (fullscreen || fakeFull) && page === "player" && hasVideo
     readonly property bool watching: page === "player" && hasVideo
 
-    readonly property bool typing: field.typing
+    readonly property bool typing: field.typing || stage.typing || sidePane.typing
     readonly property bool keysOn: active && !blocked && !typing
     // A channel or a playlist is open over the section.
     readonly property bool paging: watch.pageState !== "idle"
@@ -75,6 +128,8 @@ Item {
     readonly property alias controller: watch
     // The video and what is remembered of how it is watched.
     readonly property alias deck: stage
+    // The second player of a split.
+    readonly property alias sideDeck: sidePane
     readonly property alias saved: prefs
 
     // ------------------------------------------------------------- helpers
@@ -135,6 +190,445 @@ Item {
         notice.say(text);
     }
 
+    // --------------------------------------------------- sponsor segments
+    function askSegments(vid) {
+        if (!vid || sponsorAsked[vid])
+            return;
+        sponsorAsked[vid] = true;
+        watch.segmentsFor(vid);
+    }
+
+    // -------------------------------------------- from another device
+    function offerAt(time) {
+        if (!connect || !connect.watchJson || connect.watchJson.length === 0)
+            return null;
+        const o = thing(connect.watchJson);
+        // (Offered for twelve hours after that device left with it.)
+        if (!o.id || o.key === prefs.continueHidden || (o.left > 0 && time - o.left > 12 * 3600 * 1000))
+            return null;
+        if (tabs.some(t => t.clip.vid === o.id))
+            return null;
+        // It went on playing until now, or until that device left.
+        const until = o.left > 0 ? Math.min(time, o.left) : time;
+        const now = Math.max(0, o.position + (o.paused ? 0 : Math.max(0, until - o.at) / 1000));
+        // (Finished there: nothing to go on with.)
+        if (o.duration > 0 && now >= o.duration - 10)
+            return null;
+        return Object.assign({}, o, { now: now });
+    }
+
+    function continueFrom(key) {
+        const o = offerAt(Date.now());
+        if (o === null || o.key !== key)
+            return;
+        open({ vid: o.id, title: o.title, channel: o.channel, channelId: "", thumb: o.thumb, seconds: o.duration, views: -1, age: "", live: false }, false, o.now);
+    }
+
+    function hideOffer(key) {
+        prefs.continueHidden = key;
+    }
+
+    // ----------------------------------------------------------------- tabs
+    function tabIndex(key) {
+        for (let i = 0; i < tabs.length; i++) {
+            if (tabs[i].key === key)
+                return i;
+        }
+        return -1;
+    }
+
+    function tabOf(key) {
+        const at = tabIndex(key);
+        return at >= 0 ? tabs[at] : null;
+    }
+
+    function patchTab(key, change) {
+        const at = tabIndex(key);
+        if (at < 0)
+            return;
+        const list = tabs.slice();
+        list[at] = Object.assign({}, list[at], change);
+        tabs = list;
+    }
+
+    function newTab(c, more) {
+        tabSeq += 1;
+        return Object.assign({ key: "t" + tabSeq, clip: c, position: -1, playing: true, height: 0, queue: [], queueAt: -1, queueTitle: "", played: [], frame: "" }, more || {});
+    }
+
+    // What the player has of its tab goes into the tab.
+    function stashMain() {
+        if (mainKey.length > 0 && current !== null)
+            patchTab(mainKey, Object.assign(stage.snapshot(), { queue: queue, queueAt: queueAt, queueTitle: queueTitle, played: played }));
+    }
+
+    // Takes the picture a player shows, for its tab, then goes on with `then`.
+    function freeze(deck, key, then) {
+        afterFreeze = result => {
+            if (result) {
+                const kept = Object.assign({}, frames);
+                kept[key] = result;
+                frames = kept;
+                patchTab(key, { frame: String(result.url) });
+            }
+            then();
+        };
+        late.restart();
+        deck.grab(result => view.frozen(result));
+    }
+
+    function frozen(result) {
+        const then = afterFreeze;
+        if (then === null)
+            return;
+        afterFreeze = null;
+        late.stop();
+        then(result);
+    }
+
+    // A tab's video goes into the player, where the tab left it.
+    function promote(key) {
+        const t = tabOf(key);
+        if (t === null)
+            return;
+        mainKey = key;
+        queue = t.queue;
+        queueAt = t.queueAt;
+        queueTitle = t.queueTitle;
+        played = t.played;
+        load(t.clip, t.position, t.playing, t.height);
+        stage.frozen = t.frame;
+    }
+
+    function switchTab(key) {
+        if (key === mainKey || tabIndex(key) < 0 || afterFreeze !== null)
+            return;
+        page = "player";
+        if (key === sideKey) {
+            focusSide = "side";
+            return;
+        }
+        stage.remember(true);
+        stashMain();
+        // (One decoder: the video that leaves is closed, its picture kept.)
+        freeze(stage, mainKey, () => {
+            promote(key);
+            focusSide = "main";
+        });
+    }
+
+    function cycleTab(step) {
+        if (tabs.length < 2)
+            return;
+        const at = tabIndex(activeKey);
+        const to = tabs[(at + step + tabs.length) % tabs.length].key;
+        if (to === mainKey) {
+            page = "player";
+            focusSide = "main";
+        } else {
+            switchTab(to);
+        }
+    }
+
+    // Opens a clip in a tab of its own, put away until it is switched to.
+    function openInTab(c) {
+        if (!c || !c.vid)
+            return "";
+        if (current === null) {
+            open(c);
+            return mainKey;
+        }
+        const had = tabs.find(t => t.clip.vid === c.vid);
+        if (had) {
+            say("Already open in a tab");
+            return had.key;
+        }
+        if (tabs.length >= maxTabs) {
+            say("Three tabs at most. Close one first (Ctrl+W)");
+            return "";
+        }
+        const t = newTab(c);
+        tabs = tabs.concat([t]);
+        if (!c.live)
+            watch.warm(c.vid);
+        say("Opened in a new tab");
+        return t.key;
+    }
+
+    function forgetTab(key) {
+        const t = tabOf(key);
+        if (t === null)
+            return;
+        closedTabs = closedTabs.filter(c => c.clip.vid !== t.clip.vid).concat([Object.assign({}, t, { frame: "" })]).slice(-10);
+        tabs = tabs.filter(other => other.key !== key);
+        if (frames[key]) {
+            const kept = Object.assign({}, frames);
+            delete kept[key];
+            frames = kept;
+        }
+    }
+
+    function closeTab(key) {
+        const at = tabIndex(key);
+        if (at < 0 || afterFreeze !== null)
+            return;
+        if (key === sideKey) {
+            endSplit(() => forgetTab(key));
+        } else if (key !== mainKey) {
+            forgetTab(key);
+        } else if (split) {
+            // The other half takes the whole view.
+            const other = sideKey;
+            stage.remember(true);
+            stashMain();
+            endSplit(() => {
+                forgetTab(key);
+                promote(other);
+            });
+        } else if (tabs.length === 1) {
+            close();
+        } else {
+            const next = tabs[at + 1 < tabs.length ? at + 1 : at - 1].key;
+            stage.remember(true);
+            stashMain();
+            forgetTab(key);
+            promote(next);
+        }
+    }
+
+    function closeOtherTabs(key) {
+        const others = tabs.filter(t => t.key !== key).map(t => t.key);
+        const rest = () => {
+            for (const other of others) {
+                if (other !== mainKey)
+                    forgetTab(other);
+            }
+            if (key !== mainKey && tabIndex(key) >= 0)
+                closeTab(mainKey);
+        };
+        if (split)
+            endSplit(rest);
+        else
+            rest();
+    }
+
+    function reopenTab() {
+        if (closedTabs.length === 0) {
+            say("No closed tab to reopen");
+            return;
+        }
+        if (tabs.length >= maxTabs) {
+            say("Three tabs at most. Close one first (Ctrl+W)");
+            return;
+        }
+        const list = closedTabs.slice();
+        const was = list.pop();
+        closedTabs = list;
+        const had = tabs.find(t => t.clip.vid === was.clip.vid);
+        if (had) {
+            switchTab(had.key);
+            return;
+        }
+        const t = newTab(was.clip, { position: was.position, height: was.height, queue: was.queue, queueAt: was.queueAt, queueTitle: was.queueTitle, played: was.played });
+        tabs = tabs.concat([t]);
+        if (current === null)
+            promote(t.key);
+        else
+            switchTab(t.key);
+    }
+
+    // ----------------------------------------------------------- the split
+    // Puts a tab's video beside the one that plays. For the tab that plays
+    // itself: it goes to the right and another tab comes in beside it.
+    function splitWith(key) {
+        if (!hasVideo || afterFreeze !== null)
+            return;
+        if (key === mainKey) {
+            const other = tabs.find(t => t.key !== mainKey);
+            if (!other) {
+                say("Open a second video in a tab first (Ctrl+click it)");
+                return;
+            }
+            if (!split)
+                startSide(other.key);
+            flipped = true;
+            return;
+        }
+        if (tabIndex(key) < 0 || key === sideKey)
+            return;
+        const start = () => {
+            flipped = false;
+            startSide(key);
+        };
+        if (split)
+            endSplit(start);
+        else
+            start();
+    }
+
+    function startSide(key) {
+        const t = tabOf(key);
+        if (t === null)
+            return;
+        page = "player";
+        sideKey = key;
+        sideView.play = ({});
+        sideView.current = t.clip;
+        sidePane.begin();
+        if (t.position >= 0) {
+            sidePane.carryOn = t.position;
+            sidePane.resumeAt = t.position;
+        }
+        sidePane.pickedHeight = t.height > 0 ? t.height : 0;
+        sidePane.frozen = t.frame;
+        sidePane.ask(t.height > 0 ? t.height : prefs.quality, t.height > 0, false);
+        focusSide = "main";
+        audioSide = "main";
+        audioLock = false;
+    }
+
+    // Back to one video: the other is put away in its tab.
+    function endSplit(then) {
+        if (!split) {
+            if (then)
+                then();
+            return;
+        }
+        const key = sideKey;
+        sidePane.remember(true);
+        patchTab(key, sidePane.snapshot());
+        freeze(sidePane, key, () => {
+            sidePane.end();
+            sideView.current = null;
+            sideView.play = ({});
+            sideKey = "";
+            flipped = false;
+            focusSide = "main";
+            audioSide = "main";
+            audioLock = false;
+            if (then)
+                then();
+        });
+    }
+
+    function toggleSplit() {
+        if (split) {
+            endSplit();
+            return;
+        }
+        if (tabs.length < 2) {
+            say("Open a second video in a tab first (Ctrl+click it)");
+            return;
+        }
+        splitWith(tabs[(tabIndex(mainKey) + 1) % tabs.length].key);
+    }
+
+    function swapSides() {
+        flipped = !flipped;
+    }
+
+    // The sound goes to a half; `lock` keeps it there whatever the pointer does.
+    function hear(side, lock) {
+        audioSide = side;
+        focusSide = side;
+        if (lock)
+            audioLock = true;
+    }
+
+    // The keys go to the other half, and the sound with them unless it is locked.
+    function otherSide() {
+        const to = focusSide === "side" ? "main" : "side";
+        focusSide = to;
+        if (!audioLock)
+            audioSide = to;
+    }
+
+    function unlockAudio() {
+        audioLock = false;
+    }
+
+    function toggleAudioLock() {
+        if (!splitShown)
+            return;
+        audioLock = !audioLock;
+        say(audioLock ? "The sound stays on this side" : "The sound follows the pointer");
+    }
+
+    function closeSideOf(side) {
+        closeTab(side ? sideKey : mainKey);
+    }
+
+    // A half was entered by the pointer, or pressed.
+    function touched(side, pressed) {
+        if (!splitShown)
+            return;
+        if (pressed) {
+            focusSide = side;
+        } else if (!audioLock) {
+            audioSide = side;
+            focusSide = side;
+        }
+    }
+
+    // The screen stays awake while either half plays.
+    function awake() {
+        watch.keepAwake(stage.playing || (split && sidePane.playing));
+    }
+
+    // The menu of a video's card, at the pointer.
+    function menuFor(item, x, y, c) {
+        const at = item.mapToItem(view, x, y);
+        pointer.x = at.x;
+        pointer.y = at.y;
+        const entries = [{ icon: "tab-add", label: "Open in new tab", act: () => view.openInTab(c) }];
+        if (hasVideo)
+            entries.push({ icon: "split", label: "Watch side by side", act: () => {
+                const key = view.openInTab(c);
+                if (key.length > 0 && key !== view.mainKey)
+                    view.splitWith(key);
+            } });
+        entries.push({ icon: "play-next", label: "Play next", act: () => view.playNext(c) });
+        menu.openFor(pointer, entries);
+    }
+
+    function tabMenu(item, key) {
+        const t = tabOf(key);
+        if (t === null)
+            return;
+        const at = item.mapToItem(view, 0, item.height);
+        pointer.x = at.x + menu.cardWidth;
+        pointer.y = at.y;
+        const entries = [];
+        if (split) {
+            entries.push({ icon: "swap", label: "Swap sides", act: () => view.swapSides() });
+            entries.push({ icon: "mini", label: "Back to one video", act: () => view.endSplit() });
+        }
+        if (key !== mainKey && key !== sideKey)
+            entries.push({ icon: "split", label: "Split with this video", act: () => view.splitWith(key) });
+        if (key === mainKey && !split) {
+            for (const other of tabs) {
+                if (other.key !== key) {
+                    const to = other.key;
+                    entries.push({ icon: "split", label: "Split with “" + other.clip.title + "”", act: () => view.splitWith(to) });
+                }
+            }
+        }
+        if (tabs.length > 1)
+            entries.push({ icon: "close", label: "Close other tabs", act: () => view.closeOtherTabs(key) });
+        entries.push({ icon: "close", label: "Close tab", act: () => view.closeTab(key) });
+        menu.openFor(pointer, entries);
+    }
+
+    // A tab was dropped: on the right edge of the player it splits the view.
+    readonly property bool dropReady: dragKey.length > 0 && page === "player" && dragAt.x > width - Math.max(220, stageWidth * 0.3) && dragAt.y > barHeight
+    function dropTab() {
+        const key = dragKey;
+        const ready = dropReady;
+        dragKey = "";
+        if (ready)
+            splitWith(key);
+    }
+
     // ---------------------------------------------------------- navigation
     function go(key) {
         if (paging)
@@ -184,9 +678,21 @@ Item {
 
     // ------------------------------------------------------------ playing
     // Plays a clip now. `keep`: the queue it belongs to goes on after it.
-    function open(c, keep) {
+    // `at`: the second to start from (left out: where it was last left).
+    function open(c, keep, at) {
         if (!c || !c.vid)
             return;
+        // (Open in another tab already: that tab, not a second copy.)
+        const had = tabs.find(t => t.clip.vid === c.vid && t.key !== mainKey);
+        if (had && at === undefined) {
+            if (had.key === sideKey) {
+                page = "player";
+                focusSide = "side";
+            } else {
+                switchTab(had.key);
+            }
+            return;
+        }
         if (current !== null) {
             stage.remember(true);
             if (current.vid !== c.vid)
@@ -197,6 +703,12 @@ Item {
             queueAt = -1;
             queueTitle = "";
         }
+        load(c, at === undefined ? -1 : at, true, 0);
+    }
+
+    // Puts a clip in the player. `at`: where to start (-1: where it was last
+    // left); `playing`: or paused; `height`: the quality picked for it (0: none).
+    function load(c, at, playing, height) {
         // (The keys are the player's from here on, not the search field's.)
         view.forceActiveFocus();
         current = c;
@@ -204,8 +716,17 @@ Item {
         details = ({});
         page = "player";
         stage.begin();
-        watch.play(JSON.stringify({ id: c.vid, title: c.title, channel: c.channel, channel_id: c.channelId, thumb: c.thumb, seconds: c.seconds,
-                                    views: c.views >= 0 ? c.views : null, age: c.age, live: c.live }), prefs.quality, false, false);
+        if (at >= 0) {
+            stage.carryOn = at;
+            stage.resumeAt = at;
+        }
+        stage.wanted = playing !== false;
+        stage.pickedHeight = height > 0 ? height : 0;
+        stage.ask(height > 0 ? height : prefs.quality, height > 0, false);
+        // (Its page is asked for once: a video that comes back to the player has it already.)
+        const known = thing(watch.detailsJson);
+        if (known.clip && known.clip.id === c.vid)
+            details = known;
         // (The media controls say the new title while it loads.)
         stage.tell();
     }
@@ -280,11 +801,31 @@ Item {
         }
     }
 
-    // Closes the player: nothing plays, nothing is fetched.
+    // Closes the player and every tab: nothing plays, nothing is fetched.
+    // (Ctrl+T brings them back, the one that played first.)
     function close() {
         if (current === null)
             return;
         stage.remember(true);
+        stashMain();
+        if (split) {
+            sidePane.remember(true);
+            patchTab(sideKey, sidePane.snapshot());
+            sidePane.end();
+            sideView.current = null;
+            sideView.play = ({});
+            sideKey = "";
+            flipped = false;
+            focusSide = "main";
+            audioSide = "main";
+            audioLock = false;
+        }
+        const main = tabOf(mainKey);
+        closedTabs = closedTabs.concat(tabs.filter(t => t.key !== mainKey), main ? [main] : []).map(t => Object.assign({}, t, { frame: "" })).slice(-10);
+        tabs = [];
+        mainKey = "";
+        frames = ({});
+        afterFreeze = null;
         leaveFullscreen();
         stage.end();
         watch.stop();
@@ -325,19 +866,28 @@ Item {
     // The music starts: the video stops and gives the media keys back.
     function yieldSound() {
         stage.yield_();
+        if (split)
+            sidePane.yield_();
     }
 
     // The mode is left for Music: the video waits where it is.
     function leave() {
         leaveFullscreen();
         stage.yield_();
+        if (split)
+            sidePane.yield_();
     }
 
     // Development (live reload): where the view is, to be built again there.
     function snapshot() {
         stage.remember(true);
+        stashMain();
+        if (split)
+            patchTab(sideKey, sidePane.snapshot());
         return { section: section, page: page, current: current, queue: queue, queueAt: queueAt, queueTitle: queueTitle, played: played,
-                 playing: stage.wanted, pageJson: watch.pageJson, paging: paging, query: query };
+                 playing: stage.wanted, pageJson: watch.pageJson, paging: paging, query: query,
+                 tabs: tabs.map(t => Object.assign({}, t, { frame: "" })), mainKey: mainKey, sideKey: sideKey, tabSeq: tabSeq, closedTabs: closedTabs,
+                 flipped: flipped, sponsorMap: sponsorMap };
     }
 
     function restore(was) {
@@ -354,13 +904,21 @@ Item {
             query = was.query;
             watch.search(was.query);
         }
+        closedTabs = was.closedTabs || [];
+        sponsorMap = was.sponsorMap || ({});
         if (was.current !== null) {
+            tabs = was.tabs || [];
+            tabSeq = was.tabSeq || 0;
+            mainKey = was.mainKey || "";
             queue = was.queue;
             queueAt = was.queueAt;
             queueTitle = was.queueTitle;
-            open(was.current, true);
-            if (!was.playing)
-                stage.setPlaying(false);
+            const mine = tabOf(mainKey);
+            load(was.current, mine ? mine.position : -1, was.playing, mine ? mine.height : 0);
+            if (was.sideKey && tabIndex(was.sideKey) >= 0) {
+                startSide(was.sideKey);
+                flipped = was.flipped === true;
+            }
             if (was.page === "browse")
                 page = "browse";
         }
@@ -370,8 +928,12 @@ Item {
     function stepBack() {
         if (stage.menuOpen)
             stage.closeMenu();
+        else if (menu.open)
+            menu.close();
         else if (immersive)
             leaveFullscreen();
+        else if (splitShown)
+            endSplit();
         else if (page === "player")
             minimize();
         else if (paging)
@@ -383,6 +945,29 @@ Item {
     }
 
     onActiveChanged: if (active) watch.open()
+    // The video in the player is its tab's.
+    onCurrentChanged: {
+        if (current === null)
+            return;
+        if (tabIndex(mainKey) < 0) {
+            const t = newTab(current);
+            tabs = tabs.concat([t]);
+            mainKey = t.key;
+        } else {
+            patchTab(mainKey, { clip: current });
+        }
+    }
+    // While browsing, the second half of a split waits.
+    onSplitShownChanged: {
+        if (!split)
+            return;
+        if (!splitShown) {
+            sideResume = sidePane.wanted;
+            sidePane.setPlaying(false);
+        } else if (sideResume) {
+            sidePane.setPlaying(true);
+        }
+    }
     // (The view goes, in development on a live reload: the media controls are not its any more.)
     Component.onDestruction: watch.sessionEnd()
     Component.onCompleted: {
@@ -407,6 +992,44 @@ Item {
         property bool captions: false
         property string captionLang: ""
         property bool theater: false
+        // How much of a split the left half takes.
+        property real splitRatio: 0.5
+        // The "Continue from <device>" that was closed (device and video).
+        property string continueHidden: ""
+    }
+
+    // The second player of a split sees this where the first sees the view:
+    // the video beside the main one, with nothing after it and no page.
+    QtObject {
+        id: sideView
+        property var current: null
+        property var play: ({})
+        readonly property bool hasVideo: current !== null
+        readonly property var chapters: play.chapters || []
+        readonly property var saved: prefs
+        readonly property var nextClip: null
+        readonly property int queueAt: -1
+        readonly property bool canGoBack: false
+        readonly property bool theater: false
+        function say(text) { view.say(text); }
+        function soundTaken() { view.soundTaken(); }
+        function toggleFullscreen() { view.toggleFullscreen(); }
+        function toggleTheater() {}
+        function minimize() { view.minimize(); }
+        function expand() {}
+        function close() { view.closeTab(view.sideKey); }
+        function next() {}
+        function previous() {}
+        function forceActiveFocus() { view.forceActiveFocus(); }
+    }
+
+    Timer { id: late; interval: 220; onTriggered: view.frozen(null) }
+    // (What another device has moves on: looked at again now and then while Home shows.)
+    Timer { interval: 20000; repeat: true; running: view.active && view.page === "browse" && view.connect !== null; onTriggered: view.clock = Date.now() }
+    Connections {
+        target: view.connect
+        ignoreUnknownSignals: true
+        function onWatchJsonChanged() { view.clock = Date.now(); }
     }
 
     Kinora.WatchController {
@@ -432,6 +1055,29 @@ Item {
                 view.current = Object.assign({}, view.current, { thumb: known.thumb });
         }
         onMedia: (what, value) => stage.steer(what, value)
+        onSegments: (id, json) => {
+            const found = view.rows(json);
+            const known = Object.assign({}, view.sponsorMap);
+            known[id] = found;
+            view.sponsorMap = known;
+            // (Nothing came: asked again the next time it is opened; a real answer is kept a day.)
+            if (found.length === 0)
+                delete view.sponsorAsked[id];
+        }
+        // The streams of the second half of a split.
+        onLooked: (slot, id, json, error) => {
+            if (slot !== "side" || sideView.current === null || sideView.current.vid !== id)
+                return;
+            if (error.length > 0) {
+                sidePane.fail(error);
+                return;
+            }
+            sideView.play = view.thing(json);
+            if (sideView.current.title.length === 0)
+                sideView.current = Object.assign({}, sideView.current, { title: sideView.play.title || "", channel: sideView.play.channel || "",
+                                                                        channelId: sideView.play.channel_id || "", seconds: sideView.play.seconds || 0 });
+            sidePane.start();
+        }
     }
 
     // Typing waits a moment before asking, so a word is one question.
@@ -439,34 +1085,68 @@ Item {
 
     // ------------------------------------------------------------ the keys
     // YouTube's, as far as they go. Letters and digits only while nothing is typed.
-    Shortcut { sequences: ["K", "Space"]; enabled: view.keysOn && view.hasVideo; onActivated: stage.toggle() }
-    Shortcut { sequence: "J"; enabled: view.keysOn && view.hasVideo; onActivated: stage.jump(-10) }
-    Shortcut { sequence: "L"; enabled: view.keysOn && view.hasVideo; onActivated: stage.jump(10) }
-    Shortcut { sequence: "Left"; enabled: view.keysOn && view.watching; onActivated: stage.jump(-5) }
-    Shortcut { sequence: "Right"; enabled: view.keysOn && view.watching; onActivated: stage.jump(5) }
-    Shortcut { sequence: "Up"; enabled: view.keysOn && view.watching; onActivated: stage.volumeBy(5) }
-    Shortcut { sequence: "Down"; enabled: view.keysOn && view.watching; onActivated: stage.volumeBy(-5) }
-    Shortcut { sequence: "M"; enabled: view.keysOn && view.hasVideo; onActivated: stage.toggleMute() }
-    Shortcut { sequence: "C"; enabled: view.keysOn && view.hasVideo; onActivated: stage.toggleCaptions() }
+    // In a split they act on the half that has the keys (`deckNow`).
+    Shortcut { sequences: ["K", "Space"]; enabled: view.keysOn && view.hasVideo; onActivated: view.deckNow.toggle() }
+    Shortcut { sequence: "J"; enabled: view.keysOn && view.hasVideo; onActivated: view.deckNow.jump(-10) }
+    Shortcut { sequence: "L"; enabled: view.keysOn && view.hasVideo; onActivated: view.deckNow.jump(10) }
+    Shortcut { sequence: "Left"; enabled: view.keysOn && view.watching; onActivated: view.deckNow.jump(-5) }
+    Shortcut { sequence: "Right"; enabled: view.keysOn && view.watching; onActivated: view.deckNow.jump(5) }
+    Shortcut { sequence: "Up"; enabled: view.keysOn && view.watching; onActivated: view.deckNow.volumeBy(5) }
+    Shortcut { sequence: "Down"; enabled: view.keysOn && view.watching; onActivated: view.deckNow.volumeBy(-5) }
+    Shortcut { sequence: "M"; enabled: view.keysOn && view.hasVideo; onActivated: view.deckNow.toggleMute() }
+    Shortcut { sequence: "C"; enabled: view.keysOn && view.hasVideo; onActivated: view.deckNow.toggleCaptions() }
     Shortcut { sequence: "F"; enabled: view.keysOn && view.watching; onActivated: view.toggleFullscreen() }
-    Shortcut { sequence: "T"; enabled: view.keysOn && view.watching && !view.immersive; onActivated: view.toggleTheater() }
+    Shortcut { sequence: "T"; enabled: view.keysOn && view.watching && !view.immersive && !view.splitShown; onActivated: view.toggleTheater() }
     Shortcut { sequence: "I"; enabled: view.keysOn && view.hasVideo; onActivated: view.page === "player" ? view.minimize() : view.expand() }
-    Shortcut { sequences: [">", "Shift+."]; enabled: view.keysOn && view.hasVideo; onActivated: stage.speedBy(1) }
-    Shortcut { sequences: ["<", "Shift+,"]; enabled: view.keysOn && view.hasVideo; onActivated: stage.speedBy(-1) }
-    Shortcut { sequence: "."; enabled: view.keysOn && view.watching; onActivated: stage.stepFrame(false) }
-    Shortcut { sequence: ","; enabled: view.keysOn && view.watching; onActivated: stage.stepFrame(true) }
+    Shortcut { sequences: [">", "Shift+."]; enabled: view.keysOn && view.hasVideo; onActivated: view.deckNow.speedBy(1) }
+    Shortcut { sequences: ["<", "Shift+,"]; enabled: view.keysOn && view.hasVideo; onActivated: view.deckNow.speedBy(-1) }
+    Shortcut { sequence: "."; enabled: view.keysOn && view.watching; onActivated: view.deckNow.stepFrame(false) }
+    Shortcut { sequence: ","; enabled: view.keysOn && view.watching; onActivated: view.deckNow.stepFrame(true) }
     Shortcut { sequences: ["N", "Shift+N"]; enabled: view.keysOn && view.hasVideo; onActivated: view.next() }
     Shortcut { sequences: ["P", "Shift+P"]; enabled: view.keysOn && view.hasVideo; onActivated: view.previous() }
-    Shortcut { sequence: "Home"; enabled: view.keysOn && view.watching; onActivated: stage.seekTo(0) }
-    Shortcut { sequence: "End"; enabled: view.keysOn && view.watching; onActivated: stage.seekTo(Math.max(0, stage.duration - 1)) }
+    Shortcut { sequence: "Home"; enabled: view.keysOn && view.watching; onActivated: view.deckNow.seekTo(0) }
+    Shortcut { sequence: "End"; enabled: view.keysOn && view.watching; onActivated: view.deckNow.seekTo(Math.max(0, view.deckNow.duration - 1)) }
     Repeater {
         model: 10
         Item {
             id: digit
             required property int index
-            Shortcut { sequence: String(digit.index); enabled: view.keysOn && view.watching; onActivated: stage.seekTo(stage.duration * digit.index / 10) }
+            Shortcut { sequence: String(digit.index); enabled: view.keysOn && view.watching; onActivated: view.deckNow.seekTo(view.deckNow.duration * digit.index / 10) }
         }
     }
+
+    // Tabs, as a browser has them. (Ctrl+Tab and Ctrl+1/2 are the window's:
+    // they switch Music and Watch, so tabs go by Ctrl+PgUp/PgDn and Alt+1..3.)
+    Shortcut { sequence: "Ctrl+W"; enabled: view.active && !view.blocked && view.hasVideo; onActivated: view.closeTab(view.activeKey) }
+    Shortcut { sequences: ["Ctrl+T", "Ctrl+Shift+T"]; enabled: view.active && !view.blocked; onActivated: view.reopenTab() }
+    Shortcut { sequence: "Ctrl+PgDown"; enabled: view.active && !view.blocked && view.tabs.length > 1; onActivated: view.cycleTab(1) }
+    Shortcut { sequence: "Ctrl+PgUp"; enabled: view.active && !view.blocked && view.tabs.length > 1; onActivated: view.cycleTab(-1) }
+    Repeater {
+        model: view.maxTabs
+        Item {
+            id: nth
+            required property int index
+            Shortcut {
+                sequence: "Alt+" + (nth.index + 1)
+                enabled: view.active && !view.blocked && nth.index < view.tabs.length
+                onActivated: {
+                    const key = view.tabs[nth.index].key;
+                    if (key === view.mainKey) {
+                        view.page = "player";
+                        view.focusSide = "main";
+                    } else {
+                        view.switchTab(key);
+                    }
+                }
+            }
+        }
+    }
+    // The split: S makes or ends it, X swaps the sides, A keeps the sound
+    // where it is, Tab gives the keys to the other half.
+    Shortcut { sequence: "S"; enabled: view.keysOn && view.watching; onActivated: view.toggleSplit() }
+    Shortcut { sequence: "X"; enabled: view.keysOn && view.splitShown; onActivated: view.swapSides() }
+    Shortcut { sequence: "A"; enabled: view.keysOn && view.splitShown; onActivated: view.toggleAudioLock() }
+    Shortcut { sequence: "Tab"; enabled: view.keysOn && view.splitShown; onActivated: view.otherSide() }
 
     // ------------------------------------------------------------ browsing
     SideRail {
@@ -636,15 +1316,137 @@ Item {
     Item { id: fullSlot; anchors.fill: parent }
 
     // The video: one thing, moved between the page, the corner and the whole window.
+    // In a split it has one half of where it is, and a second player the other.
+    readonly property Item bigSlot: immersive ? fullSlot : playerPage.slot
+    readonly property real splitGap: 6
+    readonly property real leftWidth: Math.round((bigSlot.width - splitGap) * Math.max(0.25, Math.min(0.75, prefs.splitRatio)))
+    readonly property real rightWidth: bigSlot.width - splitGap - leftWidth
+
     WatchStage {
         id: stage
         parent: view.immersive ? fullSlot : (view.page === "player" ? playerPage.slot : miniSlot)
-        anchors.fill: parent
+        x: view.splitShown && view.flipped ? view.leftWidth + view.splitGap : 0
+        width: view.splitShown ? (view.flipped ? view.rightWidth : view.leftWidth) : parent.width
+        height: parent.height
         view: view
         watch: watch
         layout: view.immersive ? "full" : (view.page === "player" ? "page" : "mini")
         visible: view.hasVideo
+        compact: view.splitShown
+        silenced: view.splitShown && view.audioSide !== "main"
+        focused: view.focusSide === "main"
+        onEntered: view.touched("main", false)
+        onPressed: view.touched("main", true)
     }
+
+    WatchStage {
+        id: sidePane
+        parent: view.bigSlot
+        x: view.flipped ? 0 : view.leftWidth + view.splitGap
+        width: view.flipped ? view.leftWidth : view.rightWidth
+        height: parent.height
+        view: sideView
+        host: view
+        watch: watch
+        side: true
+        layout: view.immersive ? "full" : "page"
+        visible: view.splitShown
+        compact: true
+        silenced: view.audioSide !== "side"
+        focused: view.focusSide === "side"
+        onEntered: view.touched("side", false)
+        onPressed: view.touched("side", true)
+    }
+
+    // Between the halves: drag it to give one more room, two clicks for half and half.
+    Rectangle {
+        id: divider
+        parent: view.bigSlot
+        visible: view.splitShown
+        x: view.leftWidth
+        width: view.splitGap
+        height: parent.height
+        color: grip.pressed || grip.containsMouse ? Theme.alpha(Theme.accent, 0.9) : Theme.bg
+        Behavior on color { ColorAnimation { duration: 100 } }
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: 2
+            height: 36
+            radius: 1
+            color: Qt.rgba(1, 1, 1, grip.pressed || grip.containsMouse ? 0 : 0.35)
+        }
+        MouseArea {
+            id: grip
+            property real from: 0
+            property real was: 0
+            anchors { fill: parent; leftMargin: -5; rightMargin: -5 }
+            hoverEnabled: true
+            cursorShape: Qt.SplitHCursor
+            preventStealing: true
+            onPressed: mouse => {
+                from = mapToItem(view, mouse.x, mouse.y).x;
+                was = view.leftWidth;
+            }
+            onPositionChanged: mouse => {
+                if (!pressed)
+                    return;
+                const moved = mapToItem(view, mouse.x, mouse.y).x - from;
+                prefs.splitRatio = Math.max(0.25, Math.min(0.75, (was + moved) / Math.max(1, view.bigSlot.width - view.splitGap)));
+            }
+            onDoubleClicked: prefs.splitRatio = 0.5
+        }
+    }
+
+    // A tab is dragged: where it can be dropped to split the view, and the tab under the pointer.
+    Rectangle {
+        visible: opacity > 0
+        opacity: view.dragKey.length > 0 && view.page === "player" ? 1 : 0
+        anchors { right: parent.right; top: parent.top; bottom: parent.bottom; topMargin: view.barHeight + 44; margins: 10 }
+        width: Math.max(200, view.stageWidth * 0.3 - 10)
+        radius: 16
+        z: 4
+        // (Dark under its tint: what it says is read over whatever is behind.)
+        color: Qt.tint(Qt.rgba(0.06, 0.06, 0.07, 0.9), Theme.alpha(Theme.accent, view.dropReady ? 0.3 : 0.1))
+        border.width: 2
+        border.color: Theme.alpha(Theme.accent, view.dropReady ? 1 : 0.45)
+        Behavior on opacity { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
+        Behavior on color { ColorAnimation { duration: 110 } }
+
+        Column {
+            anchors.centerIn: parent
+            spacing: 8
+            LibraryIcon { anchors.horizontalCenter: parent.horizontalCenter; name: "split"; size: 30; color: Theme.accent }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; text: "Drop to watch side by side"; color: Theme.text; font.pixelSize: 14; font.weight: Font.Bold }
+        }
+    }
+    Rectangle {
+        readonly property var dragged: view.dragKey.length > 0 ? view.tabOf(view.dragKey) : null
+        visible: dragged !== null
+        x: view.dragAt.x + 12
+        y: view.dragAt.y + 10
+        z: 6
+        width: Math.min(240, ghost.implicitWidth + 24)
+        height: 34
+        radius: 10
+        color: Theme.surface3
+        border.width: 1
+        border.color: Theme.alpha(Theme.accent, 0.7)
+        opacity: 0.95
+        Text {
+            id: ghost
+            anchors { left: parent.left; right: parent.right; margins: 12; verticalCenter: parent.verticalCenter }
+            elide: Text.ElideRight
+            text: parent.dragged ? parent.dragged.clip.title : ""
+            color: Theme.text
+            font.pixelSize: 13
+            font.weight: Font.DemiBold
+        }
+    }
+
+    // A video's or a tab's menu, at the pointer.
+    Item { id: pointer; width: 1; height: 1 }
+    ActionMenu { id: menu; z: 7; readonly property real cardWidth: 230 }
 
     LibraryNotice {
         id: notice
@@ -657,10 +1459,19 @@ Item {
     // `pause`, `theater`, `full`, `mini`, `expand`, `menu:PANE`, `controls`,
     // `captions`, `end`, `search:WORDS`, `channel:ID`, `list:ID`, `section:KEY`,
     // `queue:ID` (a playlist, played from its first video), `speed:STEPS`, `next`,
-    // `more` (the whole description).
+    // `more` (the whole description); tabs: `tab:ID` (opens in a new tab),
+    // `switch:N`, `closetab`, `reopen`; the split: `split` (with the next tab, or
+    // `split:N`), `swap`, `ratio:0.6`, `side:main|side` (the keys and the sound),
+    // `lock`, `unsplit`, `key:toggle|jump:N|seek:N` (on the half with the keys);
+    // `undo` (the last sponsor skip), `skip` (the offered one), `continue` (from the other device),
+    // `menu-card` (the menu of a video's card), `drag:N` (a tab held over the split's edge).
     Timer {
         id: script
         property var steps: []
+        // (As the feed has it, when it does: a tab then has its title and picture at once.)
+        function clip(id) {
+            return view.norm(view.rows(watch.feedJson).find(c => c.id === id) || { id: id });
+        }
         function run(list) {
             steps = list;
             interval = 900;
@@ -676,7 +1487,7 @@ Item {
             if (what === "wait")
                 interval = Math.round(Number(arg) * 1000);
             else if (what === "play")
-                view.open({ vid: arg, title: "", channel: "", channelId: "", thumb: "", seconds: 0, views: -1, age: "", live: false });
+                view.open(script.clip(arg));
             else if (what === "warm")
                 watch.warm(arg);
             else if (what === "seek")
@@ -693,8 +1504,14 @@ Item {
                 view.expand();
             else if (what === "menu")
                 stage.openMenu(arg);
-            else if (what === "controls")
+            else if (what === "settings")
+                view.settingsRequested();
+            else if (what === "morelangs")
+                stage.moreLanguages(arg);
+            else if (what === "controls") {
                 stage.pin = true;
+                sidePane.pin = true;
+            }
             else if (what === "captions")
                 stage.toggleCaptions();
             else if (what === "end")
@@ -718,6 +1535,51 @@ Item {
                 view.next();
             else if (what === "more")
                 playerPage.showMore();
+            else if (what === "tab")
+                view.openInTab(script.clip(arg));
+            else if (what === "switch")
+                view.switchTab(view.tabs[Number(arg)].key);
+            else if (what === "closetab")
+                view.closeTab(view.activeKey);
+            else if (what === "reopen")
+                view.reopenTab();
+            else if (what === "split") {
+                if (arg.length > 0)
+                    view.splitWith(view.tabs[Number(arg)].key);
+                else
+                    view.toggleSplit();
+            } else if (what === "unsplit")
+                view.endSplit();
+            else if (what === "swap")
+                view.swapSides();
+            else if (what === "ratio")
+                prefs.splitRatio = Number(arg);
+            else if (what === "side")
+                view.hear(arg, false);
+            else if (what === "lock")
+                view.toggleAudioLock();
+            else if (what === "key") {
+                const parts = arg.split("=");
+                if (parts[0] === "toggle")
+                    view.deckNow.toggle();
+                else if (parts[0] === "jump")
+                    view.deckNow.jump(Number(parts[1]));
+                else if (parts[0] === "seek")
+                    view.deckNow.seekTo(Number(parts[1]));
+            } else if (what === "undo")
+                stage.undoSkip(stage.skipFrom);
+            else if (what === "skip") {
+                if (stage.offered !== null)
+                    stage.skipOver(stage.offered, false);
+            } else if (what === "continue") {
+                if (view.watchOffer !== null)
+                    view.continueFrom(view.watchOffer.key);
+            } else if (what === "menu-card")
+                view.menuFor(view, view.width * 0.55, view.height * 0.4, view.norm({ id: arg, title: "A video" }));
+            else if (what === "drag") {
+                view.dragKey = arg.length > 0 ? view.tabs[Number(arg)].key : "";
+                view.dragAt = Qt.point(view.width - 160, view.height * 0.5);
+            }
             if (steps.length > 0)
                 start();
         }

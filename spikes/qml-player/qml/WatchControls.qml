@@ -43,6 +43,7 @@ Item {
         duration: controls.stage.live ? 0 : controls.stage.duration
         ahead: controls.stage.mpv !== null ? controls.stage.mpv.cached : 0
         chapters: controls.view.chapters
+        segments: controls.stage.segments
         onScrub: seconds => { if (controls.stage.mpv !== null) controls.stage.mpv.scrub(seconds); }
         onSeek: seconds => controls.stage.seekTo(seconds)
     }
@@ -72,13 +73,17 @@ Item {
             onActivated: controls.view.next()
         }
         Tool {
-            icon: controls.view.saved.muted || controls.view.saved.volume === 0 ? "volume-off" : (controls.view.saved.volume < 50 ? "volume-low" : "volume")
-            hint: controls.view.saved.muted ? "Unmute (M)" : "Mute (M)"
-            onActivated: controls.stage.toggleMute()
+            // (In a split, the half without the sound: a click brings it here, and keeps it.)
+            readonly property bool away: controls.stage.silenced
+            icon: away || controls.view.saved.muted || controls.view.saved.volume === 0 ? "volume-off" : (controls.view.saved.volume < 50 ? "volume-low" : "volume")
+            hint: away ? "The sound is on the other side. Click to keep it here" : (controls.view.saved.muted ? "Unmute (M)" : "Mute (M)")
+            opacity: away ? 0.6 : 1
+            onActivated: away ? controls.stage.host.hear(controls.stage.side ? "side" : "main", true) : controls.stage.toggleMute()
         }
         TinySlider {
             id: volume
             readonly property bool pressed: false
+            visible: !controls.stage.compact || controls.width >= 620
             anchors.verticalCenter: parent.verticalCenter
             width: controls.roomy ? 84 : 56
             value: controls.view.saved.muted ? 0 : controls.view.saved.volume / 100
@@ -141,6 +146,7 @@ Item {
             onActivated: controls.stage.openMenu("speed")
         }
         Tool {
+            visible: !controls.stage.compact || controls.width >= 520
             icon: "captions"
             hint: controls.stage.captions.length === 0 ? "No captions for this video" : (controls.stage.caption >= 0 ? "Captions off (C)" : "Captions (C)")
             lit: controls.stage.caption >= 0
@@ -154,15 +160,38 @@ Item {
             lit: controls.stage.menuOpen
             onActivated: controls.stage.menuOpen ? controls.stage.closeMenu() : controls.stage.openMenu("main")
         }
+        // ---- A split's own: which side is which, where the sound stays, and out of it ----
         Tool {
-            visible: controls.stage.layout !== "full"
+            visible: controls.stage.compact
+            icon: "swap"
+            hint: "Swap sides (X)"
+            iconSize: 20
+            onActivated: controls.stage.host.swapSides()
+        }
+        Tool {
+            visible: controls.stage.compact
+            icon: "lock"
+            hint: controls.stage.host.audioLock ? "The sound stays on one side. Click to let it follow the pointer (A)" : "Keep the sound on this side (A)"
+            iconSize: 18
+            lit: controls.stage.host.audioLock && !controls.stage.silenced
+            onActivated: controls.stage.host.audioLock && !controls.stage.silenced ? controls.stage.host.unlockAudio() : controls.stage.host.hear(controls.stage.side ? "side" : "main", true)
+        }
+        Tool {
+            visible: controls.stage.compact
+            icon: "close"
+            hint: "Close this side (Ctrl+W)"
+            iconSize: 18
+            onActivated: controls.stage.host.closeSideOf(controls.stage.side)
+        }
+        Tool {
+            visible: controls.stage.layout !== "full" && !controls.stage.compact
             icon: "mini"
             hint: "Keep watching in the corner (I)"
             iconSize: 20
             onActivated: controls.view.minimize()
         }
         Tool {
-            visible: controls.stage.layout !== "full"
+            visible: controls.stage.layout !== "full" && !controls.stage.compact
             icon: "theater"
             hint: controls.view.theater ? "Default view (T)" : "Theater (T)"
             lit: controls.view.theater

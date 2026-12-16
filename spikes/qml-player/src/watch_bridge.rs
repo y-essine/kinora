@@ -88,6 +88,13 @@ pub mod qobject {
         /// seconds), `volume` (`value` in 0..1).
         #[qsignal]
         fn media(self: Pin<&mut WatchController>, what: QString, value: f64);
+        /// The parts of video `id` that are not the video (SponsorBlock): a
+        /// JSON list of `{ start, end, category }`, empty when none are known.
+        #[qsignal]
+        fn segments(self: Pin<&mut WatchController>, id: QString, json: QString);
+        /// The answer to [`look`]: what a player loads (as `playJson`), or why not.
+        #[qsignal]
+        fn looked(self: Pin<&mut WatchController>, slot: QString, id: QString, json: QString, error: QString);
 
         /// Watch mode is on screen for the first time: shows the kept Home
         /// and asks for a new one when that is old.
@@ -145,6 +152,22 @@ pub mod qobject {
         /// Whether the screen is kept from dimming (a video plays).
         #[qinvokable]
         fn keep_awake(self: &WatchController, on: bool);
+        /// Asks for a video's skippable parts; the answer is `segments`.
+        /// Once a day per video, off this thread; never an error.
+        #[qinvokable]
+        fn segments_for(self: Pin<&mut WatchController>, id: &QString);
+        /// The streams of a video for a second player (the other side of a
+        /// split): like `play`, but beside the video that plays, which stays
+        /// what it is. `slot` comes back with the answer (`looked`).
+        #[qinvokable]
+        fn look(self: Pin<&mut WatchController>, slot: &QString, clip: &QString, wanted: i32, chosen: bool, fresh: bool);
+        /// `note` for a video that is not the one in the main player.
+        #[qinvokable]
+        fn note_clip(self: Pin<&mut WatchController>, clip: &QString, position: f64, duration: f64, publish: bool);
+        /// Tells the account's other devices where the video is (Kinora
+        /// Connect), so one of them can go on with it. `stop` takes it back.
+        #[qinvokable]
+        fn share(self: &WatchController, position: f64, duration: f64, paused: bool);
     }
 
     impl cxx_qt::Threading for WatchController {}
@@ -199,6 +222,24 @@ pub struct WatchControllerRust {
 
 fn qs(text: &str) -> QString {
     QString::from(text)
+}
+
+/// A clip as QML hands one over (an `id` at least).
+fn clip_of(json: &QString) -> Option<Clip> {
+    let clip = serde_json::from_str::<Value>(&json.to_string()).ok()?;
+    let text = |key: &str| clip[key].as_str().unwrap_or("").to_owned();
+    let clip = Clip {
+        id: text("id"),
+        title: text("title"),
+        channel: text("channel"),
+        channel_id: text("channel_id"),
+        thumb: text("thumb"),
+        seconds: clip["seconds"].as_f64().unwrap_or(0.0),
+        views: clip["views"].as_u64(),
+        age: text("age"),
+        live: clip["live"].as_bool().unwrap_or(false),
+    };
+    (!clip.id.is_empty()).then_some(clip)
 }
 
 fn json_of<T: serde::Serialize>(value: &T) -> QString {
@@ -521,22 +562,7 @@ impl qobject::WatchController {
     }
 
     pub fn play(mut self: Pin<&mut Self>, clip: &QString, wanted: i32, chosen: bool, fresh: bool) {
-        let Ok(clip) = serde_json::from_str::<Value>(&clip.to_string()) else { return };
-        let text = |key: &str| clip[key].as_str().unwrap_or("").to_owned();
-        let clip = Clip {
-            id: text("id"),
-            title: text("title"),
-            channel: text("channel"),
-            channel_id: text("channel_id"),
-            thumb: text("thumb"),
-            seconds: clip["seconds"].as_f64().unwrap_or(0.0),
-            views: clip["views"].as_u64(),
-            age: text("age"),
-            live: clip["live"].as_bool().unwrap_or(false),
-        };
-        if clip.id.is_empty() {
-            return;
-        }
+        let Some(clip) = clip_of(clip) else { return };
         let id = clip.id.clone();
         let same = self.current.as_ref().is_some_and(|c| c.id == id);
         let ticket = self.as_mut().rust_mut().play_tickets.issue();
@@ -637,6 +663,7 @@ impl qobject::WatchController {
         self.as_mut().set_details_json(qs("{}"));
         video::clear();
         crate::idle::keep_awake(false);
+        crate::connect::share_video(None);
     }
 
     pub fn resume_at(&self, id: &QString) -> f64 {
@@ -689,5 +716,62 @@ impl qobject::WatchController {
 
     pub fn keep_awake(&self, on: bool) {
         crate::idle::keep_awake(on);
+    }
+
+    pub fn segments_for(self: Pin<&mut Self>, id: &QString) {
+        let id = id.to_string();
+        if id.is_empty() {
+            return;
+        }
+        let asked = id.clone();
+        self.ask(move |backend| backend.segments(&asked), move |controller, found| controller.segments(qs(&id), json_of(&found)));
+    }
+
+    pub fn look(self: Pin<&mut Self>, slot: &QString, clip: &QString, wanted: i32, chosen: bool, fresh: bool) {
+        let Some(clip) = clip_of(clip) else { return };
+        let (slot, id, wanted) = (slot.to_string(), clip.id, wanted.max(0) as u32);
+        let asked = id.clone();
+        self.ask(
+            move |backend| backend.play(&asked, wanted, chosen, fresh),
+            move |controller, play| match play {
+                Ok(play) => {
+                    let mut value = serde_json::to_value(&play).unwrap_or(Value::Null);
+                    value["chapters"] = json!(watch::chapters_in(&play.description));
+                    controller.looked(qs(&slot), qs(&id), json_of(&value), qs(""));
+                }
+                Err(e) => controller.looked(qs(&slot), qs(&id), qs("{}"), qs(&e)),
+            },
+        );
+    }
+
+    pub fn note_clip(mut self: Pin<&mut Self>, clip: &QString, position: f64, duration: f64, publish: bool) {
+        let Some(clip) = clip_of(clip) else { return };
+        if duration <= 0.0 || clip.live {
+            return;
+        }
+        self.as_mut().rust_mut().store.note(&clip, position, duration, library::now());
+        self.store.save();
+        if publish {
+            self.show_seen();
+        }
+    }
+
+    pub fn share(&self, position: f64, duration: f64, paused: bool) {
+        let Some(clip) = &self.current else { return };
+        if clip.live || !position.is_finite() {
+            return;
+        }
+        crate::connect::share_video(Some(crate::connect::proto::Video {
+            id: clip.id.clone(),
+            title: clip.title.clone(),
+            channel: clip.channel.clone(),
+            // (A picture on this disk is of no use to another device.)
+            thumb: Some(clip.thumb.clone()).filter(|thumb| thumb.starts_with("http")),
+            position: (position.max(0.0) * 10.0).round() / 10.0,
+            duration: if duration.is_finite() { duration.max(0.0).round() } else { 0.0 },
+            paused,
+            // (The server stamps when.)
+            at: 0.0,
+        }));
     }
 }

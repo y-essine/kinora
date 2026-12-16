@@ -3,7 +3,9 @@ import QtQuick
 // A video as Watch mode lists it: its picture with its length in the corner
 // and, along the bottom edge, how much of it was watched; its title, who
 // made it, how often it was seen and when it came out. A click plays it;
-// with the pointer on it, "Play next" appears on the picture.
+// with Ctrl, or with the middle button, it opens in a new tab; the right
+// button has its menu. With the pointer on it, "Open in new tab" and "Play
+// next" appear on the picture.
 Item {
     id: card
 
@@ -27,6 +29,16 @@ Item {
     function pick() {
         return { vid: video.vid, title: video.title, channel: video.channel, channelId: video.channelId, thumb: video.thumb, seconds: video.seconds,
                  views: video.views, age: video.age, live: video.live };
+    }
+
+    // A click on it: plays it; in a new tab with Ctrl or the middle button; its menu with the right one.
+    function clicked(mouse, from) {
+        if (mouse.button === Qt.RightButton)
+            view.menuFor(from, mouse.x, mouse.y, pick());
+        else if (mouse.button === Qt.MiddleButton || (mouse.modifiers & Qt.ControlModifier))
+            view.openInTab(pick());
+        else
+            activated();
     }
 
     width: side
@@ -109,7 +121,12 @@ Item {
             Rectangle { width: Math.max(4, parent.width * card.seen); height: parent.height; radius: 2; color: Theme.seen }
         }
 
-        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: card.activated() }
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
+            onClicked: mouse => card.clicked(mouse, this)
+        }
 
         Row {
             anchors { right: parent.right; top: parent.top; margins: 7 }
@@ -118,6 +135,14 @@ Item {
             opacity: card.hot ? 1 : 0
             Behavior on opacity { NumberAnimation { duration: Theme.fast } }
 
+            LibraryButton {
+                visible: !card.current && card.view.hasVideo
+                solid: true
+                size: 32
+                icon: "tab-add"
+                hint: "Open in new tab (Ctrl+click)"
+                onActivated: card.view.openInTab(card.pick())
+            }
             LibraryButton {
                 visible: !card.current
                 solid: true
@@ -150,7 +175,12 @@ Item {
         font.pixelSize: 15
         font.weight: Font.DemiBold
 
-        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: card.activated() }
+        MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
+            onClicked: mouse => card.clicked(mouse, this)
+        }
     }
     Text {
         id: by

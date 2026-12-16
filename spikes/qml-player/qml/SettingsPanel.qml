@@ -15,6 +15,8 @@ Item {
     required property var mine
     // The window's one question sheet.
     required property var ask
+    // What Watch mode is told here: `sponsorSkip`, `sponsorAsk`.
+    property var watchOptions: null
     property bool open: false
     // Something is being typed in it: the keys are its own.
     readonly property bool typing: kinora.typing
@@ -334,6 +336,51 @@ Item {
                             name: "Friends and messages"
                             on: panel.mine.socialOn
                             onFlipped: on => panel.mine.setSocialTo(on)
+                        }
+                    }
+                }
+
+                // --------------------------------------------------- watch
+                Item { width: 1; height: 14; visible: panel.watchOptions !== null }
+                Heading { text: "Watch"; visible: panel.watchOptions !== null }
+
+                Rectangle {
+                    width: parent.width
+                    height: watching.height
+                    radius: 14
+                    color: Theme.surface2
+                    border.width: 1
+                    border.color: Theme.line
+                    visible: panel.watchOptions !== null
+
+                    Column {
+                        id: watching
+                        width: parent.width
+
+                        Line {
+                            title: "Skip sponsors"
+                            note: panel.watchOptions && panel.watchOptions.sponsorSkip
+                                ? "Sponsor reads, self-promotion and “subscribe!” reminders are jumped over, with a moment to undo. Intros and outros get a Skip button. From SponsorBlock, asked without naming the video"
+                                : "Off: nothing is asked of SponsorBlock, nothing is skipped"
+                            Switch {
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: "Skip sponsors"
+                                on: panel.watchOptions !== null && panel.watchOptions.sponsorSkip
+                                onFlipped: on => panel.watchOptions.sponsorSkip = on
+                            }
+                        }
+                        Rectangle { x: 14; width: parent.width - 28; height: 1; color: Theme.line }
+                        Line {
+                            opacity: panel.watchOptions && panel.watchOptions.sponsorSkip ? 1 : 0.45
+                            enabled: panel.watchOptions !== null && panel.watchOptions.sponsorSkip
+                            title: "Ask before skipping"
+                            note: "Nothing is jumped over by itself: a Skip button shows while a sponsor plays"
+                            Switch {
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: "Ask before skipping"
+                                on: panel.watchOptions !== null && panel.watchOptions.sponsorAsk
+                                onFlipped: on => panel.watchOptions.sponsorAsk = on
+                            }
                         }
                     }
                 }
