@@ -25,6 +25,54 @@ key claims checked by hand. [checked] = verified in code or data; [likely] = rea
   - Library calls retry once with freshly read cookies on "not logged in".
 - **Not a bug:** echo beat vs live rate. A deck always eases home to rate 1 before it is the outgoing one.
 
+### 2026-12-16: Light mode (low-spec), detected by itself
+
+- **Tiers.** `src/perf.rs`: Full or Light. Automatic (the default) is Light when the window is drawn by the CPU
+  (`GL_RENDERER` llvmpipe/softpipe/swrast, read once on the render thread by `WindowExposure` in
+  `cpp/mpv_item.cpp`; or `LIBGL_ALWAYS_SOFTWARE`), fewer than 4 cores or cores × top GHz under 6, 4 GB of memory or
+  less, no hardware video decoding (no render node or a virtual GPU; mpv's `hwdec-current` "no" for a video that
+  played wins over the guess), power-profiles-daemon's "power-saver" (or the firmware's low-power profile), or a
+  battery at 20 % or less running down. Profile and battery are looked at every 10 s, so Light comes and goes with
+  them. Settings › Performance: Automatic / Full / Light, and under it why Automatic is what it is (or what it saw
+  of the machine). Kept in `window.ini` (`[window] performance=`), read by Rust at start. `KQ_TIER=light|full`
+  wins over both; `KQ_HWDEC=no`, `KQ_POWER_PROFILE=power-saver`, `KQ_BATTERY=15` fake the facts. QML:
+  `Theme.lite` (`Theme.perf` is the `PerfController`, `src/perf_bridge.rs`), `Theme.motion`, `Theme.decodeSide()`.
+- **What Light changes.** Music: the Ambient light does not drift and is drawn once into a half-size layer; the
+  record does not turn; vinyl grooves, the sleeve, the label and their shadows are drawn once and kept (layers);
+  the seek line is flat; the beat dots are steady; the blend of a mix moves in 2 % steps; the Decks view has a
+  solid tint instead of the frosted blur (no MultiEffect at all) and redraws at 30 fps. Pictures decode at 0.6 of
+  their side. Theme durations are shorter (100/120/150 ms) and movement (slides, scale pops, sliding panels)
+  becomes a fade. Watch: no Ambient behind it, Auto plays 720p at most (480p when videos are decoded on the CPU;
+  a height picked for the video goes above, as with the metered cap; the menu says "720p at most · Light"), mpv
+  draws no more pixels than the picture has (`MpvItem.renderLimit`), a smaller demuxer cache (24 MiB ahead, 8 back,
+  30 s), `vd-lavc-skiploopfilter=nonref` and `vd-lavc-fast` for a CPU decoder, no split view (it ends if Light
+  turns on; asking says why), frozen tabs at 270p. Rust: half the download requests at once (3/1/1), the next
+  tracks fetched one at a time, analysis on one worker under `SCHED_IDLE`, and the clock told to QML 4 times a
+  second (10 while mixing).
+- **Measured** (`QT_LOGGING_RULES=qt.scenegraph.time.renderloop` frames, `/proc` CPU, a private headless sway at
+  1280×800@60; this laptop: 12 cores, Radeon; "weak": `taskset -c 0,1` + `LIBGL_ALWAYS_SOFTWARE=1`, which
+  Automatic turns Light by itself):
+
+  | state | before | Full now | Light |
+  |---|---|---|---|
+  | idle (library, nothing plays) | 0.1 %, 0 fps | 0.1 %, 0 fps | 0.1 %, 0 fps |
+  | music plays, player shown (demo) | 9.4 %, 62 fps | 9.4 %, 62 fps | 1.1 %, 4 fps |
+  | music plays (real engine, local tracks) | 11.7 % | 13.0 % | 3.8 % |
+  | a mix | 10.0 %, 62 fps | 9.9 % | 0.8 % |
+  | Decks open, playing | 8.6 % | 9.2 % | 1.0 % |
+  | a 720p video | 7.7 to 8.2 % | 8.8 % | 8.2 % |
+  | weak: music plays (demo) | 192 %, 22 fps | | 17 %, 4 fps |
+  | weak: music plays (real engine) | 194 % | | 17.5 % |
+  | weak: Decks playing / a mix | 193 % / 192 % | | 4.7 % / 0.4 % |
+  | weak: a 720p video | 168 % | | 103 % |
+
+  Hidden window: music 0.2 %, a video 1.9 % (mpv stops decoding when nothing draws). RSS: music ~240 MB, a video
+  333 MB before, 313 MB Light. First frame 0.6 to 0.9 s after launch (QML load ~250 ms of it); the power profile
+  and the battery are read off the start path (the system bus and `/sys/class/power_supply` cost ~45 ms there).
+- **Not done / open:** a weak machine still pays ~100 % of two software-rendered cores for a video (Qt redraws the
+  whole window at every frame; theater or fullscreen is cheaper); a real low-end GPU, a battery and
+  power-profiles-daemon switching live were not tried here; a phone build would read the same `perf` facts.
+
 ### 2026-12-16: Watch mode: sponsor skip, continue from another device, tabs, split view, captions list
 
 - **Sponsor skip.** `src/sponsor.rs`: SponsorBlock's privacy lookup (`/api/skipSegments/<first 4 hex of
