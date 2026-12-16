@@ -96,11 +96,13 @@ impl Priority {
     }
 
     fn streams(self) -> usize {
-        match self {
+        let full = match self {
             Self::Now => STREAMS_NOW,
             Self::Later => STREAMS_LATER,
             Self::Background => STREAMS_BACKGROUND,
-        }
+        };
+        // (Light: half as many requests at once, so a weak machine keeps up.)
+        if crate::perf::light() { (full / 2).max(1) } else { full }
     }
 }
 

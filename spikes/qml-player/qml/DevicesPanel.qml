@@ -71,7 +71,7 @@ Item {
         opacity: panel.open ? 1 : 0
 
         Behavior on opacity { NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
-        Behavior on anchors.bottomMargin { NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
+        Behavior on anchors.bottomMargin { enabled: Theme.motion; NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
 
         // Clicks on the card stay on it.
         MouseArea { anchors.fill: parent }
@@ -133,7 +133,7 @@ Item {
                     opacity: online ? 1 : 0.62
 
                     Behavior on color { ColorAnimation { duration: Theme.fast } }
-                    Behavior on height { NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
+                    Behavior on height { enabled: Theme.motion; NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
 
                     MouseArea {
                         id: area

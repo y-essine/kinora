@@ -29,7 +29,7 @@ Item {
     visible: height > 0
     clip: true
 
-    Behavior on height { NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
+    Behavior on height { enabled: Theme.motion; NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
 
     Rectangle {
         y: 8

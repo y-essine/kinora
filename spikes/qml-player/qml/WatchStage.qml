@@ -121,7 +121,8 @@ Item {
             done(null);
             return;
         }
-        const scale = Math.min(1, 540 / deck.height);
+        // (Light: half as sharp, a quarter of the memory.)
+        const scale = Math.min(1, (Theme.lite ? 270 : 540) / deck.height);
         if (!deck.grabToImage(done, Qt.size(Math.round(deck.width * scale), Math.round(deck.height * scale))))
             done(null);
     }
@@ -160,7 +161,7 @@ Item {
             mpv.setOption("user-agent", p.user_agent);
         // On a connection that counts its data: no more read ahead than
         // needed, and a stream that picks its own quality (live) stays low.
-        mpv.setOption("cache-secs", p.metered ? "20" : "60");
+        mpv.setOption("cache-secs", p.metered ? "20" : (Theme.lite ? "30" : "60"));
         mpv.setOption("hls-bitrate", p.metered ? "1500000" : "max");
         const at = carryOn >= 0 ? carryOn : watch.resumeAt(p.id);
         carryOn = -1;
@@ -604,7 +605,20 @@ Item {
                 volume: stage.view.saved.volume
                 muted: stage.view.saved.muted || stage.silenced
                 speed: stage.speed
+                // Light: less read ahead and kept behind, and the CPU's decoder
+                // (when there is no other) takes the cheap shortcuts.
+                readonly property bool lite: Theme.lite
+                onLiteChanged: tier()
+                // (Light: mpv draws no more pixels than the picture has; Qt stretches it.)
+                renderLimit: lite && videoHeight > 0 ? videoHeight : 0
+                function tier() {
+                    setOption("demuxer-max-bytes", lite ? "24MiB" : "48MiB");
+                    setOption("demuxer-max-back-bytes", lite ? "8MiB" : "50MiB");
+                    setOption("vd-lavc-skiploopfilter", lite ? "nonref" : "default");
+                    setOption("vd-lavc-fast", lite ? "yes" : "no");
+                }
                 Component.onCompleted: {
+                    tier();
                     // The end of a video is a still picture, not a pause of its own.
                     setOption("keep-open-pause", "no");
                     setOption("sub-font-size", "44");
@@ -613,6 +627,9 @@ Item {
                 }
                 // Its first picture is there.
                 onPlaybackRestarted: {
+                    // Whether the graphics chip decodes videos here (Automatic goes Light when not).
+                    if (videoHeight > 0 && hwdec.length > 0)
+                        Theme.perf.sawDecoder(hwdec);
                     if (stage.asked > 0 && stage.ready) {
                         watch.firstFrame(Date.now() - stage.asked, stage.view.play.lookup_ms || 0, stage.view.play.warm === true);
                         stage.asked = 0;
@@ -663,7 +680,7 @@ Item {
                 anchors.fill: parent
                 visible: still || (stage.view.current !== null && stage.view.current.thumb.length > 0)
                 source: still ? stage.frozen : (visible ? stage.view.current.thumb : "")
-                sourceSize: still ? undefined : Qt.size(960, 540)
+                sourceSize: still ? undefined : (Theme.lite ? Qt.size(640, 360) : Qt.size(960, 540))
                 fillMode: still ? Image.PreserveAspectFit : Image.PreserveAspectCrop
                 asynchronous: !still
                 opacity: still ? 0.8 : 0.45

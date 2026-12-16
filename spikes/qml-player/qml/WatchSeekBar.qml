@@ -56,7 +56,7 @@ Item {
         id: track
         anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
         height: bar.hot ? 6 : 4
-        Behavior on height { NumberAnimation { duration: 100; easing.type: Easing.OutCubic } }
+        Behavior on height { enabled: Theme.motion; NumberAnimation { duration: 100; easing.type: Easing.OutCubic } }
 
         Repeater {
             model: bar.pieces
@@ -121,7 +121,7 @@ Item {
             height: width
             radius: width / 2
             color: bar.tone
-            Behavior on width { NumberAnimation { duration: 100; easing.type: Easing.OutCubic } }
+            Behavior on width { enabled: Theme.motion; NumberAnimation { duration: 100; easing.type: Easing.OutCubic } }
         }
     }
 

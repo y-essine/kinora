@@ -68,7 +68,7 @@ Item {
         radius: 12
         visible: rail.items.some(item => item.key === rail.current)
         color: Theme.alpha(Theme.accent, 0.14)
-        Behavior on y { NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
+        Behavior on y { enabled: Theme.motion; NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
     }
 
     ModeSwitch {

@@ -72,7 +72,7 @@ Item {
         scale: row.held ? 1.015 : 1
 
         Behavior on color { ColorAnimation { duration: 120 } }
-        Behavior on scale { NumberAnimation { duration: 120 } }
+        Behavior on scale { enabled: Theme.motion; NumberAnimation { duration: 120 } }
 
         states: State {
             when: row.held

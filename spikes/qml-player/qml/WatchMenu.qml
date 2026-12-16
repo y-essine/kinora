@@ -73,7 +73,7 @@ Rectangle {
     enabled: open
 
     Behavior on opacity { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
-    Behavior on scale { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
+    Behavior on scale { enabled: Theme.motion; NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
 
     // (A click on the menu is not a click on the video.)
     MouseArea { anchors.fill: parent; onWheel: wheel => wheel.accepted = true }
@@ -220,7 +220,8 @@ Rectangle {
                 choice: true
                 chosen: menu.view.saved.quality === 0 || menu.heights.indexOf(menu.view.saved.quality) < 0
                 label: "Auto"
-                value: menu.view.play.metered === true ? "480p at most" : "up to 1080p"
+                value: menu.view.play.metered === true ? "480p at most"
+                     : ((menu.view.play.light_cap || 0) > 0 ? menu.view.play.light_cap + "p at most · Light" : "up to 1080p")
                 onActivated: menu.pickQuality(0)
             }
             Repeater {
@@ -342,7 +343,7 @@ Rectangle {
                     size: 18
                     color: Theme.textFaint
                     rotation: menu.moreOpen ? 180 : 0
-                    Behavior on rotation { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                    Behavior on rotation { enabled: Theme.motion; NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
                 }
                 MouseArea { id: moreArea; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: menu.moreOpen = !menu.moreOpen }
             }
@@ -356,7 +357,7 @@ Rectangle {
                 height: menu.moreOpen ? 40 + listHeight : 0
                 visible: height > 0
                 clip: true
-                Behavior on height { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+                Behavior on height { enabled: Theme.motion; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
 
                 Rectangle {
                     x: 12

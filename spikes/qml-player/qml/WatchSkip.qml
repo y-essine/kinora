@@ -50,7 +50,7 @@ Item {
         opacity: shown ? 1 : 0
         visible: opacity > 0
         enabled: shown
-        transform: Translate { y: toast.shown ? 0 : 6; Behavior on y { NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } } }
+        transform: Translate { y: toast.shown ? 0 : 6; Behavior on y { enabled: Theme.motion; NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } } }
         Behavior on opacity { NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
 
         // (A click on it is not a click on the video.)

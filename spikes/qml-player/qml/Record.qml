@@ -10,15 +10,16 @@ Item {
     property string sourceB
     property real blend: 0
     property color tone: Theme.accent
-    // Turn: music plays and someone can see it.
+    // Turn: music plays and someone can see it. (Light: it never turns.)
     property bool spinning: false
+    readonly property bool turning: spinning && !Theme.lite
 
     readonly property real labelPart: 0.4
 
-    onSpinningChanged: {
+    onTurningChanged: {
         ramp.stop();
         coast.stop();
-        if (spinning) {
+        if (turning) {
             ramp.to = coaster.rotation + 18;
             ramp.start();
         } else {
@@ -30,6 +31,7 @@ Item {
 
     Shadow {
         anchors.fill: parent
+        still: true
         radius: width / 2
         spread: record.width * 0.07
         drop: record.width * 0.025
@@ -44,6 +46,8 @@ Item {
 
         anchors.fill: parent
         fragmentShader: Theme.shader("vinyl")
+        // Light: the grooves are drawn once and kept.
+        layer.enabled: Theme.lite
     }
 
     // Slowing down and getting up to speed take half a second; in between
@@ -55,7 +59,7 @@ Item {
         height: width
 
         NumberAnimation { id: ramp; target: coaster; property: "rotation"; duration: 500; easing.type: Easing.InQuad
-            onFinished: if (record.spinning) { if (spin.paused) spin.resume(); else if (!spin.running) spin.start(); }
+            onFinished: if (record.turning) { if (spin.paused) spin.resume(); else if (!spin.running) spin.start(); }
         }
         NumberAnimation { id: coast; target: coaster; property: "rotation"; duration: 500; easing.type: Easing.OutQuad }
 
@@ -79,6 +83,7 @@ Item {
                 blend: record.blend
                 radius: width / 2
                 decode: 256
+                still: true
                 empty: Theme.surface3
             }
         }

@@ -26,7 +26,7 @@ Rectangle {
     Keys.onSpacePressed: activated()
 
     Behavior on color { ColorAnimation { duration: Theme.fast } }
-    Behavior on scale { NumberAnimation { duration: 90 } }
+    Behavior on scale { enabled: Theme.motion; NumberAnimation { duration: 90 } }
 
     Row {
         id: row

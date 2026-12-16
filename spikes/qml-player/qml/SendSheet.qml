@@ -117,7 +117,7 @@ Item {
         opacity: sheet.open ? 1 : 0
         scale: sheet.open ? 1 : 0.97
         Behavior on opacity { NumberAnimation { duration: Theme.fast } }
-        Behavior on scale { NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
+        Behavior on scale { enabled: Theme.motion; NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
 
         MouseArea { anchors.fill: parent; hoverEnabled: true }
         Keys.onEscapePressed: sheet.close()

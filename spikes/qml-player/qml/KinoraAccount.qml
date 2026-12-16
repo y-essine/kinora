@@ -200,7 +200,7 @@ Column {
                     size: 18
                     color: Theme.textFaint
                     rotation: account.emailing ? 90 : 0
-                    Behavior on rotation { NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
+                    Behavior on rotation { enabled: Theme.motion; NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
                 }
                 MouseArea {
                     id: emailArea

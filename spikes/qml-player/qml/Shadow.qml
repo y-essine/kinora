@@ -9,6 +9,8 @@ Item {
     property real spread: 28
     property real drop: 10
     property color color: Qt.rgba(0, 0, 0, 0.55)
+    // It rarely changes: in Light it is drawn once and kept.
+    property bool still: false
 
     ShaderEffect {
         readonly property real pad: shadow.spread + Math.abs(shadow.drop)
@@ -24,5 +26,6 @@ Item {
         width: shadow.width + pad * 2
         height: shadow.height + pad * 2
         fragmentShader: Theme.shader("shadow")
+        layer.enabled: shadow.still && Theme.lite
     }
 }

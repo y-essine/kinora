@@ -41,6 +41,11 @@ Item {
         anchors.fill: parent
         blending: false
         fragmentShader: Theme.shader("ambient")
+        // Light: drawn once at half size and kept (soft patches lose nothing),
+        // so a frame only copies it; drawn again only when it changes (a mix).
+        layer.enabled: Theme.lite
+        layer.textureSize: Qt.size(Math.max(1, Math.round(width / 2)), Math.max(1, Math.round(height / 2)))
+        layer.smooth: true
 
         Behavior on readyA { NumberAnimation { duration: 400 } }
         Behavior on readyB { NumberAnimation { duration: 400 } }
@@ -50,7 +55,7 @@ Item {
             to: Math.PI * 2
             duration: 48000
             loops: Animation.Infinite
-            running: ambient.live
+            running: ambient.live && !Theme.lite
         }
     }
 }

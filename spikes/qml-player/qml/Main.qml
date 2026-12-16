@@ -48,10 +48,12 @@ Window {
 
     // How far the picture is from side A (0) to side B (1). It follows the
     // crossfade exactly; a cut is softened into a short fade.
-    property real shown: dj.blend
+    // (Light: in steps of 2 %, so a mix redraws the window a few times a
+    // second instead of at every tick.)
+    property real shown: Theme.lite ? Math.round(dj.blend * 50) / 50 : dj.blend
     Behavior on shown {
         enabled: !dj.mixing
-        NumberAnimation { duration: 450; easing.type: Easing.InOutSine }
+        NumberAnimation { duration: Theme.lite ? 250 : 450; easing.type: Easing.InOutSine }
     }
     readonly property color tone: Theme.tone(probeA.tone, probeB.tone, shown)
     property bool incomingIsB: false
@@ -249,6 +251,9 @@ Window {
         reach: onStage ? Math.max(260, root.artSide * 1.35) : Math.min(width, height) * 0.6
         strength: onStage ? 1 : 0.5
         live: root.live
+        // Light: Watch mode has the plain background (copying the light over
+        // the whole window at every video frame is a cost a weak machine feels).
+        visible: !(Theme.lite && root.view === "watch")
 
         Behavior on strength { NumberAnimation { duration: 400 } }
     }

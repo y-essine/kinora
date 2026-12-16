@@ -52,7 +52,7 @@ Item {
                 Keys.onDeletePressed: strip.view.closeTab(key)
 
                 Behavior on color { ColorAnimation { duration: Theme.fast } }
-                Behavior on width { NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
+                Behavior on width { enabled: Theme.motion; NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
 
                 MouseArea {
                     id: area
@@ -158,7 +158,7 @@ Item {
                     LibraryButton {
                         id: beside_
                         readonly property bool hovered: besideHover.hovered
-                        visible: tab.hot && !tab.main && !tab.beside && strip.tabWidth >= 170
+                        visible: tab.hot && !tab.main && !tab.beside && strip.tabWidth >= 170 && strip.view.canSplit
                         icon: "split"
                         hint: "Watch beside the video that plays"
                         size: 26
@@ -199,6 +199,7 @@ Item {
             onActivated: strip.view.reopenTab()
         }
         LibraryButton {
+            visible: strip.view.canSplit || strip.view.split
             icon: "split"
             label: strip.width > 900 ? (strip.view.split ? "One video" : "Split") : ""
             hint: strip.view.split ? "Back to one video (S, Esc)" : "Two videos side by side (S)"

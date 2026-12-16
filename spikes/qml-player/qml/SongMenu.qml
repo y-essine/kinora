@@ -63,7 +63,7 @@ Item {
         transform: Translate { y: Math.min(0, card.room - card.y) }
 
         Behavior on opacity { NumberAnimation { duration: 110 } }
-        Behavior on scale { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
+        Behavior on scale { enabled: Theme.motion; NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
 
         Keys.onEscapePressed: menu.close()
         MouseArea { anchors.fill: parent; hoverEnabled: true }

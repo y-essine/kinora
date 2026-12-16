@@ -22,10 +22,10 @@ Rectangle {
     border.color: Theme.line
     opacity: wanted ? 1 : 0
     visible: opacity > 0
-    scale: wanted ? 1 : 0.94
+    scale: wanted || !Theme.motion ? 1 : 0.94
 
     Behavior on opacity { NumberAnimation { duration: Theme.slow } }
-    Behavior on scale { NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
+    Behavior on scale { enabled: Theme.motion; NumberAnimation { duration: Theme.slow; easing.type: Easing.OutCubic } }
 
     component Tempo: Row {
         id: tempo
@@ -36,6 +36,7 @@ Rectangle {
 
         // Beats at the track's own tempo, and only while it is heard.
         Rectangle {
+            id: dot
             anchors.verticalCenter: parent.verticalCenter
             width: 8
             height: 8
@@ -43,7 +44,9 @@ Rectangle {
             color: tempo.tone
 
             SequentialAnimation on opacity {
-                running: badge.wanted && badge.live && tempo.bpm > 0
+                // (Light: a steady dot.)
+                running: badge.wanted && badge.live && tempo.bpm > 0 && !Theme.lite
+                onRunningChanged: if (!running) dot.opacity = 1
                 loops: Animation.Infinite
                 NumberAnimation { from: 1; to: 0.25; duration: Math.max(120, 60000 / Math.max(40, tempo.bpm) * 0.8); easing.type: Easing.OutCubic }
                 NumberAnimation { from: 0.25; to: 1; duration: Math.max(30, 60000 / Math.max(40, tempo.bpm) * 0.2) }
@@ -82,7 +85,7 @@ Rectangle {
                 height: 8
                 radius: 4
                 color: badge.dj.beatMatched ? Theme.blend(badge.toneOut, badge.toneIn, badge.dj.mix) : Theme.textFaint
-                Behavior on x { NumberAnimation { duration: 120 } }
+                Behavior on x { enabled: Theme.motion; NumberAnimation { duration: 120 } }
             }
         }
 

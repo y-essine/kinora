@@ -85,9 +85,16 @@ Rectangle {
     Shortcut { sequence: "Shift+F"; enabled: board.active; onActivated: board.mark(board.cuedDeck, "drop") }
     Shortcut { sequence: "Shift+O"; enabled: board.active; onActivated: board.mark(board.cuedDeck, "outro") }
 
-    // While music moves, every frame; otherwise a few times a second is plenty.
+    // While music moves, every frame (Light: 30 a second); otherwise a few
+    // times a second is plenty.
     FrameAnimation {
-        running: board.active && board.dj.playing
+        running: board.active && board.dj.playing && !Theme.lite
+        onTriggered: board.refresh()
+    }
+    Timer {
+        interval: 33
+        repeat: true
+        running: board.active && board.dj.playing && Theme.lite
         onTriggered: board.refresh()
     }
     Timer {

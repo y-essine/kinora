@@ -13,7 +13,10 @@ Item {
     signal seek(real seconds)
 
     readonly property bool held: area.pressed
-    readonly property real shown: held ? area.fraction : (duration > 0 ? Math.min(1, position / duration) : 0)
+    readonly property real played: held ? area.fraction : (duration > 0 ? Math.min(1, position / duration) : 0)
+    // In whole pixels, so the window is only drawn again when the handle
+    // visibly moves (a few times a second), not at every tick of the clock.
+    readonly property real shown: width > 6 && !held ? Math.round(played * (width - 6)) / (width - 6) : played
 
     implicitHeight: 46
     opacity: enabled ? 1 : 0.4
@@ -23,7 +26,8 @@ Item {
 
         readonly property real progress: bar.shown
         property real phase: 0
-        property real amp: bar.live && !bar.held ? 3.2 : 0
+        // (Light: a flat line that never drifts.)
+        property real amp: bar.live && !bar.held && !Theme.lite ? 3.2 : 0
         readonly property real thickness: 4
         readonly property real wavelength: 34
         readonly property real gap: 7
@@ -35,7 +39,7 @@ Item {
         height: 26
         fragmentShader: Theme.shader("wave")
 
-        Behavior on amp { NumberAnimation { duration: Theme.fast } }
+        Behavior on amp { enabled: !Theme.lite; NumberAnimation { duration: Theme.fast } }
 
         // 17 px a second towards the handle.
         UniformAnimator on phase {
@@ -43,7 +47,7 @@ Item {
             to: Math.PI * 2
             duration: 2000
             loops: Animation.Infinite
-            running: bar.live
+            running: bar.live && !Theme.lite
         }
 
         Rectangle {
@@ -54,8 +58,8 @@ Item {
             radius: width / 2
             color: bar.tone
 
-            Behavior on width { NumberAnimation { duration: 120 } }
-            Behavior on height { NumberAnimation { duration: 120 } }
+            Behavior on width { enabled: Theme.motion; NumberAnimation { duration: 120 } }
+            Behavior on height { enabled: Theme.motion; NumberAnimation { duration: 120 } }
         }
 
         MouseArea {

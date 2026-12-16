@@ -46,7 +46,7 @@ Rectangle {
     Keys.onSpacePressed: act()
 
     Behavior on color { ColorAnimation { duration: Theme.fast } }
-    Behavior on scale { NumberAnimation { duration: 90 } }
+    Behavior on scale { enabled: Theme.motion; NumberAnimation { duration: 90 } }
 
     Text {
         id: text

@@ -457,7 +457,9 @@ impl Tracks {
             }
             // One after the other: the first is the one that is needed first.
             for (index, id) in next.into_iter().enumerate() {
-                while index >= SIDE_BY_SIDE && me.cache.busy() && me.plan.load(Ordering::SeqCst) == generation {
+                // (Light: one at a time.)
+                let side_by_side = if crate::perf::light() { 1 } else { SIDE_BY_SIDE };
+                while index >= side_by_side && me.cache.busy() && me.plan.load(Ordering::SeqCst) == generation {
                     tokio::time::sleep(LINE_FREE_EVERY).await;
                 }
                 if me.plan.load(Ordering::SeqCst) != generation {

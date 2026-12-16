@@ -37,7 +37,7 @@ Item {
             radius: 9
             color: Theme.surface3
             // (Not on the way in: it starts where it is.)
-            Behavior on x { enabled: toggle.settled; NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
+            Behavior on x { enabled: toggle.settled && Theme.motion; NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
         }
 
         Row {

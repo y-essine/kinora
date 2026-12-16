@@ -85,7 +85,7 @@ Item {
         border.color: Theme.line
         opacity: scrim.opacity
 
-        Behavior on anchors.verticalCenterOffset { NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
+        Behavior on anchors.verticalCenterOffset { enabled: Theme.motion; NumberAnimation { duration: Theme.normal; easing.type: Easing.OutCubic } }
 
         Keys.onEscapePressed: sheet.close()
         Keys.onReturnPressed: sheet.accept()

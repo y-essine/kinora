@@ -66,7 +66,9 @@ Item {
     property string dragKey: ""
     property point dragAt: Qt.point(0, 0)
 
-    // Two videos side by side.
+    // Two videos side by side. (Not in Light: two decoders at once.)
+    readonly property bool canSplit: !Theme.lite
+    onCanSplitChanged: if (!canSplit && split) endSplit()
     readonly property bool split: sideKey.length > 0
     readonly property bool splitShown: split && page === "player"
     // The main video is on the right.
@@ -443,6 +445,10 @@ Item {
     function splitWith(key) {
         if (!hasVideo || afterFreeze !== null)
             return;
+        if (!canSplit) {
+            say("Split view is off in Light mode (Settings › Performance)");
+            return;
+        }
         if (key === mainKey) {
             const other = tabs.find(t => t.key !== mainKey);
             if (!other) {
@@ -581,7 +587,7 @@ Item {
         pointer.x = at.x;
         pointer.y = at.y;
         const entries = [{ icon: "tab-add", label: "Open in new tab", act: () => view.openInTab(c) }];
-        if (hasVideo)
+        if (hasVideo && canSplit)
             entries.push({ icon: "split", label: "Watch side by side", act: () => {
                 const key = view.openInTab(c);
                 if (key.length > 0 && key !== view.mainKey)
@@ -603,9 +609,9 @@ Item {
             entries.push({ icon: "swap", label: "Swap sides", act: () => view.swapSides() });
             entries.push({ icon: "mini", label: "Back to one video", act: () => view.endSplit() });
         }
-        if (key !== mainKey && key !== sideKey)
+        if (key !== mainKey && key !== sideKey && canSplit)
             entries.push({ icon: "split", label: "Split with this video", act: () => view.splitWith(key) });
-        if (key === mainKey && !split) {
+        if (key === mainKey && !split && canSplit) {
             for (const other of tabs) {
                 if (other.key !== key) {
                     const to = other.key;

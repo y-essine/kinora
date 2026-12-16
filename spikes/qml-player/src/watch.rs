@@ -29,6 +29,10 @@ pub const AUTO_HEIGHT: u32 = 1080;
 /// What plays at most on a connection that counts its data, unless a higher
 /// one is picked for the video at hand.
 pub const METERED_HEIGHT: u32 = 480;
+/// What plays at most in Light (`crate::perf`), unless picked for the video;
+/// and when videos are decoded on the CPU.
+pub const LIGHT_HEIGHT: u32 = 720;
+pub const LIGHT_SOFT_HEIGHT: u32 = 480;
 /// The picture a video starts on when it is to play higher than this: its
 /// first frame is a fraction of the data, and the sharp one takes over.
 pub const QUICK_HEIGHT: u32 = 360;
@@ -47,8 +51,27 @@ const STARTED: f64 = 10.0;
 /// with `chosen`, what was just picked for this video: only that goes above
 /// the metered cap.
 pub fn height_for(wanted: u32, chosen: bool, metered: bool) -> u32 {
+    limit_for(wanted, chosen, metered, light_cap())
+}
+
+/// [`height_for`], with Light's cap (0: none): like the metered one, a
+/// height picked for the video at hand goes above it.
+pub fn limit_for(wanted: u32, chosen: bool, metered: bool, light: u32) -> u32 {
     let base = if wanted > 0 { wanted } else { AUTO_HEIGHT };
-    if metered && !chosen { base.min(METERED_HEIGHT) } else { base }
+    let base = if metered && !chosen { base.min(METERED_HEIGHT) } else { base };
+    if light > 0 && !chosen { base.min(light) } else { base }
+}
+
+/// What Light holds videos to (0 while Full): 720p, or 480p when they are
+/// decoded on the CPU.
+pub fn light_cap() -> u32 {
+    if !crate::perf::light() {
+        0
+    } else if crate::perf::software_video() {
+        LIGHT_SOFT_HEIGHT
+    } else {
+        LIGHT_HEIGHT
+    }
 }
 
 /// One page of a feed.
@@ -93,6 +116,8 @@ pub struct Play {
     pub metered: bool,
     /// The height was held down because of that.
     pub capped: bool,
+    /// Light mode's cap on Auto (0: Full).
+    pub light_cap: u32,
     /// A lighter picture of the same video to start on (see [`QUICK_HEIGHT`]);
     /// empty when `video` is what starts.
     pub start: String,
@@ -271,6 +296,7 @@ pub fn play_of(playback: &kstream::Playback, wanted: u32, chosen: bool, metered:
         seconds: playback.duration.unwrap_or(0.0),
         live: playback.live,
         metered,
+        light_cap: light_cap(),
         ..Play::default()
     };
     let audio = playback
@@ -584,6 +610,7 @@ impl Backend for DemoBackend {
             user_agent: String::new(),
             height,
             capped: metered && !chosen && heights.first().is_some_and(|best| *best > height),
+            light_cap: light_cap(),
             heights,
             captions: clip.captions.iter().map(|c| CaptionView { url: self.file(&c.url), ..c.clone() }).collect(),
             title: clip.clip.title.clone(),
@@ -881,6 +908,12 @@ mod tests {
         assert_eq!(height_for(360, false, true), 360);
         // Picked for this video just now: as asked, metered or not.
         assert_eq!(height_for(1080, true, true), 1080);
+        // Light: Auto and a remembered height are held to its cap, a height picked now is not.
+        assert_eq!(limit_for(0, false, false, 720), 720);
+        assert_eq!(limit_for(1440, false, false, 720), 720);
+        assert_eq!(limit_for(0, false, true, 720), 480);
+        assert_eq!(limit_for(1080, true, false, 480), 1080);
+        assert_eq!(limit_for(360, false, false, 720), 360);
     }
 
     #[test]

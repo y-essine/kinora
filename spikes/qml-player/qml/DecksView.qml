@@ -17,8 +17,10 @@ Item {
     property Item backdrop: null
     // Opaque: what is behind it need not be drawn.
     readonly property bool covering: opacity >= 1
-    onOpenChanged: if (open) snapshot.scheduleUpdate()
-    Component.onCompleted: if (open) snapshot.scheduleUpdate()
+    // Light: no frosted copy (a blur costs a lot without a fast GPU), a solid tint.
+    readonly property bool frosted: !Theme.lite
+    onOpenChanged: if (open && frosted) snapshot.scheduleUpdate()
+    Component.onCompleted: if (open && frosted) snapshot.scheduleUpdate()
 
     opacity: open ? 1 : 0
     visible: opacity > 0
@@ -37,29 +39,33 @@ Item {
     ShaderEffectSource {
         id: snapshot
         anchors.fill: parent
-        sourceItem: view.backdrop
+        sourceItem: view.frosted ? view.backdrop : null
         live: false
         visible: false
     }
-    Item {
+    // (Not made at all in Light.)
+    Loader {
         anchors.fill: parent
-        visible: view.backdrop !== null
-        layer.enabled: true
-        MultiEffect {
-            anchors.fill: parent
-            source: snapshot
-            blurEnabled: true
-            blur: 1.0
-            blurMax: 64
-            saturation: 0.15
-            brightness: -0.12
+        active: view.backdrop !== null && view.frosted
+        sourceComponent: Item {
+            layer.enabled: true
+            MultiEffect {
+                anchors.fill: parent
+                source: snapshot
+                blurEnabled: true
+                blur: 1.0
+                blurMax: 64
+                saturation: 0.15
+                brightness: -0.12
+            }
         }
     }
     // A tint over the blur, as opaque as the window look allows and a bit more,
     // so the decks read cleanly whatever is behind.
     Rectangle {
         anchors.fill: parent
-        color: Theme.alpha(Theme.stageBg, Math.min(0.72, 0.45 + Theme.windowAlpha * 0.3))
+        color: view.frosted ? Theme.alpha(Theme.stageBg, Math.min(0.72, 0.45 + Theme.windowAlpha * 0.3))
+                            : Theme.alpha(Theme.blend(Theme.stageBg, Theme.surface1, 0.5), Math.max(0.94, Theme.windowAlpha))
     }
 
     Loader {

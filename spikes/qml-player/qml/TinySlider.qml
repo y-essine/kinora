@@ -43,7 +43,7 @@ Item {
         radius: 6
         color: Theme.text
         scale: area.containsMouse || area.pressed || slider.activeFocus ? 1 : 0
-        Behavior on scale { NumberAnimation { duration: 120 } }
+        Behavior on scale { enabled: Theme.motion; NumberAnimation { duration: 120 } }
     }
 
     MouseArea {

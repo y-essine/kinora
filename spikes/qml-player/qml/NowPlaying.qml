@@ -40,11 +40,12 @@ Column {
             tone: stage.tone
             spinning: stage.live
 
-            Behavior on x { NumberAnimation { duration: 520; easing.type: Easing.BezierSpline; easing.bezierCurve: Theme.ease } }
+            Behavior on x { enabled: Theme.motion; NumberAnimation { duration: 520; easing.type: Easing.BezierSpline; easing.bezierCurve: Theme.ease } }
         }
 
         Shadow {
             x: 0
+            still: true
             width: stage.artSide
             height: stage.artSide
             radius: sleeve.radius
@@ -63,6 +64,7 @@ Column {
             blend: stage.blend
             wipe: true
             decode: 720
+            still: true
         }
 
         MouseArea {

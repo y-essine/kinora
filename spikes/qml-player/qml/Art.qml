@@ -14,6 +14,9 @@ Item {
     // The side pictures are decoded at; small ones cost little memory.
     property int decode: 512
     property color empty: Theme.surface2
+    // A large picture that seldom changes (the sleeve, the record's label):
+    // in Light it is drawn once and kept, not shaded again every frame.
+    property bool still: false
     readonly property bool ready: a.status === Image.Ready
 
     Image {
@@ -22,7 +25,7 @@ Item {
         source: art.sourceA
         asynchronous: true
         fillMode: Image.PreserveAspectCrop
-        sourceSize: Qt.size(art.decode, art.decode)
+        sourceSize: Qt.size(Theme.decodeSide(art.decode), Theme.decodeSide(art.decode))
     }
 
     Image {
@@ -31,7 +34,7 @@ Item {
         source: art.sourceB
         asynchronous: true
         fillMode: Image.PreserveAspectCrop
-        sourceSize: Qt.size(art.decode, art.decode)
+        sourceSize: Qt.size(Theme.decodeSide(art.decode), Theme.decodeSide(art.decode))
     }
 
     ShaderEffect {
@@ -49,5 +52,6 @@ Item {
 
         anchors.fill: parent
         fragmentShader: Theme.shader("art")
+        layer.enabled: art.still && Theme.lite
     }
 }

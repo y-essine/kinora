@@ -32,7 +32,7 @@ Rectangle {
         height: 20
         radius: 10
         color: toggle.on ? Theme.accentInk : Theme.textDim
-        Behavior on x { NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
+        Behavior on x { enabled: Theme.motion; NumberAnimation { duration: Theme.fast; easing.type: Easing.OutCubic } }
         Behavior on color { ColorAnimation { duration: Theme.fast } }
     }
 

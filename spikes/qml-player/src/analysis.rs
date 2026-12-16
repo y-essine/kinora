@@ -136,6 +136,28 @@ fn be_nice() {
     unsafe { setpriority(PRIO_PROCESS, 0, 19) };
 }
 
+/// Light: this thread (and the ones it starts afterwards) only gets the CPU
+/// nobody else wants (`SCHED_IDLE`); Full: back to nice 19.
+#[cfg(target_os = "linux")]
+fn idle_only(on: bool) {
+    #[repr(C)]
+    struct Param {
+        priority: i32,
+    }
+    unsafe extern "C" {
+        fn sched_setscheduler(pid: i32, policy: i32, param: *const Param) -> i32;
+    }
+    const SCHED_OTHER: i32 = 0;
+    const SCHED_IDLE: i32 = 5;
+    let param = Param { priority: 0 };
+    // SAFETY: plain system call on the calling thread (pid 0) with a valid parameter.
+    unsafe { sched_setscheduler(0, if on { SCHED_IDLE } else { SCHED_OTHER }, &param) };
+    be_nice();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn idle_only(_on: bool) {}
+
 impl Analyser {
     pub fn new(dirs: Dirs, decoder: Arc<dyn Decoder>) -> Self {
         let shared = Arc::new(Shared {
@@ -279,6 +301,7 @@ impl Shared {
     }
 
     fn run(&self) {
+        let mut light = false;
         loop {
             let task = {
                 let mut state = self.state();
@@ -289,6 +312,10 @@ impl Shared {
                     state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
             };
+            if crate::perf::light() != light {
+                light = !light;
+                idle_only(light);
+            }
             let id = task.id.clone();
             if self.analyse(task).is_none() {
                 self.set(&id, |entry| entry.phase = Some(Phase::Failed));
@@ -340,7 +367,8 @@ impl Shared {
         let (intro_entry, grids) = std::thread::scope(|scope| {
             let mono = &mono;
             // (Each piece is read apart: the cost is the same as one stretch, in parallel.)
-            let workers = std::thread::available_parallelism().map_or(2, usize::from).clamp(1, 4);
+            // (Light: one, beside the entry's.)
+            let workers = if crate::perf::light() { 1 } else { std::thread::available_parallelism().map_or(2, usize::from).clamp(1, 4) };
             let handles: Vec<_> = (0..workers)
                 .map(|worker| {
                     scope.spawn(move || {

@@ -33,6 +33,9 @@ const IDLE_TICK: Duration = Duration::from_millis(100);
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 /// How often it hears of a running crossfade: fine enough for the picture to blend smoothly.
 const MIX_EVERY: Duration = Duration::from_millis(33);
+/// The same in Light (`crate::perf`).
+const LIGHT_PROGRESS_EVERY: Duration = Duration::from_millis(250);
+const LIGHT_MIX_EVERY: Duration = Duration::from_millis(100);
 
 /// A running DJ: send it commands, read its latest snapshot.
 #[derive(Clone)]
@@ -133,7 +136,14 @@ impl DjHost {
                     }
                     let shown = SHOWN.load(Ordering::Relaxed);
                     behind |= progress;
-                    let every = if mixing { MIX_EVERY } else { PROGRESS_EVERY };
+                    // (Light: the screen shows the clock in whole pixels and a mix in steps
+                    // anyway, so it hears of them less often.)
+                    let every = match (mixing, crate::perf::light()) {
+                        (true, false) => MIX_EVERY,
+                        (true, true) => LIGHT_MIX_EVERY,
+                        (false, false) => PROGRESS_EVERY,
+                        (false, true) => LIGHT_PROGRESS_EVERY,
+                    };
                     let pushed = behind && shown && now.duration_since(last_wake) >= every;
                     // (Coming back into view brings the screen up to date by itself.)
                     if structure || pushed {
