@@ -43,6 +43,10 @@ pub struct Clip {
     /// When it was uploaded, as YouTube words it ("3 days ago"); may be empty.
     pub age: String,
     pub live: bool,
+    /// A Short. Lists carry them marked; whether they show is the frontend's
+    /// choice ("Hide Shorts"). Never set for the Home feed, which does not say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short: bool,
 }
 
 /// A channel as a card shows it.
@@ -164,6 +168,7 @@ impl Clip {
                 .or_else(|| item.publish_date.map(|d| age(d.unix_timestamp(), now())))
                 .unwrap_or_default(),
             live: item.is_live,
+            short: item.is_short,
         }
     }
 
@@ -179,13 +184,14 @@ impl Clip {
             views: video.views,
             age: age(video.uploaded.timestamp(), now()),
             live: video.is_live == Some(true),
+            short: false,
         }
     }
 }
 
-/// What a list shows: no Shorts, nothing that is only announced.
+/// What a list shows: nothing that is only announced. Shorts stay, marked.
 fn clips<'a>(items: impl IntoIterator<Item = &'a VideoItem>) -> Vec<Clip> {
-    items.into_iter().filter(|v| !v.is_short && !v.is_upcoming).map(Clip::from_item).collect()
+    items.into_iter().filter(|v| !v.is_upcoming).map(Clip::from_item).collect()
 }
 
 impl ChannelCard {
@@ -223,7 +229,7 @@ pub async fn search(storage_dir: PathBuf, query: &str) -> Result<Found, Error> {
     let mut found = Found { corrected: result.corrected_query.unwrap_or_default(), ..Found::default() };
     for item in &result.items.items {
         match item {
-            YouTubeItem::Video(video) if !video.is_short && !video.is_upcoming => found.clips.push(Clip::from_item(video)),
+            YouTubeItem::Video(video) if !video.is_upcoming => found.clips.push(Clip::from_item(video)),
             YouTubeItem::Video(_) => {}
             YouTubeItem::Channel(channel) => found.channels.push(ChannelCard::from_item(channel)),
             YouTubeItem::Playlist(list) => found.lists.push(ListCard::from_item(list)),
@@ -263,6 +269,7 @@ pub async fn details(storage_dir: PathBuf, cookies: Option<PathBuf>, video_id: &
             views: Some(details.view_count),
             age: details.publish_date_txt.clone().unwrap_or_default(),
             live: details.is_live,
+            short: false,
         },
         description: details.description.to_plaintext(),
         likes: details.like_count,
