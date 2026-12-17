@@ -54,6 +54,18 @@ fn qt_platform_headers() -> Option<PathBuf> {
     })
 }
 
+/// Writes `bytes` to `path` unless it holds them already. A file this script
+/// lists for Cargo (`rerun-if-changed`, as cxx-qt does for the resource list
+/// and what it names) must not be touched without a change: written anew on
+/// every run it is always newer than the run itself, and Cargo then builds
+/// the whole app again each time, with no source changed.
+fn keep(path: &Path, bytes: &[u8]) {
+    if std::fs::read(path).is_ok_and(|there| there == bytes) {
+        return;
+    }
+    std::fs::write(path, bytes).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+}
+
 fn main() {
     let module = QmlModule::new("org.kinora.spike")
         .qml_file(QmlFile::from("qml/Theme.qml").singleton(true))
@@ -66,28 +78,31 @@ fn main() {
     for name in SHADERS {
         let source = format!("qml/shaders/{name}.frag");
         let baked = out.join(format!("{name}.frag.qsb"));
+        let fresh = out.join(format!("{name}.frag.qsb.new"));
         let status = Command::new(&qsb)
             .args(["--glsl", "100 es,120,150", "--hlsl", "50", "--msl", "12", "-o"])
-            .arg(&baked)
+            .arg(&fresh)
             .arg(&source)
             .status()
             .unwrap_or_else(|e| panic!("could not run {}: {e} (set QSB to Qt's shader baker)", qsb.display()));
         assert!(status.success(), "{source} did not compile");
+        keep(&baked, &std::fs::read(&fresh).expect("the baked shader"));
+        let _ = std::fs::remove_file(&fresh);
         println!("cargo:rerun-if-changed={source}");
         baked_files += &format!("<file alias=\"{name}.frag.qsb\">{}</file>\n", baked.display());
     }
     // The folder's own qmldir goes in too, for the theme singleton.
     let qmldir = Path::new(env!("CARGO_MANIFEST_DIR")).join("qml/qmldir");
     let extras = out.join("kq_extras.qrc");
-    std::fs::write(
+    keep(
         &extras,
         format!(
             "<RCC>\n<qresource prefix=\"/kq/shaders\">\n{baked_files}</qresource>\n\
              <qresource prefix=\"/qt/qml/org/kinora/spike/qml\">\n<file alias=\"qmldir\">{}</file>\n</qresource>\n</RCC>\n",
             qmldir.display()
-        ),
-    )
-    .expect("write the resource list");
+        )
+        .as_bytes(),
+    );
     println!("cargo:rerun-if-changed=qml/qmldir");
 
     let builder = CxxQtBuilder::new_qml_module(module)
