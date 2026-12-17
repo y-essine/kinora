@@ -15,8 +15,12 @@ Item {
     required property var mine
     // The window's one question sheet.
     required property var ask
-    // What Watch mode is told here: `sponsorSkip`, `sponsorAsk`.
+    // What Watch mode is told here: `sponsorSkip`, `sponsorAsk`, the feed
+    // switches, DeArrow, and how videos are saved offline.
     property var watchOptions: null
+    // Watch mode itself, once it was opened (what is saved offline is its to say).
+    property var watchView: null
+    readonly property var saved: watchView !== null ? watchView.offlineAll : null
     property bool open: false
     // Something is being typed in it: the keys are its own.
     readonly property bool typing: kinora.typing
@@ -60,9 +64,11 @@ Item {
             sheet.forceActiveFocus();
             if (library.accountsState !== "loading")
                 library.listAccounts();
-            // (Development: KQ_SETTINGS_AT=performance opens it at that section, for pictures.)
-            if (panel.dj.env("KQ_SETTINGS_AT") === "performance")
-                Qt.callLater(() => settingsFlick.contentY = Math.max(0, Math.min(perfHeading.y - 8, settingsFlick.contentHeight - settingsFlick.height)));
+            // (Development: KQ_SETTINGS_AT=performance, watch or offline opens it at that section, for pictures.)
+            const at = panel.dj.env("KQ_SETTINGS_AT");
+            const heading = at === "performance" ? perfHeading : (at === "watch" ? watchHeading : (at === "offline" ? offlineHeading : null));
+            if (heading !== null)
+                Qt.callLater(() => settingsFlick.contentY = Math.max(0, Math.min(heading.y - 8, settingsFlick.contentHeight - settingsFlick.height)));
         }
     }
 
@@ -349,7 +355,7 @@ Item {
 
                 // --------------------------------------------------- watch
                 Item { width: 1; height: 14; visible: panel.watchOptions !== null }
-                Heading { text: "Watch"; visible: panel.watchOptions !== null }
+                Heading { id: watchHeading; text: "Watch"; visible: panel.watchOptions !== null }
 
                 Rectangle {
                     width: parent.width
@@ -387,6 +393,117 @@ Item {
                                 name: "Ask before skipping"
                                 on: panel.watchOptions !== null && panel.watchOptions.sponsorAsk
                                 onFlipped: on => panel.watchOptions.sponsorAsk = on
+                            }
+                        }
+                        Rectangle { x: 14; width: parent.width - 28; height: 1; color: Theme.line }
+                        Line {
+                            title: "Hide Shorts"
+                            note: panel.watchOptions && panel.watchOptions.hideShorts ? "Left out of every list" : "Shown in search, channels and subscriptions"
+                            Switch {
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: "Hide Shorts"
+                                on: panel.watchOptions !== null && panel.watchOptions.hideShorts
+                                onFlipped: on => panel.watchOptions.hideShorts = on
+                            }
+                        }
+                        Rectangle { x: 14; width: parent.width - 28; height: 1; color: Theme.line }
+                        Line {
+                            title: "Hide watched"
+                            note: "Videos you finished leave Home, Subscriptions and search"
+                            Switch {
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: "Hide watched"
+                                on: panel.watchOptions !== null && panel.watchOptions.hideWatched
+                                onFlipped: on => panel.watchOptions.hideWatched = on
+                            }
+                        }
+                        Rectangle { x: 14; width: parent.width - 28; height: 1; color: Theme.line }
+                        Line {
+                            title: "Honest titles"
+                            note: panel.watchOptions && panel.watchOptions.dearrow
+                                ? "Titles from DeArrow, where there are any, asked without naming the video. A video's menu has its original title"
+                                : "Crowd-written titles in place of clickbait (DeArrow)"
+                            Switch {
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: "Honest titles"
+                                on: panel.watchOptions !== null && panel.watchOptions.dearrow
+                                onFlipped: on => panel.watchOptions.dearrow = on
+                            }
+                        }
+                    }
+                }
+
+                // ------------------------------------------ offline videos
+                Sub { id: offlineHeading; text: "Offline videos"; visible: panel.watchOptions !== null }
+                Rectangle {
+                    width: parent.width
+                    height: keeping.height
+                    radius: 14
+                    color: Theme.surface2
+                    border.width: 1
+                    border.color: Theme.line
+                    visible: panel.watchOptions !== null
+
+                    Column {
+                        id: keeping
+                        width: parent.width
+
+                        Line {
+                            title: "Download quality"
+                            note: panel.watchOptions && panel.watchOptions.offlineQuality === 0
+                                ? (Theme.lite ? "Auto: 720p in Light mode" : "Auto: 1080p") : "Never on metered data"
+                            Segmented {
+                                readonly property var heights: [0, 1080, 720, 480]
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 244
+                                options: ["Auto", "1080p", "720p", "480p"]
+                                current: panel.watchOptions ? Math.max(0, heights.indexOf(panel.watchOptions.offlineQuality)) : 0
+                                onPicked: index => panel.watchOptions.offlineQuality = heights[index]
+                            }
+                        }
+                        Rectangle { x: 14; width: parent.width - 28; height: 1; color: Theme.line }
+                        Line {
+                            title: "Storage"
+                            note: panel.saved === null ? "Open Watch to see what is saved"
+                                : (panel.saved.count > 0 ? (panel.saved.count === 1 ? "1 video" : panel.saved.count + " videos") + " · " + panel.saved.size
+                                                         : "Right-click a video, then Save offline")
+                            TextButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                implicitHeight: 34
+                                label: "Open folder"
+                                enabled: panel.saved !== null && panel.saved.folder.length > 0
+                                onActivated: Qt.openUrlExternally("file://" + panel.saved.folder)
+                            }
+                        }
+                        Rectangle { x: 14; width: parent.width - 28; height: 1; color: Theme.line }
+                        Line {
+                            title: "Storage limit"
+                            note: "In GB. Stops new saves, deletes nothing"
+                            Segmented {
+                                readonly property var sizes: [0, 5, 10, 25, 50]
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 220
+                                options: ["None", "5", "10", "25", "50"]
+                                current: panel.watchOptions ? Math.max(0, sizes.indexOf(panel.watchOptions.offlineLimit)) : 0
+                                onPicked: index => panel.watchOptions.offlineLimit = sizes[index]
+                            }
+                        }
+                        Rectangle { x: 14; width: parent.width - 28; height: 1; color: Theme.line }
+                        Line {
+                            title: "Remove watched downloads"
+                            note: panel.saved !== null && panel.saved.watched > 0
+                                ? (panel.saved.watched === 1 ? "1 video" : panel.saved.watched + " videos") + " watched to the end" : "None watched to the end"
+                            TextButton {
+                                anchors.verticalCenter: parent.verticalCenter
+                                implicitHeight: 34
+                                label: "Remove"
+                                enabled: panel.saved !== null && panel.saved.watched > 0
+                                onActivated: panel.ask.confirm("Remove watched downloads?",
+                                    "Deletes " + (panel.saved.watched === 1 ? "1 saved video" : panel.saved.watched + " saved videos") + " you finished from this computer.",
+                                    "Remove", () => {
+                                        const gone = panel.watchView.controller.removeWatchedOffline();
+                                        panel.watchView.say(gone === 1 ? "1 download removed" : gone + " downloads removed");
+                                    }, true)
                             }
                         }
                     }

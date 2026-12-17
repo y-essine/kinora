@@ -60,6 +60,12 @@ Item {
     readonly property bool live: view.play.live === true
     property real speed: 1
     readonly property var speeds: [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
+    // The picture (or Space) is held down: twice as fast until it is let go.
+    property bool holding: false
+    // The channel's remembered speed is still to be set for this video.
+    property bool speedDue: false
+    // It plays from this computer's files (saved offline).
+    readonly property bool offline: view.play.offline === true
     // Which of the video's caption tracks shows; -1 for none.
     property int caption: -1
     readonly property var captions: view.play.captions || []
@@ -129,6 +135,8 @@ Item {
 
     function begin() {
         skipOff = false;
+        holding = false;
+        speedDue = true;
         byHand = -1;
         skip.clear();
         frozen = "";
@@ -163,6 +171,11 @@ Item {
         // needed, and a stream that picks its own quality (live) stays low.
         mpv.setOption("cache-secs", p.metered ? "20" : (Theme.lite ? "30" : "60"));
         mpv.setOption("hls-bitrate", p.metered ? "1500000" : "max");
+        // A video opens at the speed its channel was last watched at.
+        if (speedDue) {
+            speedDue = false;
+            speed = host.speedFor(p.channel_id || view.current.channelId);
+        }
         const at = carryOn >= 0 ? carryOn : watch.resumeAt(p.id);
         carryOn = -1;
         resumeAt = at;
@@ -283,8 +296,40 @@ Item {
 
     function setSpeed(value) {
         speed = value;
+        // (Picked by hand: remembered for this channel's videos.)
+        if (view.current !== null)
+            host.keepSpeed(view.play.channel_id || view.current.channelId, value);
         osd.say(value === 1 ? "Normal speed" : value + "×");
         tellSoon.restart();
+    }
+
+    // Twice as fast while the picture or Space is held; the speed that was comes back with the release.
+    function hold(on) {
+        if (on && (!playing || live || mini || failure.length > 0))
+            return;
+        holding = on;
+        if (on)
+            closeMenu();
+    }
+
+    // The picture that shows now, as a PNG in the Pictures folder.
+    function saveFrame() {
+        if (mpv === null || !ready || view.current === null) {
+            view.say("Nothing to save yet");
+            return;
+        }
+        const name = (view.current.title || "Video").replace(/[\/\\:*?"<>|\n\r]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+        const at = Theme.clock(position).replace(/:/g, ".");
+        mpv.setOption("screenshot-png-compression", "4");
+        const path = host.picturesDir + "/" + name + " " + at + ".png";
+        if (mpv.saveFrame(path)) {
+            view.say("Frame saved to Pictures");
+            return;
+        }
+        // (mpv could not hand its frame over: the picture as it is drawn here, then.)
+        const said = view.say;
+        if (!mpv.grabToImage(result => said(result.saveToFile(path) ? "Frame saved to Pictures" : "The frame could not be saved")))
+            view.say("The frame could not be saved");
     }
 
     function speedBy(steps) {
@@ -539,6 +584,8 @@ Item {
     onPlayingChanged: {
         host.awake();
         tell();
+        if (!playing)
+            holding = false;
         if (playing) {
             wake();
             meetSegment();
@@ -602,9 +649,10 @@ Item {
             active: stage.view.hasVideo
             sourceComponent: Kinora.MpvItem {
                 video: true
-                volume: stage.view.saved.volume
+                // (The sleep timer's last seconds turn it down.)
+                volume: stage.view.saved.volume * stage.view.fade
                 muted: stage.view.saved.muted || stage.silenced
-                speed: stage.speed
+                speed: stage.holding ? 2 : stage.speed
                 // Light: less read ahead and kept behind, and the CPU's decoder
                 // (when there is no other) takes the cheap shortcuts.
                 readonly property bool lite: Theme.lite
@@ -695,6 +743,11 @@ Item {
             hoverEnabled: true
             acceptedButtons: Qt.LeftButton
             cursorShape: stage.mini ? Qt.PointingHandCursor : (stage.shown ? Qt.ArrowCursor : Qt.BlankCursor)
+            // Held down: 2× until it is let go (and that was no click).
+            pressAndHoldInterval: 350
+            onPressAndHold: if (!stage.mini && !stage.menuOpen) stage.hold(true)
+            onReleased: stage.hold(false)
+            onCanceled: stage.hold(false)
             onPositionChanged: stage.wake()
             onPressed: {
                 stage.view.forceActiveFocus();
@@ -768,6 +821,25 @@ Item {
             Timer { id: gone; interval: 900; onTriggered: osd.opacity = 0 }
         }
 
+        // Held down: twice as fast, said for as long as it is.
+        Rectangle {
+            anchors { horizontalCenter: parent.horizontalCenter; top: parent.top; topMargin: stage.layout === "full" ? 72 : 22 }
+            width: twice.implicitWidth + 26
+            height: 34
+            radius: 17
+            color: Qt.rgba(0, 0, 0, 0.66)
+            opacity: stage.holding ? 1 : 0
+            visible: opacity > 0
+            Behavior on opacity { NumberAnimation { duration: 90; easing.type: Easing.OutCubic } }
+            Row {
+                id: twice
+                anchors.centerIn: parent
+                spacing: 6
+                Text { text: "2×"; color: "white"; font.pixelSize: 14; font.weight: Font.Bold; font.features: { "tnum": 1 } }
+                LibraryIcon { anchors.verticalCenter: parent.verticalCenter; name: "speed"; size: 16; color: "white" }
+            }
+        }
+
         // It could not be played.
         Column {
             anchors.centerIn: parent
@@ -812,7 +884,7 @@ Item {
                 Text {
                     width: parent.width
                     elide: Text.ElideRight
-                    text: stage.view.current ? stage.view.current.title : ""
+                    text: stage.view.current ? stage.view.titleOf(stage.view.current) : ""
                     color: "white"
                     font.pixelSize: 19
                     font.weight: Font.Bold
@@ -933,7 +1005,7 @@ Item {
             Text {
                 width: parent.width
                 elide: Text.ElideRight
-                text: stage.view.current ? stage.view.current.title : ""
+                text: stage.view.current ? stage.view.titleOf(stage.view.current) : ""
                 color: Theme.text
                 font.pixelSize: 13
                 font.weight: Font.DemiBold

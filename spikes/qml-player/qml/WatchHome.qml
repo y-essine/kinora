@@ -1,9 +1,11 @@
 import QtQuick
 
 // Watch mode's Home, and its two neighbours on the rail. Home: what was
-// left unfinished, the newest of the subscriptions, Watch later, then what
-// YouTube recommends as a grid that goes on. Subscriptions and History are
-// the same grid with one list each.
+// left unfinished, the videos saved to this computer (when there are any),
+// the newest of the subscriptions, Watch later, then what YouTube recommends
+// as a grid that goes on. Subscriptions, History and the saved videos
+// ("See all") are the same grid with one list each. Without a connection
+// Home is the saved videos alone.
 Item {
     id: home
 
@@ -13,13 +15,29 @@ Item {
     readonly property string section: view.section
     // No account: Home has no feed of its own to show.
     readonly property bool anon: watch.homeState === "anon"
-    readonly property string state_: section === "home" ? watch.homeState : (section === "subs" ? (watch.signedIn ? watch.subsState : "anon") : (history.count > 0 ? "ready" : "empty"))
+    // No connection: Home has only what is on this computer to show.
+    readonly property bool cutOff: !view.online
+    // The grid lists the saved videos: asked for ("See all"), or all there is.
+    readonly property bool savedGrid: section === "offline" || (section === "home" && cutOff)
+    readonly property string state_: savedGrid ? ((section === "offline" ? savedAll.count : saved.count) > 0 ? "ready" : "empty")
+        : (section === "home" ? watch.homeState : (section === "subs" ? (watch.signedIn ? watch.subsState : "anon") : (history.count > 0 ? "ready" : "empty")))
+    // The saved videos that are whole, the newest first; and every one, with those that still come.
+    readonly property var savedDone: view.offlineAll.list.filter(s => s.state === "done")
+    readonly property string savedIds: view.offlineAll.list.map(s => s.id + ":" + (s.state === "done" ? 1 : 0)).join(",")
+    onSavedIdsChanged: fillSaved()
+
+    function fillSaved() {
+        view.fill(saved, savedDone);
+        view.fill(savedAll, view.offlineAll.list);
+    }
 
     ListModel { id: feed }
     ListModel { id: subs }
     ListModel { id: later }
     ListModel { id: going }
     ListModel { id: history }
+    ListModel { id: saved }
+    ListModel { id: savedAll }
 
     function seen() {
         const all = view.thing(watch.seenJson);
@@ -32,6 +50,7 @@ Item {
         view.fill(subs, view.rows(watch.subsJson));
         view.fill(later, view.rows(watch.laterJson));
         seen();
+        fillSaved();
     }
 
     Connections {
@@ -75,14 +94,15 @@ Item {
         bottomMargin: home.view.hasVideo ? 120 : 16
         cellWidth: home.view.side + home.view.gap
         cellHeight: home.view.cardHeight + 18
-        model: home.section === "home" ? (home.anon ? null : feed) : (home.section === "subs" ? subs : history)
+        model: home.savedGrid ? (home.section === "offline" ? savedAll : saved)
+             : (home.section === "home" ? (home.anon ? null : feed) : (home.section === "subs" ? subs : history))
         cacheBuffer: Math.max(0, cellHeight * 2)
         boundsBehavior: Flickable.StopAtBounds
         flickDeceleration: 4200
         maximumFlickVelocity: 5200
         onModelChanged: { pinned = true; Qt.callLater(settle); }
         onAtYEndChanged: {
-            if (atYEnd && home.section === "home" && home.watch.feedMore && feed.count > 0)
+            if (atYEnd && home.section === "home" && !home.cutOff && home.watch.feedMore && feed.count > 0)
                 home.watch.loadMore();
         }
 
@@ -92,6 +112,7 @@ Item {
             video: model
             side: home.view.side
             removable: home.section === "history"
+            savedLine: home.savedGrid
             onActivated: home.view.open(pick())
             onRemoved: home.watch.forget(model.vid)
         }
@@ -111,7 +132,7 @@ Item {
                 Item {
                     width: parent.width
                     height: visible ? hero.height + 16 : 0
-                    visible: home.section === "home" && home.anon
+                    visible: home.section === "home" && home.anon && !home.cutOff
 
                     Rectangle {
                         id: hero
@@ -171,13 +192,13 @@ Item {
                 WatchContinue {
                     width: parent.width
                     view: home.view
-                    visible: height > 0 && home.section === "home"
+                    visible: height > 0 && home.section === "home" && !home.cutOff
                 }
 
                 // ------------------------------------------------------ Home
                 WatchShelf {
                     width: parent.width
-                    visible: home.section === "home" && going.count > 0
+                    visible: home.section === "home" && going.count > 0 && !home.cutOff
                     view: home.view
                     title: "Continue watching"
                     model: going
@@ -185,11 +206,25 @@ Item {
                     removable: true
                     onRemoved: id => home.watch.forget(id)
                 }
-                Item { width: 1; height: 14; visible: home.section === "home" && going.count > 0 }
+                Item { width: 1; height: 14; visible: home.section === "home" && going.count > 0 && !home.cutOff }
+
+                // ---- Saved to this computer: only when something is ----
+                WatchShelf {
+                    width: parent.width
+                    visible: home.section === "home" && saved.count > 0 && !home.cutOff
+                    view: home.view
+                    title: "Offline"
+                    note: home.view.offlineAll.size
+                    action: "See all"
+                    model: saved
+                    side: Math.min(home.view.side, 300)
+                    onActionPicked: home.view.go("offline")
+                }
+                Item { width: 1; height: 14; visible: home.section === "home" && saved.count > 0 && !home.cutOff }
 
                 WatchShelf {
                     width: parent.width
-                    visible: home.section === "home" && subs.count > 0
+                    visible: home.section === "home" && subs.count > 0 && !home.cutOff
                     view: home.view
                     title: "Subscriptions"
                     note: "Newest first"
@@ -198,11 +233,11 @@ Item {
                     side: Math.min(home.view.side, 300)
                     onActionPicked: home.view.go("subs")
                 }
-                Item { width: 1; height: 14; visible: home.section === "home" && subs.count > 0 }
+                Item { width: 1; height: 14; visible: home.section === "home" && subs.count > 0 && !home.cutOff }
 
                 WatchShelf {
                     width: parent.width
-                    visible: home.section === "home" && later.count > 0
+                    visible: home.section === "home" && later.count > 0 && !home.cutOff
                     view: home.view
                     title: "Watch later"
                     note: later.count === 1 ? "1 video" : later.count + " videos"
@@ -211,22 +246,47 @@ Item {
                     side: Math.min(home.view.side, 300)
                     onActionPicked: home.view.openQueue(home.all(later), 0, "Watch later")
                 }
-                Item { width: 1; height: 14; visible: home.section === "home" && later.count > 0 }
+                Item { width: 1; height: 14; visible: home.section === "home" && later.count > 0 && !home.cutOff }
 
                 // ---- The heading over the grid ----
                 Item {
                     width: parent.width
                     height: 54
-                    visible: !(home.section === "home" && home.anon)
+                    visible: !(home.section === "home" && home.anon) || home.savedGrid
 
-                    Text {
+                    Row {
                         x: home.view.gutter
                         anchors.verticalCenter: parent.verticalCenter
-                        text: home.section === "home" ? "Recommended" : (home.section === "subs" ? "Subscriptions" : "History")
-                        color: Theme.text
-                        font.pixelSize: home.section === "home" ? 19 : 28
-                        font.weight: home.section === "home" ? Font.Bold : Font.ExtraBold
-                        font.letterSpacing: home.section === "home" ? -0.2 : -0.6
+                        spacing: 10
+                        Text {
+                            id: heading
+                            readonly property bool small: home.section === "home" && !home.cutOff
+                            text: home.savedGrid ? "Offline" : (home.section === "home" ? "Recommended" : (home.section === "subs" ? "Subscriptions" : "History"))
+                            color: Theme.text
+                            font.pixelSize: small ? 19 : 28
+                            font.weight: small ? Font.Bold : Font.ExtraBold
+                            font.letterSpacing: small ? -0.2 : -0.6
+                        }
+                        // (How much room they take, and why nothing comes when something waits.)
+                        Text {
+                            anchors.baseline: heading.baseline
+                            visible: home.savedGrid && text.length > 0
+                            text: {
+                                const all = home.view.offlineAll;
+                                const parts = [];
+                                if (home.cutOff)
+                                    parts.push("No connection");
+                                if (all.size.length > 0)
+                                    parts.push(all.size);
+                                if (all.waiting === "metered")
+                                    parts.push("Downloads wait for an unmetered connection");
+                                else if (all.waiting === "held")
+                                    parts.push("Downloads are paused for a while");
+                                return parts.join(" · ");
+                            }
+                            color: Theme.textFaint
+                            font.pixelSize: 13
+                        }
                     }
                     Row {
                         anchors { right: parent.right; rightMargin: home.view.gutter; verticalCenter: parent.verticalCenter }
@@ -253,7 +313,7 @@ Item {
                 Item {
                     width: parent.width
                     height: visible ? Math.max(260, grid.height - y - 40) : 0
-                    visible: home.state_ !== "ready" && !(home.section === "home" && home.anon)
+                    visible: home.state_ !== "ready" && (home.savedGrid || !(home.section === "home" && home.anon))
 
                     Spinner { anchors.centerIn: parent; size: 36; visible: home.state_ === "loading" }
 
@@ -265,7 +325,8 @@ Item {
 
                         LibraryIcon {
                             anchors.horizontalCenter: parent.horizontalCenter
-                            name: home.state_ === "error" ? "alert" : (home.section === "history" ? "history" : (home.section === "subs" ? "subscriptions" : "watch"))
+                            name: home.savedGrid ? (home.cutOff ? "cloud-off" : "download")
+                                : (home.state_ === "error" ? "alert" : (home.section === "history" ? "history" : (home.section === "subs" ? "subscriptions" : "watch")))
                             size: 38
                             color: Theme.textFaint
                         }
@@ -273,7 +334,8 @@ Item {
                             width: parent.width
                             horizontalAlignment: Text.AlignHCenter
                             wrapMode: Text.WordWrap
-                            text: home.state_ === "error" ? (home.section === "home" && home.watch.homeError.length > 0 ? home.watch.homeError : "That did not load.")
+                            text: home.savedGrid ? (home.cutOff ? "You're offline" : "Nothing saved offline yet")
+                                : home.state_ === "error" ? (home.section === "home" && home.watch.homeError.length > 0 ? home.watch.homeError : "That did not load.")
                                 : (home.section === "history" ? "Nothing watched yet"
                                 : (home.section === "subs" ? (home.state_ === "anon" ? "Subscriptions need a YouTube account" : "No new videos from your subscriptions")
                                 : "Nothing recommended right now"))
@@ -286,7 +348,8 @@ Item {
                             horizontalAlignment: Text.AlignHCenter
                             wrapMode: Text.WordWrap
                             lineHeight: 1.25
-                            text: home.state_ === "error" ? "Check the connection and try again."
+                            text: home.savedGrid ? "Videos you save offline show up here, ready to watch with no connection. Right-click a video, then Save offline."
+                                : home.state_ === "error" ? "Check the connection and try again."
                                 : (home.section === "history" ? "Videos you watch here are kept on this computer, with where you stopped."
                                 : (home.state_ === "anon" ? "Add one in Settings. It is only used to read your feeds; videos play without it." : "Search for something above."))
                             color: Theme.textDim
@@ -295,7 +358,7 @@ Item {
                         Item { width: 1; height: 4 }
                         TextButton {
                             anchors.horizontalCenter: parent.horizontalCenter
-                            visible: home.state_ === "error" || home.state_ === "anon"
+                            visible: !home.savedGrid && (home.state_ === "error" || home.state_ === "anon")
                             primary: true
                             label: home.state_ === "error" ? "Try again" : "Open Settings"
                             onActivated: home.state_ === "error" ? home.watch.refresh() : home.view.settingsRequested()
@@ -307,7 +370,7 @@ Item {
 
         footer: Item {
             width: grid.width - home.view.gutter
-            height: home.section === "home" && home.watch.feedMore && feed.count > 0 ? 56 : 0
+            height: home.section === "home" && !home.cutOff && home.watch.feedMore && feed.count > 0 ? 56 : 0
             Spinner { anchors.centerIn: parent; size: 22; visible: parent.height > 0 }
         }
     }

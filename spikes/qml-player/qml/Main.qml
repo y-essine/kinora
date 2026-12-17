@@ -524,6 +524,16 @@ Window {
         property bool sponsorSkip: true
         // ...only after a click on "Skip".
         property bool sponsorAsk: false
+        // Shorts are left out of every list (on unless turned off here).
+        property bool hideShorts: true
+        // Videos watched to the end leave Home, Subscriptions and search.
+        property bool hideWatched: false
+        // DeArrow's titles in place of YouTube's.
+        property bool dearrow: false
+        // Offline videos: the height they are saved at (0: Auto), and the room
+        // they may take in GB (0: no limit).
+        property int offlineQuality: 0
+        property int offlineLimit: 0
     }
 
     // ---------------------------------------------------------- watch mode
@@ -674,6 +684,7 @@ Window {
         mine: mine
         ask: ask
         watchOptions: watchOptions
+        watchView: root.watch
         // (An account added or removed there changes what Watch mode's Home can show.)
         onOpenChanged: if (!open && root.watch !== null && root.view === "watch") root.watch.controller.open()
     }

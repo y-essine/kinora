@@ -144,7 +144,7 @@ Item {
                     Text {
                         width: parent.width
                         elide: Text.ElideRight
-                        text: tab.modelData.clip.title.length > 0 ? tab.modelData.clip.title : "Loading…"
+                        text: tab.modelData.clip.title.length > 0 ? strip.view.titleOf(tab.modelData.clip) : "Loading…"
                         color: tab.active ? Theme.text : Theme.textDim
                         font.pixelSize: 13
                         font.weight: tab.active ? Font.DemiBold : Font.Medium

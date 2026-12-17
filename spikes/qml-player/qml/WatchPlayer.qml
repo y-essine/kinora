@@ -70,9 +70,6 @@ Item {
             Qt.openUrlExternally(link);
     }
 
-    // (The way to the clipboard from QML: a text that is never shown.)
-    TextEdit { id: clipboard; visible: false }
-
     WatchTabs {
         id: tabs
         width: parent.width
@@ -110,7 +107,7 @@ Item {
 
             Text {
                 width: parent.width
-                text: player.now.title
+                text: player.view.titleOf(player.now)
                 color: Theme.text
                 wrapMode: Text.WordWrap
                 maximumLineCount: 2
@@ -185,15 +182,9 @@ Item {
                     LibraryButton {
                         icon: "link"
                         label: main.width > 620 ? "Copy link" : ""
-                        hint: "Copy the link, at this moment"
+                        hint: player.view.deck.position > 10 ? "Copy the link, at this moment" : "Copy the link"
                         size: 36
-                        onActivated: {
-                            const at = Math.floor(player.view.deck.position);
-                            clipboard.text = "https://youtu.be/" + player.now.vid + (at > 5 ? "?t=" + at : "");
-                            clipboard.selectAll();
-                            clipboard.copy();
-                            player.view.say("Link copied");
-                        }
+                        onActivated: player.view.copyLink(false)
                     }
                 }
             }

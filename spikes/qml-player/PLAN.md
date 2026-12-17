@@ -25,6 +25,56 @@ key claims checked by hand. [checked] = verified in code or data; [likely] = rea
   - Library calls retry once with freshly read cookies on "not logged in".
 - **Not a bug:** echo beat vs live rate. A deck always eases home to rate 1 before it is the outgoing one.
 
+### 2026-12-17: Watch mode: offline videos, and a few quiet extras
+
+Nothing new on the main screens: every addition is in a card's right-click menu, the player's
+menu, a key or a hold, Settings › Watch, or a shelf that only shows when it has something.
+
+- **Offline videos** (`src/offline.rs`, separate from Watch later):
+  - *Save offline* in a card's menu and in the player's menu; then *Cancel download* / *Remove
+    download* / *Retry download* with where it stands under the label. On the thumbnail: an empty
+    ring while it waits, a ring that fills while it comes, a small tick when it is here, a dim "!"
+    when it failed.
+  - Home has an **Offline** shelf (total size, *See all*) only when something is saved. With no
+    connection (`waveform::connection_is_up`, NetworkManager's state) Home is the saved videos
+    alone, or "You're offline". No lookups are made and no error shows.
+  - A saved video plays from its files before any lookup (`WatchController::play` and `look`, so
+    tabs, split view and Continue from another device too), with its resume point, chapters, one
+    caption track, SponsorBlock segments and thumbnail, all kept beside it.
+  - **A pair, not a mux:** the picture (`v/<id>.<ext>`) and the sound (`a/<id>.<ext>`) stay two
+    files and mpv plays them as it plays the two links today. No ffmpeg step, no second copy on
+    disk, and each file resumes by itself. Both come through `AudioCache` (1 MiB ranges, `.part`
+    and `.part.map`, renamed when whole, resumed after a restart).
+  - Files: `$XDG_DATA_HOME/kinora-qml/offline/` (`index.json`, `v/`, `a/`, `thumb/`, `subs/`,
+    `meta/`). The index never holds a link or a cookie (tested).
+  - **The account's safety:** the lookup is the player's own anonymous one (`CoreBackend::offline`
+    calls the same `look()`, no other client); never on a metered connection, and a download
+    under way stops when the connection becomes metered, to resume later without counting a try;
+    one video at a time, 20 to 45 s between two; two retries (30 s, 2 min), then *Retry*; a bot
+    check (or a 429) stops the whole queue for 6 h, or until *Retry* is pressed; that pause is
+    kept on the disk (`held`), so a restart is no way around it. No playlists.
+  - Settings › Watch › Offline videos: quality (Auto is 1080p, 720p in Light mode), storage and
+    *Open folder*, a limit that blocks new saves and deletes nothing, *Remove watched downloads*.
+- **Hold for 2×:** hold the picture, or hold Space; a "2×" pill shows; letting go brings the speed
+  back. A short Space still plays or pauses (now on release), K is as before, double-click too.
+- **Speed by channel:** a speed picked by hand is kept for that channel (`prefs.channelSpeeds`).
+- **Sleep timer** in the player's menu: Off / End of video / 15 / 30 / 60 min; the last 6 s fade.
+- **Copy link** is at this moment (`?t=123s`) once past 10 s; *Copy link from start* in the menu.
+- **Save this frame:** the menu; a PNG in Pictures, said in a toast. mpv's own screenshot
+  (`MpvItem::saveFrame`, the video's size) first; where mpv refuses, the picture as it is drawn
+  (`grabToImage`, the player's size).
+- **Hide Shorts** (on, also when never written) and **Hide watched** (off) in Settings › Watch:
+  `kinora-core` now marks Shorts (`Clip.short`, from the iPhone branch) and the lists are
+  filtered here (`watch::listed`).
+- **Honest titles** (DeArrow, off by default, `src/dearrow.rs`): asked by hash prefix, kept a
+  week, never in the way of the UI; *Show original title* in both menus. Titles only.
+- **Why every build started again:** `build.rs` wrote `kq_extras.qrc` and the baked shaders on
+  every run, and cxx-qt lists them as `rerun-if-changed`: always newer than the run, so the app
+  was built anew each time. They are now written only when they differ (`keep`).
+- Scenes: `save:ID`, `unsave:ID`, `retry:ID`, `section:offline`, `hold`, `space:MS`, `sleep:end`,
+  `frame`, `copy`; `KQ_ONLINE=no`, `KQ_OFFLINE_SLOW=MS`, `KQ_WATCH_INI="dearrow=true"`.
+- **Not tried:** a real download from YouTube (the user tries the first one).
+
 ### 2026-12-16: Light mode (low-spec), detected by itself
 
 - **Tiers.** `src/perf.rs`: Full or Light. Automatic (the default) is Light when the window is drawn by the CPU

@@ -76,7 +76,7 @@ Rectangle {
         spacing: 3
         Text {
             width: parent.width
-            text: card.next ? card.next.title : ""
+            text: card.next ? card.view.titleOf(card.next) : ""
             color: Theme.text
             wrapMode: Text.WordWrap
             maximumLineCount: 2

@@ -17,7 +17,8 @@ Item {
     required property var dj
     // The Kinora account's devices (Kinora Connect): "Continue from <device>".
     property var connect: null
-    // What Settings › Watch keeps (the window's): `sponsorSkip`, `sponsorAsk`.
+    // What Settings › Watch keeps (the window's): `sponsorSkip`, `sponsorAsk`,
+    // `hideShorts`, `hideWatched`, `dearrow`, `offlineQuality`, `offlineLimit`.
     property var options: null
     // On screen: the mode is Watch and the window is seen.
     property bool active: true
@@ -31,7 +32,7 @@ Item {
     // A video starts to sound: the music has to stop.
     signal soundTaken()
 
-    // "home", "subs" or "history".
+    // "home", "subs", "history", or "offline" (the saved videos, from Home's shelf).
     property string section: "home"
     // "browse" or "player".
     property string page: "browse"
@@ -90,6 +91,32 @@ Item {
     // The segments of the videos that were opened: { id: [{ start, end, category }] }.
     property var sponsorMap: ({})
     property var sponsorAsked: ({})
+
+    // Videos saved to this computer ("Save offline"): all that the
+    // controller says of them, and by video: { state ("queued", "downloading",
+    // "done", "failed"), progress, line, size, ... }.
+    property var offlineAll: ({ list: [], bytes: 0, size: "", count: 0, watched: 0, waiting: "", folder: "" })
+    property var offline: ({})
+    // Without a connection Home shows the saved videos alone.
+    readonly property bool online: watch.online
+
+    // Feed switches (Settings › Watch). Shorts stay out unless it says otherwise.
+    readonly property bool hideShorts: options ? options.hideShorts !== false : true
+    readonly property bool hideWatched: options ? options.hideWatched === true : false
+    // DeArrow's titles in place of YouTube's: { id: title }; "Show original
+    // title" holds for a video until the app closes.
+    readonly property bool dearrow: options ? options.dearrow === true : false
+    property var titles: ({})
+    property var originals: ({})
+
+    // The sleep timer: "" (off), "end" (the end of this video) or minutes;
+    // `sleepAt` is when it pauses, `fade` how loud the last seconds are.
+    property string sleepKind: ""
+    property real sleepAt: 0
+    property real sleepLeft: 0
+    property real fade: 1
+    // Space is held down (a short press plays or pauses, a long one is 2×).
+    property bool spaceDown: false
 
     // A video another device of the account has, or had in the last 12 hours,
     // with `now`: where it is by now. Null when there is none to offer.
@@ -190,6 +217,168 @@ Item {
 
     function say(text) {
         notice.say(text);
+    }
+
+    // ------------------------------------------------ saved to this computer
+    function takeOffline() {
+        const all = thing(watch.offlineJson);
+        if (!Array.isArray(all.list))
+            return;
+        const by = {};
+        for (const saved of all.list)
+            by[saved.id] = saved;
+        offlineAll = all;
+        offline = by;
+    }
+
+    function clipJson(c) {
+        return JSON.stringify({ id: c.vid, title: c.title, channel: c.channel, channel_id: c.channelId, thumb: c.thumb, seconds: c.seconds,
+                                views: c.views >= 0 ? c.views : null, age: c.age, live: c.live });
+    }
+
+    function saveOffline(c) {
+        if (!c || !c.vid)
+            return;
+        // (Its own picture, not a copy on this disk from an earlier save.)
+        watch.saveOffline(clipJson(c), options ? options.offlineQuality : 0, options ? options.offlineLimit : 0, prefs.captions ? prefs.captionLang : "");
+    }
+
+    // A video's offline rows, the same in its card's menu and in the player's:
+    // "Save offline" until it is saved; then "Cancel download" while it
+    // comes, "Remove download" once it is here, and "Retry" when it failed.
+    function offlineEntries(c) {
+        if (!c || !c.vid || c.live)
+            return [];
+        const saved = offline[c.vid];
+        if (!saved)
+            return [{ icon: "download", label: "Save offline", note: "", act: () => view.saveOffline(c) }];
+        const rows = [];
+        if (saved.state === "failed")
+            rows.push({ icon: "refresh", label: "Retry download", note: saved.line, act: () => watch.retryOffline(c.vid) });
+        rows.push({ icon: "trash", grave: true, note: saved.state === "failed" ? "" : saved.line,
+                    label: saved.state === "queued" || saved.state === "downloading" ? "Cancel download" : "Remove download",
+                    act: () => watch.removeOffline(c.vid) });
+        return rows;
+    }
+
+    // ---------------------------------------------------------------- titles
+    // A video's title as shown: DeArrow's when it is on and has one.
+    function titleOf(c) {
+        if (!c)
+            return "";
+        const other = dearrow && !originals[c.vid] ? titles[c.vid] : undefined;
+        return other || c.title || "";
+    }
+
+    function hasOtherTitle(c) {
+        return dearrow && c && titles[c.vid] !== undefined && titles[c.vid] !== c.title;
+    }
+
+    function toggleOriginal(vid) {
+        const now = Object.assign({}, originals);
+        if (now[vid])
+            delete now[vid];
+        else
+            now[vid] = true;
+        originals = now;
+    }
+
+    function titleEntries(c) {
+        if (!hasOtherTitle(c))
+            return [];
+        return [{ icon: "title", label: originals[c.vid] ? "Show DeArrow title" : "Show original title", note: "", act: () => view.toggleOriginal(c.vid) }];
+    }
+
+    // ------------------------------------------------- speed, by channel
+    // The speed a channel's videos were last watched at (1 when none was picked).
+    function speedFor(channelId) {
+        const kept = channelId ? thing(prefs.channelSpeeds)[channelId] : undefined;
+        return kept > 0 ? kept : 1;
+    }
+
+    function keepSpeed(channelId, value) {
+        if (!channelId)
+            return;
+        const all = thing(prefs.channelSpeeds);
+        if (value === 1)
+            delete all[channelId];
+        else
+            all[channelId] = value;
+        // (The latest two hundred channels: a list that never grows for ever.)
+        const ids = Object.keys(all);
+        for (const old of ids.slice(0, Math.max(0, ids.length - 200)))
+            delete all[old];
+        prefs.channelSpeeds = JSON.stringify(all);
+    }
+
+    // Where "Save this frame" writes (KQ_PICTURES says so instead, in development).
+    readonly property string picturesDir: dj.env("KQ_PICTURES").length > 0 ? dj.env("KQ_PICTURES")
+        : String(StandardPaths.writableLocation(StandardPaths.PicturesLocation)).replace(/^file:\/\//, "")
+
+    function applyOptions() {
+        watch.options(hideShorts, hideWatched, dearrow, sponsorOn);
+    }
+    onHideShortsChanged: applyOptions()
+    onHideWatchedChanged: applyOptions()
+    onDearrowChanged: applyOptions()
+    onSponsorOnChanged: applyOptions()
+
+    // ------------------------------------------------------------- the link
+    // The link to the video that plays, at this moment once it is under way.
+    function copyLink(fromStart, deck, clip) {
+        const of = clip || current;
+        if (!of)
+            return;
+        const at = Math.floor((deck || stage).position);
+        const moment = !fromStart && at > 10;
+        clipboard.text = "https://youtu.be/" + of.vid + (moment ? "?t=" + at + "s" : "");
+        clipboard.selectAll();
+        clipboard.copy();
+        say(moment ? "Link copied, at " + Theme.clock(at) : "Link copied");
+    }
+
+    // ------------------------------------------------------ the sleep timer
+    // "" turns it off; "end" pauses at the end of the video; else minutes.
+    function setSleep(kind) {
+        sleepKind = kind;
+        fade = 1;
+        sleepAt = kind.length > 0 && kind !== "end" ? Date.now() + Number(kind) * 60000 : 0;
+        sleepLeft = sleepAt > 0 ? Number(kind) * 60 : 0;
+        if (kind.length > 0)
+            say(kind === "end" ? "Pauses at the end of this video" : "Pauses in " + kind + " minutes");
+    }
+
+    readonly property string sleepWord: sleepKind.length === 0 ? "Off" : (sleepKind === "end" ? "End of video" : Math.max(1, Math.ceil(sleepLeft / 60)) + " min left")
+
+    // The time is up: the sound is down already; everything pauses.
+    function fallAsleep() {
+        sleepKind = "";
+        sleepAt = 0;
+        stage.stay = true;
+        stage.setPlaying(false);
+        if (split)
+            sidePane.setPlaying(false);
+        fade = 1;
+        say("Sleep timer: paused");
+    }
+
+    // ------------------------------------------------------ hold for 2×
+    // Space went down: a long press is 2× until it comes up, a short one plays or pauses.
+    function spacePressed() {
+        view.forceActiveFocus();
+        spaceDown = true;
+        spaceHold.restart();
+    }
+
+    function spaceReleased() {
+        if (!spaceDown)
+            return;
+        spaceDown = false;
+        spaceHold.stop();
+        if (deckNow.holding)
+            deckNow.hold(false);
+        else
+            deckNow.toggle();
     }
 
     // --------------------------------------------------- sponsor segments
@@ -586,7 +775,7 @@ Item {
         const at = item.mapToItem(view, x, y);
         pointer.x = at.x;
         pointer.y = at.y;
-        const entries = [{ icon: "tab-add", label: "Open in new tab", act: () => view.openInTab(c) }];
+        let entries = [{ icon: "tab-add", label: "Open in new tab", act: () => view.openInTab(c) }];
         if (hasVideo && canSplit)
             entries.push({ icon: "split", label: "Watch side by side", act: () => {
                 const key = view.openInTab(c);
@@ -594,6 +783,7 @@ Item {
                     view.splitWith(key);
             } });
         entries.push({ icon: "play-next", label: "Play next", act: () => view.playNext(c) });
+        entries = entries.concat(offlineEntries(c), titleEntries(c));
         menu.openFor(pointer, entries);
     }
 
@@ -976,7 +1166,27 @@ Item {
     }
     // (The view goes, in development on a live reload: the media controls are not its any more.)
     Component.onDestruction: watch.sessionEnd()
+    // (Space comes up: see `spacePressed`. A key that repeats is still down.)
+    Keys.onReleased: event => {
+        if (event.key === Qt.Key_Space && !event.isAutoRepeat && spaceDown) {
+            spaceReleased();
+            event.accepted = true;
+        }
+    }
+    // (The window is left with Space down: its release goes elsewhere.)
+    onActiveFocusChanged: {
+        if (!activeFocus && spaceDown) {
+            spaceDown = false;
+            spaceHold.stop();
+            if (deckNow.holding)
+                deckNow.hold(false);
+        }
+    }
     Component.onCompleted: {
+        // (Before the first list is asked for: what is left out of them.)
+        applyOptions();
+        takeOffline();
+        titles = thing(watch.titlesJson);
         if (active)
             watch.open();
         progress = thing(watch.progressJson);
@@ -1002,6 +1212,8 @@ Item {
         property real splitRatio: 0.5
         // The "Continue from <device>" that was closed (device and video).
         property string continueHidden: ""
+        // The speed each channel was last watched at: `{ channelId: speed }` as JSON.
+        property string channelSpeeds: "{}"
     }
 
     // The second player of a split sees this where the first sees the view:
@@ -1017,6 +1229,15 @@ Item {
         readonly property int queueAt: -1
         readonly property bool canGoBack: false
         readonly property bool theater: false
+        readonly property real fade: view.fade
+        readonly property string sleepWord: view.sleepWord
+        readonly property string sleepKind: view.sleepKind
+        readonly property var offline: view.offline
+        function setSleep(kind) { view.setSleep(kind); }
+        function offlineEntries(c) { return view.offlineEntries(c); }
+        function titleEntries(c) { return view.titleEntries(c); }
+        function titleOf(c) { return view.titleOf(c); }
+        function copyLink(fromStart) { view.copyLink(fromStart, sidePane, sideView.current); }
         function say(text) { view.say(text); }
         function soundTaken() { view.soundTaken(); }
         function toggleFullscreen() { view.toggleFullscreen(); }
@@ -1029,6 +1250,33 @@ Item {
         function forceActiveFocus() { view.forceActiveFocus(); }
     }
 
+    // (The way to the clipboard from QML: a text that is never shown.)
+    TextEdit { id: clipboard; visible: false }
+    Timer { id: spaceHold; interval: 320; onTriggered: if (view.spaceDown) view.deckNow.hold(true) }
+    // The connection, looked at now and then while the mode shows.
+    Timer { interval: 6000; repeat: true; running: view.active; triggeredOnStart: true; onTriggered: watch.checkNetwork() }
+    // The sleep timer counts down; its last seconds fade the sound out.
+    Timer {
+        readonly property real fadeFor: 6
+        interval: 250
+        repeat: true
+        running: view.sleepKind.length > 0 && view.hasVideo
+        onTriggered: {
+            let left;
+            if (view.sleepKind === "end") {
+                // (Only while it plays towards its end; a video that has no end has none.)
+                left = stage.ready && !stage.live && stage.duration > 0 ? stage.duration - stage.position : 1e9;
+                if (stage.ended)
+                    left = 0;
+            } else {
+                left = (view.sleepAt - Date.now()) / 1000;
+                view.sleepLeft = Math.max(0, left);
+            }
+            view.fade = Math.max(0, Math.min(1, left / fadeFor));
+            if (left <= 0.15)
+                view.fallAsleep();
+        }
+    }
     Timer { id: late; interval: 220; onTriggered: view.frozen(null) }
     // (What another device has moves on: looked at again now and then while Home shows.)
     Timer { interval: 20000; repeat: true; running: view.active && view.page === "browse" && view.connect !== null; onTriggered: view.clock = Date.now() }
@@ -1042,6 +1290,8 @@ Item {
         id: watch
         onNotice: text => notice.say(text)
         onProgressJsonChanged: view.progress = view.thing(progressJson)
+        onOfflineJsonChanged: view.takeOffline()
+        onTitlesJsonChanged: view.titles = view.thing(titlesJson)
         onPlayStateChanged: {
             if (playState === "ready") {
                 view.play = view.thing(playJson);
@@ -1092,7 +1342,9 @@ Item {
     // ------------------------------------------------------------ the keys
     // YouTube's, as far as they go. Letters and digits only while nothing is typed.
     // In a split they act on the half that has the keys (`deckNow`).
-    Shortcut { sequences: ["K", "Space"]; enabled: view.keysOn && view.hasVideo; onActivated: view.deckNow.toggle() }
+    Shortcut { sequence: "K"; enabled: view.keysOn && view.hasVideo; onActivated: view.deckNow.toggle() }
+    // (Space plays or pauses when it comes up; held, it is 2× until then.)
+    Shortcut { sequence: "Space"; autoRepeat: false; enabled: view.keysOn && view.hasVideo; onActivated: view.spacePressed() }
     Shortcut { sequence: "J"; enabled: view.keysOn && view.hasVideo; onActivated: view.deckNow.jump(-10) }
     Shortcut { sequence: "L"; enabled: view.keysOn && view.hasVideo; onActivated: view.deckNow.jump(10) }
     Shortcut { sequence: "Left"; enabled: view.keysOn && view.watching; onActivated: view.deckNow.jump(-5) }
@@ -1166,7 +1418,7 @@ Item {
             { key: "subs", icon: "subscriptions", label: "Subscriptions", badge: 0 },
             { key: "history", icon: "history", label: "History", badge: 0 }
         ]
-        current: view.paging || view.searching ? "" : view.section
+        current: view.paging || view.searching ? "" : (view.section === "offline" ? "home" : view.section)
         foot: watch.demo ? "Made-up videos" : (watch.signedIn ? "YouTube account" : "No YouTube account")
         footNote: watch.demo ? "Nothing is asked of YouTube" : (watch.signedIn ? "Feeds only. Playback is anonymous" : "Search works without one")
         onPicked: key => view.go(key)
@@ -1470,7 +1722,9 @@ Item {
     // `split:N`), `swap`, `ratio:0.6`, `side:main|side` (the keys and the sound),
     // `lock`, `unsplit`, `key:toggle|jump:N|seek:N` (on the half with the keys);
     // `undo` (the last sponsor skip), `skip` (the offered one), `continue` (from the other device),
-    // `menu-card` (the menu of a video's card), `drag:N` (a tab held over the split's edge).
+    // `menu-card` (the menu of a video's card), `drag:N` (a tab held over the split's edge);
+    // offline: `save:ID`, `unsave:ID`, `retry:ID`, `section:offline`; `hold` / `hold:off` (2×),
+    // `space:MS` (Space held that long), `sleep:end|15|off`, `frame` (saves the picture), `copy` / `copy:start`.
     Timer {
         id: script
         property var steps: []
@@ -1582,6 +1836,26 @@ Item {
                     view.continueFrom(view.watchOffer.key);
             } else if (what === "menu-card")
                 view.menuFor(view, view.width * 0.55, view.height * 0.4, view.norm({ id: arg, title: "A video" }));
+            else if (what === "save")
+                view.saveOffline(script.clip(arg));
+            else if (what === "unsave")
+                watch.removeOffline(arg);
+            else if (what === "retry")
+                watch.retryOffline(arg);
+            else if (what === "hold")
+                view.deckNow.hold(arg !== "off");
+            else if (what === "sleep")
+                view.setSleep(arg === "off" ? "" : arg);
+            else if (what === "frame")
+                stage.saveFrame();
+            else if (what === "copy")
+                view.copyLink(arg === "start");
+            else if (what === "space") {
+                // (As the key does it: down, held for so many ms, up.)
+                view.spacePressed();
+                spaceUp.interval = Number(arg) || 60;
+                spaceUp.restart();
+            }
             else if (what === "drag") {
                 view.dragKey = arg.length > 0 ? view.tabs[Number(arg)].key : "";
                 view.dragAt = Qt.point(view.width - 160, view.height * 0.5);
@@ -1590,6 +1864,7 @@ Item {
                 start();
         }
     }
+    Timer { id: spaceUp; onTriggered: view.spaceReleased() }
     QtObject { id: pendingQueue; property string listId }
     Connections {
         target: watch

@@ -19,7 +19,9 @@ Item {
     activeFocusOnTab: true
 
     Accessible.role: Accessible.Button
-    Accessible.name: video.title + ", " + video.channel
+    Accessible.name: view.titleOf(video) + ", " + video.channel
+    // The row shows: its DeArrow title is asked for, once (never while that is off).
+    Component.onCompleted: if (view.dearrow) view.controller.wantTitle(video.vid)
     Keys.onReturnPressed: activated()
     Keys.onSpacePressed: activated()
 
@@ -113,7 +115,7 @@ Item {
 
         Text {
             width: parent.width
-            text: row.video.title
+            text: row.view.titleOf(row.video)
             color: row.current ? Theme.accent : Theme.text
             wrapMode: Text.WordWrap
             maximumLineCount: 2

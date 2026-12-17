@@ -106,6 +106,14 @@ clips.append({"id": "blocked-demo", "title": "A video YouTube only plays signed 
 clips.append({"id": "broken-demo", "title": "A video whose stream is gone", "channel": channels[3][1], "channel_id": channels[3][0],
               "thumb": "thumb-9.jpg", "seconds": 40, "views": 310, "age": "6 years ago", "live": False,
               "renditions": {"720": "gone-720.mp4"}, "audio": ""})
+# Two Shorts among the subscriptions (left out unless Settings says otherwise), and one that makes YouTube push back.
+for n, title in enumerate(["When the kettle whistles #shorts", "A knife through paper, in slow motion #shorts"]):
+    clips.append({"id": f"short-{n}-c", "title": title, "channel": channels[n][1], "channel_id": channels[n][0], "thumb": f"thumb-{20 + n}.jpg",
+                  "seconds": 42, "views": 880000 * (n + 1), "age": "6 hours ago", "live": False, "short": True, "description": title,
+                  "renditions": {"720": "c-720.mp4", "360": "c-360.mp4"}, "audio": "c.m4a", "captions": [], "segments": []})
+clips.append({"id": "botcheck-demo", "title": "A video YouTube answers with a robot check", "channel": channels[5][1], "channel_id": channels[5][0],
+              "thumb": "thumb-14.jpg", "seconds": 300, "views": 5100, "age": "1 month ago", "live": False,
+              "renditions": {"720": "b-720.mp4"}, "audio": "b.m4a"})
 feed = {
     "clips": clips,
     "channels": [{"id": c[0], "name": c[1], "handle": c[2], "subscribers": c[3], "avatar": f"avatar-{i}.jpg", "banner": "banner.jpg", "about": c[4]}
@@ -116,7 +124,7 @@ feed = {
         {"id": "PLdemo-space", "title": "Space, in order", "thumb": "thumb-5.jpg", "owner": "Low Orbit", "count": 4,
          "clips": [clips[i]["id"] for i in (5, 11, 17, 23)]},
     ],
-    "subscriptions": [clips[i]["id"] for i in (1, 4, 6, 9, 13, 16, 19, 22, 2, 10)],
+    "subscriptions": ["short-0-c"] + [clips[i]["id"] for i in (1, 4, 6, 9)] + ["short-1-c"] + [clips[i]["id"] for i in (13, 16, 19, 22, 2, 10)],
     "later": [clips[i]["id"] for i in (11, 3, 20, 7)],
 }
 with open(out + "/feed.json", "w") as f:

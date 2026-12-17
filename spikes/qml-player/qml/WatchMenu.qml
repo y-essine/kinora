@@ -1,22 +1,25 @@
 import QtQuick
 
-// The player's menu, over the picture's corner: quality, speed, captions and
-// whether the next video starts by itself. One list, and one more behind
-// each line of it.
+// The player's menu, over the picture's corner: quality, speed, captions,
+// whether the next video starts by itself, the sleep timer, and what can be
+// done with this video (save it offline, save this frame, its link from the
+// start). One list, and one more behind each line of a choice.
 Rectangle {
     id: menu
 
     required property var stage
     required property var view
-    // "" (closed), "main", "quality", "speed" or "captions".
+    // "" (closed), "main", "quality", "speed", "captions" or "sleep".
     property string pane
     readonly property bool open: pane.length > 0
 
     readonly property var heights: view.play.heights || []
     readonly property int playing: view.play.height || 0
     // What the quality line says: the choice, and what it comes to.
-    readonly property string qualityNow: view.saved.quality === 0 || heights.indexOf(view.saved.quality) < 0
-        ? "Auto" + (playing > 0 ? " (" + playing + "p)" : "") : playing + "p"
+    readonly property string qualityNow: stage.offline ? (playing > 0 ? playing + "p · Offline" : "Offline")
+        : (view.saved.quality === 0 || heights.indexOf(view.saved.quality) < 0 ? "Auto" + (playing > 0 ? " (" + playing + "p)" : "") : playing + "p")
+    // No taller than the picture leaves room for: the list scrolls then.
+    readonly property real listRoom: Math.max(160, stage.height - 78 - 40)
     readonly property string captionNow: stage.caption >= 0 && stage.captions[stage.caption] ? stage.captionLabel(stage.captions[stage.caption]) : "Off"
     // The captions' other languages are listed (under "More languages").
     property bool moreOpen: false
@@ -96,10 +99,13 @@ Rectangle {
         property bool choice: false
         property bool chosen: false
         property bool more: false
+        // A quiet word under the label (where a download stands).
+        property string sub
+        property bool grave: false
         signal activated()
 
         width: parent.width
-        height: 40
+        height: sub.length > 0 ? 50 : 40
         activeFocusOnTab: true
         Accessible.role: Accessible.MenuItem
         Accessible.name: label + (value.length > 0 ? ": " + value : "")
@@ -120,14 +126,25 @@ Rectangle {
             visible: line.icon.length > 0 || line.choice
             name: line.choice ? (line.chosen ? "check" : "") : line.icon
             size: 18
-            color: line.choice ? Theme.accent : Theme.textDim
+            color: line.choice ? Theme.accent : (line.grave ? Theme.danger : Theme.textDim)
         }
-        Text {
-            anchors { left: parent.left; leftMargin: 48; verticalCenter: parent.verticalCenter }
-            text: line.label
-            color: Theme.text
-            font.pixelSize: 14
-            font.weight: line.chosen ? Font.Bold : Font.Medium
+        Column {
+            anchors { left: parent.left; leftMargin: 48; right: parent.right; rightMargin: 14; verticalCenter: parent.verticalCenter }
+            spacing: 1
+            Text {
+                text: line.label
+                color: line.grave ? Theme.danger : Theme.text
+                font.pixelSize: 14
+                font.weight: line.chosen ? Font.Bold : Font.Medium
+            }
+            Text {
+                visible: line.sub.length > 0
+                width: parent.width
+                elide: Text.ElideRight
+                text: line.sub
+                color: Theme.textFaint
+                font.pixelSize: 12
+            }
         }
         Text {
             anchors { right: parent.right; rightMargin: line.more ? 36 : 18; verticalCenter: parent.verticalCenter }
@@ -181,9 +198,21 @@ Rectangle {
         width: parent.width
 
         // ---------------------------------------------------------- the list
-        Column {
+        Flickable {
+            SmoothScroll {}
+            id: mainList
             width: parent.width
+            height: Math.min(list.height, menu.listRoom)
+            contentHeight: list.height
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            interactive: contentHeight > height
             visible: menu.pane === "main" || menu.pane === ""
+            onVisibleChanged: contentY = 0
+
+        Column {
+            id: list
+            width: parent.width
 
             Line { icon: "tune"; label: "Quality"; value: menu.qualityNow; more: true; onActivated: menu.pane = "quality" }
             Line { icon: "speed"; label: "Speed"; value: menu.stage.speed === 1 ? "Normal" : menu.stage.speed + "×"; more: true; onActivated: menu.pane = "speed" }
@@ -205,6 +234,75 @@ Rectangle {
                     on: menu.view.saved.autoplay
                     name: "Autoplay next"
                     onFlipped: on => menu.view.saved.autoplay = on
+                }
+            }
+            Line { icon: "clock"; label: "Sleep timer"; value: menu.view.sleepWord; more: true; onActivated: menu.pane = "sleep" }
+
+            Item {
+                width: parent.width
+                height: 9
+                Rectangle { anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 12 }
+                    height: 1
+                    color: Theme.line
+                }
+            }
+            // Save offline, or where its download stands (see WatchView.offlineEntries).
+            Repeater {
+                model: menu.open ? menu.view.offlineEntries(menu.view.current) : []
+                Line {
+                    required property var modelData
+                    required property int index
+                    icon: modelData.icon
+                    label: modelData.label
+                    sub: modelData.note || ""
+                    grave: modelData.grave === true
+                    onActivated: {
+                        // (From the list itself: a model's copy of an entry does not carry its function.)
+                        const act = menu.view.offlineEntries(menu.view.current)[index].act;
+                        menu.pane = "";
+                        act();
+                    }
+                }
+            }
+            Line { icon: "image"; label: "Save this frame"; onActivated: { menu.pane = ""; menu.stage.saveFrame(); } }
+            Line {
+                visible: menu.stage.position > 10 && !menu.stage.live
+                icon: "link"
+                label: "Copy link from start"
+                onActivated: { menu.pane = ""; menu.view.copyLink(true); }
+            }
+            Repeater {
+                model: menu.open ? menu.view.titleEntries(menu.view.current) : []
+                Line {
+                    required property var modelData
+                    icon: modelData.icon
+                    label: modelData.label
+                    onActivated: {
+                        const act = menu.view.titleEntries(menu.view.current)[0].act;
+                        menu.pane = "";
+                        act();
+                    }
+                }
+            }
+        }
+        }
+
+        // -------------------------------------------------------- sleep timer
+        Column {
+            width: parent.width
+            visible: menu.pane === "sleep"
+
+            Head { label: "Sleep timer" }
+            Item { width: 1; height: 4 }
+            Repeater {
+                model: [{ key: "", label: "Off" }, { key: "end", label: "End of video" }, { key: "15", label: "15 min" }, { key: "30", label: "30 min" }, { key: "60", label: "60 min" }]
+                Line {
+                    required property var modelData
+                    choice: true
+                    chosen: menu.view.sleepKind === modelData.key
+                    label: chosen && modelData.key.length > 0 && modelData.key !== "end" ? menu.view.sleepWord : modelData.label
+                    height: 36
+                    onActivated: { menu.view.setSleep(modelData.key); menu.pane = ""; }
                 }
             }
         }
