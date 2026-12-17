@@ -62,7 +62,8 @@ menu, a key or a hold, Settings › Watch, or a shelf that only shows when it ha
 - **Copy link** is at this moment (`?t=123s`) once past 10 s; *Copy link from start* in the menu.
 - **Save this frame:** the menu; a PNG in Pictures, said in a toast. mpv's own screenshot
   (`MpvItem::saveFrame`, the video's size) first; where mpv refuses, the picture as it is drawn
-  (`grabToImage`, the player's size).
+  (`grabToImage`, the player's size). On this laptop mpv refuses ("error running command" with
+  `vo=libmpv`), so for now the PNG is the player's size. To do: find out why, for the full size.
 - **Hide Shorts** (on, also when never written) and **Hide watched** (off) in Settings › Watch:
   `kinora-core` now marks Shorts (`Clip.short`, from the iPhone branch) and the lists are
   filtered here (`watch::listed`).
@@ -70,7 +71,10 @@ menu, a key or a hold, Settings › Watch, or a shelf that only shows when it ha
   week, never in the way of the UI; *Show original title* in both menus. Titles only.
 - **Why every build started again:** `build.rs` wrote `kq_extras.qrc` and the baked shaders on
   every run, and cxx-qt lists them as `rerun-if-changed`: always newer than the run, so the app
-  was built anew each time. They are now written only when they differ (`keep`).
+  was built anew each time. They are now written only when they differ (`keep`). A second
+  cause showed once that one was gone: cxx-qt walks the whole crate for headers and lists every
+  folder, `target/dev` included, where the tests and fixtures make folders, so any test run made
+  the next build start again. It now looks in `cpp/` only (`crate_include_root`).
 - Scenes: `save:ID`, `unsave:ID`, `retry:ID`, `section:offline`, `hold`, `space:MS`, `sleep:end`,
   `frame`, `copy`; `KQ_ONLINE=no`, `KQ_OFFLINE_SLOW=MS`, `KQ_WATCH_INI="dearrow=true"`.
 - **Not tried:** a real download from YouTube (the user tries the first one).

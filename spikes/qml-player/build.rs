@@ -123,6 +123,11 @@ fn main() {
         .cpp_file("cpp/mpv_item.h")
         .cpp_file("cpp/mpv_item.cpp")
         .cpp_file("cpp/net_cache.cpp")
+        // Only `cpp/` has headers. Left to itself cxx-qt walks the whole crate
+        // for them and lists every folder for Cargo, `target/dev` too, where
+        // the tests and the fixtures make folders: after any test run the app
+        // was built anew.
+        .crate_include_root(Some("cpp".to_owned()))
         .qrc(&extras);
 
     // Keeping the screen awake during a video asks the Wayland compositor on
