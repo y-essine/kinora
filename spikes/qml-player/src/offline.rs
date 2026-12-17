@@ -431,7 +431,7 @@ impl Offline {
             s.not_before = None;
         });
         if found {
-            *locked(&self.shared.held_until) = None;
+            self.shared.hold(None);
             self.shared.keep();
             self.shared.tell();
             self.shared.poke();
@@ -603,6 +603,31 @@ impl Shared {
         if dirty {
             self.keep();
         }
+        // A pause YouTube asked for outlasts a restart: closing the app is no way around it.
+        let until = std::fs::read_to_string(self.hold_path()).ok().and_then(|text| text.trim().parse::<u64>().ok()).unwrap_or(0);
+        let left = until.saturating_sub(crate::library::now()).min(self.pace.held.as_secs());
+        if left > 0 {
+            *locked(&self.held_until) = Some(Instant::now() + Duration::from_secs(left));
+        } else {
+            let _ = std::fs::remove_file(self.hold_path());
+        }
+    }
+
+    fn hold_path(&self) -> PathBuf {
+        self.dir.join("held")
+    }
+
+    /// Nothing is asked of YouTube for `long` (kept on the disk too); `None` ends that.
+    fn hold(&self, long: Option<Duration>) {
+        *locked(&self.held_until) = long.map(|long| Instant::now() + long);
+        match long {
+            Some(long) => {
+                let _ = std::fs::write(self.hold_path(), (crate::library::now() + long.as_secs()).to_string());
+            }
+            None => {
+                let _ = std::fs::remove_file(self.hold_path());
+            }
+        }
     }
 
     /// Written beside and moved in: a reader never sees half a file.
@@ -682,8 +707,8 @@ impl Shared {
                 self.wait_for(Waiting::Held);
                 return Step::Sleep(until - now);
             }
+            self.hold(None);
         }
-        *locked(&self.held_until) = None;
         queued.sort_by_key(|s| s.at);
         let Some(next) = queued.iter().find(|s| s.not_before.is_none_or(|at| at <= now)) else {
             self.wait_for(Waiting::Nothing);
@@ -742,7 +767,7 @@ impl Shared {
 
     /// YouTube pushed back: this one failed, and nothing more is asked for hours.
     fn pushed_back(&self, id: &str) {
-        *locked(&self.held_until) = Some(Instant::now() + self.pace.held);
+        self.hold(Some(self.pace.held));
         self.failed(id, "YouTube wants to check that this is not a robot. Downloads are paused for a while");
         crate::devlog::line("watch", "offline: YouTube pushed back, the queue stops");
     }
@@ -1301,6 +1326,15 @@ mod tests {
         assert!(failed[0].error.contains("not a robot"));
         assert_eq!(offline.line(&waits[0]), "Paused: YouTube asked for a check");
         assert_eq!(rig.server.knobs.requests.load(Ordering::SeqCst), 0);
+        // Closing the app is no way around it: the pause is still on after a restart...
+        drop(offline);
+        let offline = rig.open();
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!((offline.waiting(), rig.finds.load(Ordering::SeqCst)), (Waiting::Held, 1));
+        // ...until Retry is pressed.
+        *locked(&rig.miss) = None;
+        offline.retry(&failed[0].clip.id);
+        until("both to come", || offline.list().iter().all(|s| s.state == State::Done));
 
         // Too many requests from the files' server is the same push back.
         let rig = Rig::new("bot-429");

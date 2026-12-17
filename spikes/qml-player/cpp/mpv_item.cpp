@@ -476,7 +476,10 @@ bool MpvItem::saveFrame(const QString &path)
 {
     const QByteArray file = path.toUtf8();
     const char *command[] = {"screenshot-to-file", file.constData(), "video", nullptr};
-    return mpv_command(m_mpv.get(), command) >= 0;
+    const int result = mpv_command(m_mpv.get(), command);
+    if (result < 0)
+        qWarning("Watch: the frame was not saved by mpv: %s", mpv_error_string(result));
+    return result >= 0;
 }
 
 void MpvItem::seek(double seconds)
