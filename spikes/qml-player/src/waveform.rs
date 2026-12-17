@@ -1076,6 +1076,36 @@ pub fn connection_is_metered() -> bool {
     network_manager().is_some_and(|(metered, name, kind)| metered_of(metered, &name, &kind))
 }
 
+/// Whether there is a connection at all, as NetworkManager has it (its
+/// `State`: 50 and up is connected, here or further). `KQ_ONLINE=yes|no` says
+/// so instead. Not known (no NetworkManager): there is one.
+pub fn connection_is_up() -> bool {
+    if let Ok(said) = std::env::var("KQ_ONLINE") {
+        return !matches!(said.as_str(), "no" | "0" | "false");
+    }
+    network_state().is_none_or(up_of)
+}
+
+/// NetworkManager's states: 10 asleep, 20 disconnected, 30 disconnecting,
+/// 40 connecting, 50 to 70 connected. 0 is "unknown": taken as connected.
+pub fn up_of(state: u32) -> bool {
+    !(10..50).contains(&state)
+}
+
+#[cfg(target_os = "linux")]
+fn network_state() -> Option<u32> {
+    use zbus::blocking::{Connection, Proxy};
+    const NAME: &str = "org.freedesktop.NetworkManager";
+    let bus = Connection::system().ok()?;
+    let manager = Proxy::new(&bus, NAME, "/org/freedesktop/NetworkManager", NAME).ok()?;
+    manager.get_property("State").ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn network_state() -> Option<u32> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1084,6 +1114,16 @@ mod tests {
 
     use super::*;
     use crate::engine::api::Pcm;
+
+    #[test]
+    fn a_connection_is_up_unless_network_manager_says_it_is_not() {
+        for down in [10, 20, 30, 40] {
+            assert!(!up_of(down));
+        }
+        for up in [0, 50, 60, 70] {
+            assert!(up_of(up));
+        }
+    }
 
     #[test]
     fn a_hotspot_counts_its_data_even_unmarked() {

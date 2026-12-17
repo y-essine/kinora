@@ -105,6 +105,10 @@ public:
     Q_INVOKABLE void addSubtitle(const QString &url, const QString &title, const QString &lang);
     /// Sets any mpv property by name (`user-agent`, `panscan`, `hls-bitrate`, ...).
     Q_INVOKABLE void setOption(const QString &name, const QString &value);
+    /// Writes the picture that shows now to `path` (its extension picks the
+    /// format), as the video has it: no captions, no controls, its own size.
+    /// Whether it was written.
+    Q_INVOKABLE bool saveFrame(const QString &path);
     /// The renderer exists, or is gone (told by the render thread, queued). A
     /// file asked for before there is one waits for it: without something to
     /// draw into, mpv opens a file without its picture.

@@ -472,6 +472,13 @@ void MpvItem::setOption(const QString &name, const QString &value)
     mpv_set_property_string(m_mpv.get(), name.toUtf8().constData(), value.toUtf8().constData());
 }
 
+bool MpvItem::saveFrame(const QString &path)
+{
+    const QByteArray file = path.toUtf8();
+    const char *command[] = {"screenshot-to-file", file.constData(), "video", nullptr};
+    return mpv_command(m_mpv.get(), command) >= 0;
+}
+
 void MpvItem::seek(double seconds)
 {
     const QByteArray target = QByteArray::number(seconds, 'f', 3);

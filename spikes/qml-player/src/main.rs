@@ -61,6 +61,10 @@ mod vocal;
 #[allow(dead_code)]
 mod sponsor;
 #[allow(dead_code)]
+mod dearrow;
+#[allow(dead_code)]
+mod offline;
+#[allow(dead_code)]
 mod watch;
 #[allow(dead_code)]
 mod watch_bridge;

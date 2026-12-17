@@ -323,7 +323,7 @@ struct PartMap {
 }
 
 /// A pause somewhere between `least` and `most`, different each time.
-fn between(least: Duration, most: Duration) -> Duration {
+pub(crate) fn between(least: Duration, most: Duration) -> Duration {
     use std::hash::{BuildHasher, Hasher};
     let spread = most.saturating_sub(least).as_millis() as u64;
     if spread == 0 {
@@ -551,6 +551,44 @@ impl AudioCache {
                 job.cancel.store(true, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Stops the fetch of `id`, whatever it was for. What came is kept, to go on from.
+    pub fn cancel(&self, id: &str) {
+        if let Some(job) = self.inner().jobs.get(id) {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// `id` is being fetched.
+    pub fn fetching(&self, id: &str) -> bool {
+        self.inner().jobs.contains_key(id)
+    }
+
+    /// Deletes what there is of `id`: its whole file and anything partial.
+    /// (Not while it is being fetched: [`Self::cancel`] first.) Says how
+    /// many bytes of whole file went.
+    pub fn remove(&self, id: &str) -> u64 {
+        if !safe_id(id) {
+            return 0;
+        }
+        let freed = self.inner().complete.remove(id).map_or(0, |entry| {
+            let _ = std::fs::remove_file(&entry.path);
+            entry.size
+        });
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return freed };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.split_once('.').is_some_and(|(stem, _)| stem == id) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        freed
+    }
+
+    /// The ids of the whole files on disk.
+    pub fn whole(&self) -> Vec<String> {
+        self.inner().complete.keys().cloned().collect()
     }
 
     /// A song is being fetched (heard or coming up; not a pinned one in the background).

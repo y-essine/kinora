@@ -8,7 +8,7 @@
 //! with Watch mode's screen, the first time the mode is opened: a session
 //! that only plays music never builds it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use crate::engine::api::Command;
 use crate::library::{self, Tickets};
 use crate::media_session::video;
+use crate::offline;
 use crate::watch::{self, Backend, ChannelPage, Clip, Details, Found, Home, ListPage, Page, Play, Store, Watch};
 
 /// The feed stops growing here.
@@ -75,6 +76,15 @@ pub mod qobject {
         #[qproperty(QString, play_json)]
         /// The video's page (see `watch::Details`); `{}` until it is there.
         #[qproperty(QString, details_json)]
+        /// The videos saved to this computer: `{ list: [clip + state
+        /// ("queued", "downloading", "done", "failed"), progress, bytes,
+        /// size, height, error, line], bytes, size, count, watched, waiting
+        /// ("", "metered", "connection", "held"), folder }`.
+        #[qproperty(QString, offline_json)]
+        /// There is a connection (see `checkNetwork`).
+        #[qproperty(bool, online)]
+        /// DeArrow's titles, by video: `{ id: title }`; empty while it is off.
+        #[qproperty(QString, titles_json)]
         type WatchController = super::WatchControllerRust;
 
         /// More of the feed arrived: a JSON list to add at its end.
@@ -168,6 +178,32 @@ pub mod qobject {
         /// Connect), so one of them can go on with it. `stop` takes it back.
         #[qinvokable]
         fn share(self: &WatchController, position: f64, duration: f64, paused: bool);
+        /// What Settings › Watch says: Shorts and finished videos left out of
+        /// the lists, DeArrow's titles, and whether SponsorBlock is asked.
+        /// Until it is called, Shorts are hidden and the rest is off.
+        #[qinvokable]
+        fn options(self: Pin<&mut WatchController>, hide_shorts: bool, hide_watched: bool, dearrow: bool, sponsor: bool);
+        /// Saves a video to this computer (`clip` as JSON). `height`: the
+        /// download quality (0: Auto); `limit_gb`: the room offline videos
+        /// may take (0: no limit); `lang`: the caption language in use.
+        /// What happened is said by `notice`.
+        #[qinvokable]
+        fn save_offline(self: Pin<&mut WatchController>, clip: &QString, height: i32, limit_gb: i32, lang: &QString);
+        #[qinvokable]
+        fn retry_offline(self: Pin<&mut WatchController>, id: &QString);
+        /// Deletes a saved video, or stops its download.
+        #[qinvokable]
+        fn remove_offline(self: Pin<&mut WatchController>, id: &QString);
+        /// Deletes the saved videos that were watched to the end; says how many.
+        #[qinvokable]
+        fn remove_watched_offline(self: Pin<&mut WatchController>) -> i32;
+        /// Looks at the connection again, off this thread (`online`).
+        #[qinvokable]
+        fn check_network(self: Pin<&mut WatchController>);
+        /// A card with this video shows: its DeArrow title is asked for
+        /// unless known (never while DeArrow is off).
+        #[qinvokable]
+        fn want_title(self: &WatchController, id: &QString);
     }
 
     impl cxx_qt::Threading for WatchController {}
@@ -199,7 +235,13 @@ pub struct WatchControllerRust {
     play_error: QString,
     play_json: QString,
     details_json: QString,
+    offline_json: QString,
+    online: bool,
+    titles_json: QString,
 
+    hide_shorts: bool,
+    hide_watched: bool,
+    dearrow: bool,
     watch: Option<Arc<Watch>>,
     store: Store,
     opened: bool,
@@ -238,6 +280,7 @@ fn clip_of(json: &QString) -> Option<Clip> {
         views: clip["views"].as_u64(),
         age: text("age"),
         live: clip["live"].as_bool().unwrap_or(false),
+        short: clip["short"].as_bool().unwrap_or(false),
     };
     (!clip.id.is_empty()).then_some(clip)
 }
@@ -262,8 +305,29 @@ impl cxx_qt::Initialize for qobject::WatchController {
             idle(self.as_mut(), qs("idle"));
         }
         self.as_mut().set_seen_json(qs("{\"continue\":[],\"history\":[]}"));
+        self.as_mut().set_titles_json(qs("{}"));
+        self.as_mut().set_online(true);
+        // (Shorts stay out unless Settings says otherwise.)
+        self.as_mut().rust_mut().hide_shorts = true;
         self.as_mut().rust_mut().store = watch.store();
+        // A download moved on, a title arrived: told on this thread.
+        if let Some(offline) = watch.offline() {
+            let thread = std::sync::Mutex::new(self.qt_thread());
+            offline.on_change(move || {
+                if let Ok(thread) = thread.lock() {
+                    let _ = thread.queue(|controller| controller.show_offline());
+                }
+            });
+        }
+        let thread = std::sync::Mutex::new(self.qt_thread());
+        watch.dearrow().on_title(move || {
+            if let Ok(thread) = thread.lock() {
+                let _ = thread.queue(|controller| controller.show_titles());
+            }
+        });
         self.as_mut().rust_mut().watch = Some(watch);
+        self.as_mut().show_offline();
+        self.as_mut().check_network();
 
         // The media keys reach the video through here while it has the controls.
         let thread = std::sync::Mutex::new(self.qt_thread());
@@ -313,13 +377,100 @@ impl qobject::WatchController {
         let (seen, progress) = (json_of(&json!({ "continue": going, "history": history })), json_of(&progress));
         self.as_mut().set_seen_json(seen);
         self.as_mut().set_progress_json(progress);
+        // (How many saved videos were watched to the end is said with them.)
+        self.show_offline();
+    }
+
+    /// The clips a list shows: without the Shorts, and (`watched`: in the
+    /// feeds and the search) without what was watched to the end, when
+    /// Settings says so.
+    fn shown(&self, clips: &[Clip], watched: bool) -> Vec<Clip> {
+        let done: HashSet<&str> = if watched && self.hide_watched { self.store.all().iter().filter(|s| s.done()).map(|s| s.clip.id.as_str()).collect() } else { HashSet::new() };
+        watch::listed(clips, self.hide_shorts, &done)
+    }
+
+    /// The saved videos, as the shelf, the cards and Settings show them.
+    fn show_offline(mut self: Pin<&mut Self>) {
+        let watch = self.watch();
+        let Some(offline) = watch.offline() else {
+            self.set_offline_json(qs("{\"list\":[],\"bytes\":0,\"size\":\"\",\"count\":0,\"watched\":0,\"waiting\":\"\",\"folder\":\"\"}"));
+            return;
+        };
+        let saved = offline.list();
+        let done: HashSet<&str> = self.store.all().iter().filter(|s| s.done()).map(|s| s.clip.id.as_str()).collect();
+        let whole = |s: &&offline::Saved| s.state == offline::State::Done;
+        let list: Vec<Value> = saved
+            .iter()
+            .map(|s| {
+                let mut row = serde_json::to_value(&s.clip).unwrap_or(Value::Null);
+                // (Its picture is on this disk once the download began.)
+                if let Some(thumb) = offline.thumb(&s.clip.id) {
+                    row["thumb"] = json!(thumb);
+                }
+                row["state"] = serde_json::to_value(s.state).unwrap_or(Value::Null);
+                row["progress"] = json!((s.progress * 100.0).round() / 100.0);
+                row["bytes"] = json!(s.bytes);
+                row["size"] = json!(offline::size_text(s.bytes));
+                row["height"] = json!(s.height);
+                row["error"] = json!(s.error);
+                row["line"] = json!(offline.line(s));
+                row
+            })
+            .collect();
+        let waiting = match offline.waiting() {
+            offline::Waiting::Nothing => "",
+            offline::Waiting::Metered => "metered",
+            offline::Waiting::Connection => "connection",
+            offline::Waiting::Held => "held",
+        };
+        let all = json!({
+            "list": list,
+            "bytes": offline.bytes(),
+            "size": offline::size_text(offline.bytes()),
+            "count": saved.iter().filter(whole).count(),
+            "watched": saved.iter().filter(whole).filter(|s| done.contains(s.clip.id.as_str())).count(),
+            "waiting": waiting,
+            "folder": offline.folder().display().to_string(),
+        });
+        self.as_mut().set_offline_json(json_of(&all));
+    }
+
+    fn show_titles(mut self: Pin<&mut Self>) {
+        let titles = if self.dearrow { json_of(&self.watch().dearrow().titles()) } else { qs("{}") };
+        if titles != self.titles_json {
+            self.as_mut().set_titles_json(titles);
+        }
+    }
+
+    /// A saved video's page without the network: what was kept with it; Up
+    /// next is the other saved videos.
+    fn offline_details(&self, id: &str) -> Option<Details> {
+        let watch = self.watch();
+        let offline = watch.offline()?;
+        let saved = offline.get(id)?;
+        let meta = offline.meta(id)?;
+        let local = |mut clip: Clip| {
+            if let Some(thumb) = offline.thumb(&clip.id) {
+                clip.thumb = thumb;
+            }
+            clip
+        };
+        Some(Details {
+            clip: local(Clip { title: if meta.title.is_empty() { saved.clip.title.clone() } else { meta.title.clone() }, ..saved.clip.clone() }),
+            description: meta.description,
+            likes: None,
+            chapters: meta.chapters,
+            channel: watch::ChannelCard { id: meta.channel_id, name: meta.channel, ..watch::ChannelCard::default() },
+            next: offline.list().into_iter().filter(|s| s.state == offline::State::Done && s.clip.id != id).map(|s| local(s.clip)).collect(),
+        })
     }
 
     fn show_feed(mut self: Pin<&mut Self>, page: Page) {
         self.as_mut().rust_mut().more_tickets.cancel();
         self.as_mut().set_home_state(qs(if page.clips.is_empty() { "empty" } else { "ready" }));
         self.as_mut().set_feed_more(qs(if page.next.is_some() { "" } else { "end" }));
-        self.as_mut().set_feed_json(json_of(&page.clips));
+        let shown = json_of(&self.shown(&page.clips, true));
+        self.as_mut().set_feed_json(shown);
         let mut rust = self.as_mut().rust_mut();
         rust.feed = page.clips;
         rust.next = page.next;
@@ -356,9 +507,10 @@ impl qobject::WatchController {
             return;
         };
         let fresh = home.is_fresh(library::now());
-        self.as_mut().set_subs_json(json_of(&home.subscriptions));
+        let (subs, later) = (json_of(&self.shown(&home.subscriptions, true)), json_of(&self.shown(&home.later, false)));
+        self.as_mut().set_subs_json(subs);
         self.as_mut().set_subs_state(qs("ready"));
-        self.as_mut().set_later_json(json_of(&home.later));
+        self.as_mut().set_later_json(later);
         {
             let mut rust = self.as_mut().rust_mut();
             rust.saved = home.saved;
@@ -372,7 +524,8 @@ impl qobject::WatchController {
     }
 
     pub fn refresh(mut self: Pin<&mut Self>) {
-        if !self.signed_in || self.watch.is_none() {
+        // (With no connection nothing is asked: Home shows what is on this computer.)
+        if !self.signed_in || self.watch.is_none() || !self.online {
             return;
         }
         let ticket = self.as_mut().rust_mut().home_tickets.issue();
@@ -421,7 +574,8 @@ impl qobject::WatchController {
         }
         match clips {
             Ok(clips) => {
-                self.as_mut().set_subs_json(json_of(&clips));
+                let shown = json_of(&self.shown(&clips, true));
+                self.as_mut().set_subs_json(shown);
                 self.as_mut().set_subs_state(qs("ready"));
                 self.as_mut().rust_mut().subscriptions = clips;
             }
@@ -436,7 +590,8 @@ impl qobject::WatchController {
             return;
         }
         if let Ok(list) = list {
-            self.as_mut().set_later_json(json_of(&list.clips));
+            let shown = json_of(&self.shown(&list.clips, false));
+            self.as_mut().set_later_json(shown);
             self.as_mut().rust_mut().later = list.clips;
         }
         self.part_done();
@@ -466,8 +621,9 @@ impl qobject::WatchController {
         let room = FEED_LIMIT.saturating_sub(self.feed.len());
         page.clips.truncate(room);
         let more = !page.clips.is_empty() && page.clips.len() < room && page.next.is_some();
-        if !page.clips.is_empty() {
-            self.as_mut().feed_appended(json_of(&page.clips));
+        let shown = self.shown(&page.clips, true);
+        if !shown.is_empty() {
+            self.as_mut().feed_appended(json_of(&shown));
         }
         self.as_mut().set_feed_more(qs(if more { "" } else { "end" }));
         let mut rust = self.as_mut().rust_mut();
@@ -498,7 +654,8 @@ impl qobject::WatchController {
             return;
         }
         match found {
-            Ok(found) => {
+            Ok(mut found) => {
+                found.clips = self.shown(&found.clips, true);
                 let empty = found.clips.is_empty() && found.channels.is_empty() && found.lists.is_empty();
                 self.as_mut().set_search_json(json_of(&found));
                 self.as_mut().set_search_state(qs(if empty { "empty" } else { "ready" }));
@@ -533,6 +690,11 @@ impl qobject::WatchController {
             }
             match page.map(|page| serde_json::to_value(&page).unwrap_or(Value::Null)) {
                 Ok(mut page) => {
+                    if controller.hide_shorts {
+                        if let Some(clips) = page["clips"].as_array_mut() {
+                            clips.retain(|clip| clip["short"].as_bool() != Some(true));
+                        }
+                    }
                     page["kind"] = json!(kind);
                     controller.as_mut().set_page_json(json_of(&page));
                     controller.as_mut().set_page_state(qs("ready"));
@@ -567,14 +729,29 @@ impl qobject::WatchController {
         let same = self.current.as_ref().is_some_and(|c| c.id == id);
         let ticket = self.as_mut().rust_mut().play_tickets.issue();
         self.as_mut().set_play_state(qs("loading"));
+        // Saved to this computer: it plays from its files, before any lookup.
+        let saved = self.watch().offline().and_then(|offline| offline.play(&id));
         if !same {
             // Another video: its page is asked for beside its streams.
             self.as_mut().rust_mut().current = Some(clip);
             self.as_mut().set_play_json(qs("{}"));
             self.as_mut().set_details_json(qs("{}"));
             let details = self.as_mut().rust_mut().details_tickets.issue();
-            let asked = id.clone();
-            self.as_mut().ask(move |backend| backend.details(&asked), move |controller, page| controller.take_details(details, page));
+            let kept = saved.as_ref().and_then(|_| self.offline_details(&id));
+            let known = kept.is_some();
+            if let Some(page) = kept {
+                self.as_mut().take_details(details, Ok(page));
+            }
+            // (What was kept with it will do when there is no connection.)
+            if self.online || !known {
+                let asked = id.clone();
+                self.as_mut().ask(move |backend| backend.details(&asked), move |controller, page| controller.take_details(details, page));
+            }
+        }
+        if let Some(play) = saved {
+            // (On the next turn: the player expects its answer after it asked.)
+            let _ = self.qt_thread().queue(move |controller| controller.take_play(ticket, Ok(play)));
+            return;
         }
         let wanted = wanted.max(0) as u32;
         self.ask(move |backend| backend.play(&id, wanted, chosen, fresh), move |controller, play| controller.take_play(ticket, play));
@@ -620,6 +797,9 @@ impl qobject::WatchController {
         let Ok(mut page) = page else { return };
         if page.chapters.is_empty() {
             page.chapters = watch::chapters_in(&page.description);
+        }
+        if self.hide_shorts {
+            page.next.retain(|clip| !clip.short);
         }
         if let Some(current) = self.as_mut().rust_mut().current.as_mut() {
             if current.thumb.is_empty() {
@@ -723,6 +903,13 @@ impl qobject::WatchController {
         if id.is_empty() {
             return;
         }
+        // Saved to this computer: what was kept with it, when it has any or nothing else can be asked.
+        let watch = self.watch();
+        let kept = watch.offline().filter(|offline| offline.has(&id)).and_then(|offline| offline.meta(&id)).map(|meta| meta.segments);
+        if let Some(kept) = kept.filter(|kept| !kept.is_empty() || !self.online) {
+            self.segments(qs(&id), json_of(&kept));
+            return;
+        }
         let asked = id.clone();
         self.ask(move |backend| backend.segments(&asked), move |controller, found| controller.segments(qs(&id), json_of(&found)));
     }
@@ -731,6 +918,14 @@ impl qobject::WatchController {
         let Some(clip) = clip_of(clip) else { return };
         let (slot, id, wanted) = (slot.to_string(), clip.id, wanted.max(0) as u32);
         let asked = id.clone();
+        if let Some(play) = self.watch().offline().and_then(|offline| offline.play(&id)) {
+            let _ = self.qt_thread().queue(move |controller| {
+                let mut value = serde_json::to_value(&play).unwrap_or(Value::Null);
+                value["chapters"] = json!(watch::chapters_in(&play.description));
+                controller.looked(qs(&slot), qs(&id), json_of(&value), qs(""));
+            });
+            return;
+        }
         self.ask(
             move |backend| backend.play(&asked, wanted, chosen, fresh),
             move |controller, play| match play {
@@ -773,5 +968,94 @@ impl qobject::WatchController {
             // (The server stamps when.)
             at: 0.0,
         }));
+    }
+
+    pub fn options(mut self: Pin<&mut Self>, hide_shorts: bool, hide_watched: bool, dearrow: bool, sponsor: bool) {
+        if let Some(offline) = self.watch().offline() {
+            offline.set_sponsor(sponsor);
+        }
+        let lists = hide_shorts != self.hide_shorts || hide_watched != self.hide_watched;
+        let titles = dearrow != self.dearrow;
+        {
+            let mut rust = self.as_mut().rust_mut();
+            rust.hide_shorts = hide_shorts;
+            rust.hide_watched = hide_watched;
+            rust.dearrow = dearrow;
+        }
+        if titles {
+            self.as_mut().show_titles();
+        }
+        if !lists || !self.opened {
+            return;
+        }
+        // What is on screen is shown again without (or with) them.
+        let (feed, subs, later) = (json_of(&self.shown(&self.feed, true)), json_of(&self.shown(&self.subscriptions, true)), json_of(&self.shown(&self.later, false)));
+        self.as_mut().set_feed_json(feed);
+        self.as_mut().set_subs_json(subs);
+        self.as_mut().set_later_json(later);
+        let query = self.search_query.clone();
+        if !query.is_empty() {
+            self.as_mut().set_search_query(qs(""));
+            self.search(&query);
+        }
+    }
+
+    pub fn save_offline(mut self: Pin<&mut Self>, clip: &QString, height: i32, limit_gb: i32, lang: &QString) {
+        let Some(clip) = clip_of(clip) else { return };
+        let watch = self.watch();
+        let Some(offline) = watch.offline() else {
+            self.notice(qs("Offline videos are not available here"));
+            return;
+        };
+        let said = match offline.save(&clip, height.max(0) as u32, limit_gb.max(0) as u64 * 1_000_000_000, &lang.to_string()) {
+            Ok(said) | Err(said) => said,
+        };
+        self.as_mut().notice(qs(&said));
+    }
+
+    pub fn retry_offline(self: Pin<&mut Self>, id: &QString) {
+        if let Some(offline) = self.watch().offline() {
+            offline.retry(&id.to_string());
+        }
+    }
+
+    pub fn remove_offline(self: Pin<&mut Self>, id: &QString) {
+        if let Some(offline) = self.watch().offline() {
+            offline.remove(&id.to_string());
+        }
+    }
+
+    pub fn remove_watched_offline(self: Pin<&mut Self>) -> i32 {
+        let watch = self.watch();
+        let Some(offline) = watch.offline() else { return 0 };
+        let done: HashSet<&str> = self.store.all().iter().filter(|s| s.done()).map(|s| s.clip.id.as_str()).collect();
+        offline.remove_watched(|id| done.contains(id)) as i32
+    }
+
+    pub fn check_network(self: Pin<&mut Self>) {
+        let thread = self.qt_thread();
+        let asked = std::thread::Builder::new().name("kq-watch-net".into()).spawn(move || {
+            let up = crate::waveform::connection_is_up();
+            let _ = thread.queue(move |mut controller| {
+                if controller.online == up {
+                    return;
+                }
+                controller.as_mut().set_online(up);
+                // Back: Home is asked for again when what it shows is old (or nothing).
+                let stale = controller.saved == 0 || !Home { saved: controller.saved, ..Home::default() }.is_fresh(library::now());
+                if up && controller.opened && controller.signed_in && stale {
+                    controller.refresh();
+                }
+            });
+        });
+        if let Err(e) = asked {
+            eprintln!("Watch: could not start a thread: {e}");
+        }
+    }
+
+    pub fn want_title(&self, id: &QString) {
+        if self.dearrow {
+            self.watch().dearrow().want(&id.to_string());
+        }
     }
 }

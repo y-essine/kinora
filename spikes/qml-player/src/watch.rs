@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 
 use crate::account::Account;
+use crate::dearrow::DeArrow;
 use crate::library::{self, friendly};
+use crate::offline::{self, Offline};
 pub use crate::sponsor::Segment;
 
 /// What Auto plays at most: sharp on a laptop, decoded by hardware everywhere.
@@ -126,6 +128,9 @@ pub struct Play {
     /// up ahead ([`Backend::warm`]).
     pub lookup_ms: u32,
     pub warm: bool,
+    /// It plays from this computer's files (a video saved offline).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub offline: bool,
 }
 
 /// Where Watch mode's videos come from. Every call blocks: [`Watch::ask`]
@@ -152,6 +157,98 @@ pub trait Backend: Send + Sync + 'static {
     fn segments(&self, _id: &str) -> Vec<Segment> {
         Vec::new()
     }
+    /// The streams of a video to save it offline (see `crate::offline`):
+    /// looked up as for playing, the picture at `height` at most.
+    fn offline(&self, _id: &str, _height: u32, _fresh: bool) -> Result<offline::Found, offline::Miss> {
+        Err(offline::Miss::Never("This video cannot be saved".to_owned()))
+    }
+}
+
+/// What a list shows of `clips`: without the Shorts when they are hidden,
+/// and without the videos in `done` (watched to the end, when those are).
+pub fn listed(clips: &[Clip], hide_shorts: bool, done: &HashSet<&str>) -> Vec<Clip> {
+    clips.iter().filter(|clip| !(hide_shorts && clip.short) && !done.contains(clip.id.as_str())).cloned().collect()
+}
+
+/// A backend as the offline queue asks it.
+struct Lookups(Arc<dyn Backend>);
+
+impl offline::Finder for Lookups {
+    fn find(&self, id: &str, height: u32, fresh: bool) -> Result<offline::Found, offline::Miss> {
+        self.0.offline(id, height, fresh)
+    }
+
+    fn segments(&self, id: &str) -> Vec<Segment> {
+        self.0.segments(id)
+    }
+}
+
+/// Why a video's streams could not be had for a download, from what
+/// YouTube answered: a push back stops the queue, what will never play is
+/// not tried again.
+pub fn miss_of(said: &str) -> offline::Miss {
+    let lower = said.to_lowercase();
+    if lower.contains("your age") || lower.contains("age-restricted") || lower.contains("age restricted") {
+        offline::Miss::Never(unplayable(said))
+    } else if crate::audio_cache::pushed_back(said) || lower.contains("confirm you") || lower.contains("captcha") {
+        offline::Miss::Blocked
+    } else if ["private", "members", "payment", "purchase", "unavailable", "removed", "not available"].iter().any(|mark| lower.contains(mark)) {
+        offline::Miss::Never(unplayable(said))
+    } else {
+        offline::Miss::Later(unplayable(said))
+    }
+}
+
+/// A stream as the download code takes one. Its link is used there and
+/// nowhere else.
+fn source_of(stream: &kstream::Stream, user_agent: &str) -> crate::audio_cache::Source {
+    let ext = match stream.mime_type() {
+        "video/mp4" => "mp4",
+        "audio/mp4" => "m4a",
+        "video/webm" | "audio/webm" => "webm",
+        _ => "bin",
+    };
+    crate::audio_cache::Source {
+        url: stream.url.to_string(),
+        headers: if user_agent.is_empty() { Vec::new() } else { vec![("User-Agent".to_owned(), user_agent.to_owned())] },
+        size: stream.content_length.filter(|size| *size > 0),
+        ext: ext.to_owned(),
+        key: stream.itag.to_string(),
+    }
+}
+
+/// What the offline queue gets for a looked-up video.
+pub fn offline_of(playback: &kstream::Playback, height: u32) -> Result<offline::Found, offline::Miss> {
+    if playback.live {
+        return Err(offline::Miss::Never("Live videos cannot be saved".to_owned()));
+    }
+    let user_agent = playback.profile.user_agent();
+    let video = playback.video_at(height).ok_or_else(|| offline::Miss::Never("This video cannot be saved".to_owned()))?;
+    let audio = playback
+        .best_audio()
+        .or_else(|| playback.audio.iter().filter(|s| !s.ciphered && s.audio_default).max_by_key(|s| s.bitrate))
+        .ok_or_else(|| offline::Miss::Never("This video cannot be saved".to_owned()))?;
+    Ok(offline::Found {
+        video: source_of(video, user_agent),
+        audio: Some(source_of(audio, user_agent)),
+        height: video.height.unwrap_or(0),
+        user_agent: user_agent.to_owned(),
+        meta: offline::Meta {
+            title: playback.title.clone(),
+            channel: playback.author.clone(),
+            channel_id: playback.channel_id.clone(),
+            description: playback.description.clone(),
+            seconds: playback.duration.unwrap_or(0.0),
+            views: playback.views,
+            chapters: chapters_in(&playback.description),
+            ..offline::Meta::default()
+        },
+        captions: playback
+            .captions
+            .iter()
+            .map(|c| CaptionView { url: c.url.to_string(), lang: c.lang.clone(), name: c.name.clone(), auto: c.auto })
+            .collect(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -390,6 +487,17 @@ impl Backend for CoreBackend {
     fn segments(&self, id: &str) -> Vec<Segment> {
         crate::sponsor::segments(&self.sponsor_dir, self.runtime(), id, library::now())
     }
+
+    fn offline(&self, id: &str, height: u32, fresh: bool) -> Result<offline::Found, offline::Miss> {
+        let youtube = self.youtube.as_ref().ok_or_else(|| offline::Miss::Later(unplayable("")))?;
+        // (The same anonymous lookup as for playing; its links stay in memory.)
+        let playback = self.look(youtube, id, fresh).map_err(|e| {
+            let said: Vec<&str> = e.attempts().iter().map(|a| a.result.as_str()).collect();
+            eprintln!("Watch: no stream to save for {id}: {}", said.join("; "));
+            miss_of(&said.join(" "))
+        })?;
+        offline_of(&playback, height)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -447,6 +555,8 @@ pub struct DemoBackend {
     feed: DemoFeed,
     anon: bool,
     warmed: Mutex<HashSet<String>>,
+    /// What the made-up videos are downloaded from, started with the first download.
+    server: std::sync::OnceLock<Option<offline::folder_server::Server>>,
 }
 
 const DEMO_PAGE: usize = 12;
@@ -466,7 +576,7 @@ impl DemoBackend {
         for list in &mut feed.lists {
             list.card.thumb = at(&list.card.thumb);
         }
-        Ok(Self { dir: dir.to_owned(), feed, anon: std::env::var_os("KQ_WATCH_DEMO_ANON").is_some(), warmed: Mutex::default() })
+        Ok(Self { dir: dir.to_owned(), feed, anon: std::env::var_os("KQ_WATCH_DEMO_ANON").is_some(), warmed: Mutex::default(), server: std::sync::OnceLock::new() })
     }
 
     fn pause(millis: u64) {
@@ -583,6 +693,56 @@ impl Backend for DemoBackend {
         self.find(id).map(|clip| clip.segments.clone()).unwrap_or_default()
     }
 
+    /// Downloaded like a real one, from a server on this machine
+    /// (`KQ_OFFLINE_SLOW=MS` makes each answer wait, to look at a download).
+    /// An id that starts with `botcheck` is YouTube pushing back.
+    fn offline(&self, id: &str, height: u32, _fresh: bool) -> Result<offline::Found, offline::Miss> {
+        Self::pause(250);
+        if id.starts_with("botcheck") {
+            return Err(offline::Miss::Blocked);
+        }
+        if id.starts_with("blocked") {
+            return Err(miss_of("LOGIN_REQUIRED: Sign in to confirm your age"));
+        }
+        let clip = self.find(id).map_err(offline::Miss::Never)?;
+        let server = self
+            .server
+            .get_or_init(|| {
+                let server = offline::folder_server::serve(self.dir.clone()).map_err(|e| eprintln!("Watch: {e}")).ok()?;
+                let slow = std::env::var("KQ_OFFLINE_SLOW").ok().and_then(|ms| ms.parse().ok()).unwrap_or(0);
+                server.knobs.delay_ms.store(slow, std::sync::atomic::Ordering::SeqCst);
+                Some(server)
+            })
+            .as_ref()
+            .ok_or_else(|| offline::Miss::Later(unplayable("")))?;
+        let at = |name: &str| crate::audio_cache::Source {
+            url: format!("{}{name}", server.base),
+            headers: Vec::new(),
+            size: None,
+            ext: name.rsplit('.').next().unwrap_or("bin").to_owned(),
+            key: name.to_owned(),
+        };
+        let heights: Vec<u32> = clip.renditions.keys().rev().copied().collect();
+        let height = heights.iter().copied().find(|h| *h <= height).or(heights.last().copied()).ok_or_else(|| offline::Miss::Never(unplayable("")))?;
+        Ok(offline::Found {
+            video: at(&clip.renditions[&height]),
+            audio: (!clip.audio.is_empty()).then(|| at(&clip.audio)),
+            height,
+            user_agent: String::new(),
+            meta: offline::Meta {
+                title: clip.clip.title.clone(),
+                channel: clip.clip.channel.clone(),
+                channel_id: clip.clip.channel_id.clone(),
+                description: clip.description.clone(),
+                seconds: clip.clip.seconds,
+                views: clip.clip.views,
+                chapters: chapters_in(&clip.description),
+                ..offline::Meta::default()
+            },
+            captions: clip.captions.iter().map(|c| CaptionView { url: format!("{}{}", server.base, c.url), ..c.clone() }).collect(),
+        })
+    }
+
     fn play(&self, id: &str, wanted: u32, chosen: bool, _fresh: bool) -> Result<Play, String> {
         // (The lookup a real video needs, unless it was made ahead.)
         let warm = self.warmed.lock().unwrap_or_else(|e| e.into_inner()).contains(id);
@@ -621,6 +781,7 @@ impl Backend for DemoBackend {
             seconds: clip.clip.seconds,
             live: false,
             metered,
+            offline: false,
         })
     }
 }
@@ -754,6 +915,38 @@ pub struct Watch {
     /// Where Home and what was watched are kept; `None` keeps nothing.
     dir: Option<PathBuf>,
     demo: bool,
+    /// The videos saved to this computer; `None` where nothing is kept.
+    offline: Option<Offline>,
+    dearrow: DeArrow,
+}
+
+/// Where the application keeps what is the user's own (not a cache): under
+/// `XDG_DATA_HOME`. `KQ_DATA` says so instead.
+pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("KQ_DATA") {
+        return dir.into();
+    }
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("kinora-qml")
+}
+
+/// The connection, as the offline queue asks about it.
+pub fn link_now() -> offline::Link {
+    if !crate::waveform::connection_is_up() {
+        offline::Link::Down
+    } else if crate::waveform::connection_is_metered() {
+        offline::Link::Metered
+    } else {
+        offline::Link::Up
+    }
+}
+
+fn offline_in(dir: PathBuf, backend: &Arc<dyn Backend>) -> Option<Offline> {
+    let pace = if std::env::var("KQ_OFFLINE_PACE").is_ok_and(|pace| pace == "fast") { offline::Pace::fast() } else { offline::Pace::default() };
+    Offline::open(dir, Arc::new(Lookups(backend.clone())), link_now, pace).map_err(|e| eprintln!("Watch: offline videos: {e}")).ok()
 }
 
 impl Watch {
@@ -770,10 +963,11 @@ impl Watch {
                     Arc::new(Nothing)
                 }
             };
-            return Self { backend, dir: Some(cache.join("watch-demo")), demo: true };
+            let offline = offline_in(data_dir().join("offline-demo"), &backend);
+            return Self { backend, dir: Some(cache.join("watch-demo")), demo: true, offline, dearrow: DeArrow::demo() };
         }
         if std::env::var_os("KQ_DJ_DEMO").is_some() || std::env::var_os("KQ_LIB_DEMO").is_some() {
-            return Self { backend: Arc::new(Nothing), dir: None, demo: true };
+            return Self { backend: Arc::new(Nothing), dir: None, demo: true, offline: None, dearrow: DeArrow::demo() };
         }
         let backend: Arc<dyn Backend> = match CoreBackend::new(cache.clone(), Account::shared()) {
             Ok(backend) => Arc::new(backend),
@@ -782,11 +976,20 @@ impl Watch {
                 Arc::new(Nothing)
             }
         };
-        Self { backend, dir: Some(cache.join("watch")), demo: false }
+        let offline = offline_in(data_dir().join("offline"), &backend);
+        Self { backend, dir: Some(cache.join("watch")), demo: false, offline, dearrow: DeArrow::new(cache.join("dearrow.json")) }
     }
 
     pub fn with(backend: Arc<dyn Backend>, dir: Option<PathBuf>) -> Self {
-        Self { backend, dir, demo: false }
+        Self { backend, dir, demo: false, offline: None, dearrow: DeArrow::demo() }
+    }
+
+    pub fn offline(&self) -> Option<&Offline> {
+        self.offline.as_ref()
+    }
+
+    pub fn dearrow(&self) -> &DeArrow {
+        &self.dearrow
     }
 
     pub fn signed_in(&self) -> bool {
@@ -1051,6 +1254,85 @@ mod tests {
     }
 
     #[test]
+    fn a_download_gets_the_picture_at_its_height_and_the_best_sound_with_their_sizes() {
+        let found = offline_of(&playback(), 720).ok().unwrap();
+        assert!(found.video.url.contains("itag=136") && found.audio.as_ref().unwrap().url.contains("itag=251"));
+        assert_eq!((found.height, found.video.ext.as_str(), found.video.key.as_str(), found.video.size), (720, "mp4", "136", Some(1_000_000)));
+        assert_eq!(found.audio.as_ref().unwrap().ext, "webm");
+        // Asked as the player asks: the same client's name, and nothing else.
+        assert_eq!(found.video.headers.len(), 1);
+        assert_eq!(found.video.headers[0].0, "User-Agent");
+        assert_eq!((found.meta.title.as_str(), found.meta.description.as_str(), found.captions.len()), ("A video", "0:00 Intro", 1));
+        // Auto's 1080p; a height the video does not have gives the next one down.
+        assert!(offline_of(&playback(), offline::AUTO_HEIGHT).ok().unwrap().video.url.contains("itag=137"));
+        assert_eq!(offline_of(&playback(), 900).ok().unwrap().height, 720);
+        let live = kstream::Playback { live: true, ..playback() };
+        assert_eq!(offline_of(&live, 720).err(), Some(offline::Miss::Never("Live videos cannot be saved".to_owned())));
+    }
+
+    #[test]
+    fn a_bot_check_stops_downloads_and_what_never_plays_is_not_tried_again() {
+        for said in ["LOGIN_REQUIRED: Sign in to confirm you're not a bot", "HTTP 429 Too Many Requests", "please solve this captcha"] {
+            assert_eq!(miss_of(said), offline::Miss::Blocked, "{said}");
+        }
+        // (Age is asked for with nearly the same words: that is not a push back.)
+        assert!(matches!(miss_of("LOGIN_REQUIRED: Sign in to confirm your age"), offline::Miss::Never(why) if why.contains("age-restricted")));
+        assert!(matches!(miss_of("UNPLAYABLE: This video is private"), offline::Miss::Never(_)));
+        assert!(matches!(miss_of("ERROR: Video unavailable"), offline::Miss::Never(_)));
+        assert!(matches!(miss_of("request failed: timed out"), offline::Miss::Later(_)));
+        assert!(matches!(miss_of(""), offline::Miss::Later(_)));
+    }
+
+    #[test]
+    fn shorts_and_finished_videos_are_left_out_of_a_list_when_asked() {
+        let clips = [clip("one"), Clip { short: true, ..clip("two") }, clip("three")];
+        let ids = |list: Vec<Clip>| list.into_iter().map(|c| c.id).collect::<Vec<_>>();
+        let none = HashSet::new();
+        assert_eq!(ids(listed(&clips, true, &none)), ["one", "three"]);
+        assert_eq!(ids(listed(&clips, false, &none)), ["one", "two", "three"]);
+        assert_eq!(ids(listed(&clips, true, &HashSet::from(["three"]))), ["one"]);
+        // A Short is marked in what is kept, and only there.
+        let kept = serde_json::to_string(&clips[..2]).unwrap();
+        assert_eq!(kept.matches("\"short\":true").count(), 1);
+        assert!(!kept.contains("\"short\":false"));
+        assert!(serde_json::from_str::<Vec<Clip>>(&kept).unwrap()[1].short);
+    }
+
+    #[test]
+    fn a_made_up_video_is_saved_through_the_real_queue_and_plays_from_its_files() {
+        // (A folder of its own: the other test's is made anew while this one runs.)
+        let dir = temp("demo-saved");
+        std::fs::copy(demo_dir_in("demo-saved-feed").join("feed.json"), dir.join("feed.json")).unwrap();
+        for (name, size) in [("one-360.mp4", 30_000), ("one-720.mp4", 90_000), ("one.m4a", 9_000), ("one.jpg", 700)] {
+            std::fs::write(dir.join(name), vec![7u8; size]).unwrap();
+        }
+        std::fs::write(dir.join("one.en.vtt"), "WEBVTT\n\n00:00.000 --> 00:02.000\nTea\n").unwrap();
+        let backend: Arc<dyn Backend> = Arc::new(DemoBackend::open(&dir).unwrap());
+        let saved = Offline::open(dir.join("saved"), Arc::new(Lookups(backend.clone())), || offline::Link::Up, offline::Pace::fast()).unwrap();
+        let one = backend.search("tea").unwrap().clips.remove(0);
+        saved.save(&one, 480, 0, "").unwrap();
+        saved.save(&clip("blocked1"), 0, 0, "").unwrap();
+        let began = Instant::now();
+        while saved.list().iter().any(|s| matches!(s.state, offline::State::Queued | offline::State::Downloading)) {
+            assert!(began.elapsed() < Duration::from_secs(20), "the downloads did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let play = saved.play("one").expect("saved");
+        // 480p asked for: the 360p there is.
+        assert_eq!((play.height, play.offline, play.title.as_str()), (360, true, "Tea, slowly"));
+        assert_eq!(std::fs::read(&play.video).unwrap().len(), 30_000);
+        assert_eq!(std::fs::read(&play.audio).unwrap().len(), 9_000);
+        assert!(std::fs::read_to_string(&play.captions[0].url).unwrap().contains("Tea"));
+        let meta = saved.meta("one").unwrap();
+        assert_eq!((meta.chapters.len(), meta.segments.len()), (3, 2));
+        assert!(saved.thumb("one").is_some());
+        // The one YouTube only plays signed in says so, and was asked for once.
+        let blocked = saved.get("blocked1").unwrap();
+        assert_eq!(blocked.state, offline::State::Failed);
+        assert!(blocked.error.contains("age-restricted"));
+    }
+
+    #[test]
     fn left_to_pick_it_starts_on_a_light_picture_and_a_chosen_height_does_not() {
         let mut all = playback();
         all.video.push(stream(134, "video/mp4", "avc1.4d401e", Some(360), 500_000));
@@ -1079,7 +1361,11 @@ mod tests {
     }
 
     fn demo_dir() -> PathBuf {
-        let dir = temp("demo");
+        demo_dir_in("demo")
+    }
+
+    fn demo_dir_in(name: &str) -> PathBuf {
+        let dir = temp(name);
         std::fs::write(
             dir.join("feed.json"),
             r#"{
