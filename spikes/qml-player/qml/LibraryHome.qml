@@ -13,7 +13,6 @@ Item {
 
     readonly property bool bare: !library.signedIn
     readonly property string phase: library.homeState
-    property var chips: []
     property string mixesTitle: "Made for you"
     property string playlistsTitle: "Your playlists"
     readonly property real cardHeight: Math.round(view.side * 9 / 16) + 10 + 38 + 3 + 18
@@ -65,7 +64,6 @@ Item {
         function onFeedAppended(json) { feed.append(home.rows(json)); }
         function onRecentJsonChanged() { home.fill(recent, home.rows(home.library.recentJson)); }
         function onShelvesJsonChanged() { home.showShelves(); }
-        function onChipsJsonChanged() { home.chips = home.rows(home.library.chipsJson); }
         function onFeedMoreChanged() {
             if (home.library.feedMore === "" && grid.nearEnd)
                 Qt.callLater(home.library.loadMore);
@@ -76,7 +74,6 @@ Item {
         fill(feed, rows(library.feedJson));
         fill(recent, rows(library.recentJson));
         showShelves();
-        chips = rows(library.chipsJson);
     }
 
     component Ghost: Rectangle {
@@ -451,26 +448,8 @@ Item {
                         visible: home.library.refreshing
                     }
                 }
-                ListView {
-                    SmoothScroll {}
-                    width: parent.width
-                    height: visible ? 34 : 0
-                    visible: !home.bare && home.phase === "ready" && home.chips.length > 1
-                    orientation: ListView.Horizontal
-                    leftMargin: home.view.gutter
-                    rightMargin: home.view.gutter
-                    spacing: 8
-                    boundsBehavior: Flickable.StopAtBounds
-                    model: home.chips
-                    delegate: LibraryChip {
-                        required property int index
-                        required property var modelData
-                        label: modelData.title
-                        chosen: index === home.library.chip
-                        onActivated: home.library.selectChip(index)
-                    }
-                }
-                Item { width: 1; height: home.bare ? 0 : 18 }
+                // (Home's other topics, Gaming, News and the like, are Watch mode's: here it is the music.)
+                Item { width: 1; height: home.bare ? 0 : 10 }
             }
         }
 
@@ -504,8 +483,7 @@ Item {
                 icon: parent.feedState === "error" ? "alert" : "note"
                 title: parent.feedState === "error" ? "This did not load" : "Nothing here right now"
                 message: parent.feedState === "error" ? home.library.homeError
-                       : (home.chips.length > 1 ? "YouTube has nothing under this topic at the moment. Try another one."
-                                                : "YouTube sent an empty Home. Search for something, or start My Mix.")
+                       : "YouTube sent an empty Home. Search for something, or start My Mix."
                 action: parent.feedState === "error" ? "Try Again" : ""
                 onActivated: home.library.selectChip(home.library.chip)
             }

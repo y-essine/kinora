@@ -1715,7 +1715,7 @@ Item {
     // KQ_WATCH_SCENE: steps for looking at the screens without a hand on them
     // (dev/watch.sh), a comma apart: `wait:SECONDS`, `play:ID`, `seek:SECONDS`,
     // `pause`, `theater`, `full`, `mini`, `expand`, `menu:PANE`, `controls`,
-    // `captions`, `end`, `search:WORDS`, `channel:ID`, `list:ID`, `section:KEY`,
+    // `captions`, `end`, `search:WORDS`, `channel:ID`, `list:ID`, `section:KEY`, `chip:N` (a topic of Home),
     // `queue:ID` (a playlist, played from its first video), `speed:STEPS`, `next`,
     // `more` (the whole description); tabs: `tab:ID` (opens in a new tab),
     // `switch:N`, `closetab`, `reopen`; the split: `split` (with the next tab, or
@@ -1750,6 +1750,8 @@ Item {
                 view.open(script.clip(arg));
             else if (what === "warm")
                 watch.warm(arg);
+            else if (what === "chip")
+                watch.selectChip(Number(arg));
             else if (what === "seek")
                 stage.seekTo(Number(arg));
             else if (what === "pause")

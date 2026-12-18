@@ -277,7 +277,9 @@ impl qobject::LibraryController {
             self.refresh();
             return;
         };
-        let fresh = home.is_fresh(library::now());
+        // (A Home kept on another topic, from when there was a choice, is asked for again.)
+        let music = home.chips.iter().position(|c| c.title == library::DEFAULT_CHIP).unwrap_or(0);
+        let fresh = home.is_fresh(library::now()) && home.chip == music;
         let section = |key: &str| home.shelves.iter().find(|s| s.key == key).map(|s| s.items.clone()).unwrap_or_default();
         let mixes: Vec<Item> = section("mixes").into_iter().filter(|i| i.kind != "mymix").collect();
         let playlists = section("playlists");
@@ -342,9 +344,9 @@ impl qobject::LibraryController {
             }
         };
         self.as_mut().set_sign_in_lost(false);
-        // The chip that was open stays open; a first Home opens on music.
-        let wanted = self.chips.get(self.chip.max(0) as usize).map_or(library::DEFAULT_CHIP.to_owned(), |c| c.title.clone());
-        let index = page.chips.iter().position(|c| c.title == wanted).unwrap_or(0);
+        // Music mode's Home is the music of the account's Home: its other
+        // topics (Gaming, News, …) are Watch mode's to choose from.
+        let index = page.chips.iter().position(|c| c.title == library::DEFAULT_CHIP).unwrap_or(0);
         let token = page.chips.get(index).and_then(|c| c.token.clone()).filter(|_| index > 0);
         let had_feed = self.saved != 0 && !self.feed.is_empty();
         self.as_mut().set_chips_json(json(&page.chips));

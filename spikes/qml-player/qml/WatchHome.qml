@@ -309,6 +309,30 @@ Item {
                     }
                 }
 
+                // ---- Home's topics, as YouTube has them: All first ----
+                ListView {
+                    id: topics
+                    SmoothScroll {}
+                    readonly property bool shown: home.section === "home" && !home.anon && !home.cutOff && count > 1
+                    width: parent.width
+                    height: shown ? 34 : 0
+                    visible: shown
+                    orientation: ListView.Horizontal
+                    leftMargin: home.view.gutter
+                    rightMargin: home.view.gutter
+                    spacing: 8
+                    boundsBehavior: Flickable.StopAtBounds
+                    model: home.view.rows(home.watch.chipsJson)
+                    delegate: LibraryChip {
+                        required property int index
+                        required property var modelData
+                        label: modelData.title
+                        chosen: index === home.watch.chip
+                        onActivated: home.watch.selectChip(index)
+                    }
+                }
+                Item { width: 1; height: topics.shown ? 18 : 0 }
+
                 // ---- Nothing to show in the grid, and why ----
                 Item {
                     width: parent.width
@@ -338,7 +362,7 @@ Item {
                                 : home.state_ === "error" ? (home.section === "home" && home.watch.homeError.length > 0 ? home.watch.homeError : "That did not load.")
                                 : (home.section === "history" ? "Nothing watched yet"
                                 : (home.section === "subs" ? (home.state_ === "anon" ? "Subscriptions need a YouTube account" : "No new videos from your subscriptions")
-                                : "Nothing recommended right now"))
+                                : (home.watch.chip > 0 ? "Nothing under this topic right now" : "Nothing recommended right now")))
                             color: Theme.text
                             font.pixelSize: 17
                             font.weight: Font.Bold
@@ -351,7 +375,8 @@ Item {
                             text: home.savedGrid ? "Videos you save offline show up here, ready to watch with no connection. Right-click a video, then Save offline."
                                 : home.state_ === "error" ? "Check the connection and try again."
                                 : (home.section === "history" ? "Videos you watch here are kept on this computer, with where you stopped."
-                                : (home.state_ === "anon" ? "Add one in Settings. It is only used to read your feeds; videos play without it." : "Search for something above."))
+                                : (home.state_ === "anon" ? "Add one in Settings. It is only used to read your feeds; videos play without it."
+                                : (home.section === "home" && home.watch.chip > 0 ? "Try another one." : "Search for something above.")))
                             color: Theme.textDim
                             font.pixelSize: 14
                         }
@@ -361,7 +386,8 @@ Item {
                             visible: !home.savedGrid && (home.state_ === "error" || home.state_ === "anon")
                             primary: true
                             label: home.state_ === "error" ? "Try again" : "Open Settings"
-                            onActivated: home.state_ === "error" ? home.watch.refresh() : home.view.settingsRequested()
+                            onActivated: home.state_ !== "error" ? home.view.settingsRequested()
+                                : (home.section === "home" && home.watch.chip > 0 ? home.watch.selectChip(home.watch.chip) : home.watch.refresh())
                         }
                     }
                 }

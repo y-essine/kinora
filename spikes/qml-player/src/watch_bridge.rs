@@ -17,7 +17,7 @@ use cxx_qt_lib::QString;
 use serde_json::{Value, json};
 
 use crate::engine::api::Command;
-use crate::library::{self, Tickets};
+use crate::library::{self, Chip, Tickets};
 use crate::media_session::video;
 use crate::offline;
 use crate::watch::{self, Backend, ChannelPage, Clip, Details, Found, Home, ListPage, Page, Play, Store, Watch};
@@ -55,6 +55,10 @@ pub mod qobject {
         #[qproperty(bool, refreshing)]
         #[qproperty(QString, feed_json)]
         #[qproperty(QString, feed_more)]
+        /// Home's topics, a JSON list of `{ title }` ("All" first; empty
+        /// when there is no choice), and the one whose feed shows.
+        #[qproperty(QString, chips_json)]
+        #[qproperty(i32, chip)]
         #[qproperty(QString, subs_state)]
         #[qproperty(QString, subs_json)]
         #[qproperty(QString, later_json)]
@@ -114,6 +118,10 @@ pub mod qobject {
         fn refresh(self: Pin<&mut WatchController>);
         #[qinvokable]
         fn load_more(self: Pin<&mut WatchController>);
+        /// Shows the feed of one of Home's topics (an index of `chipsJson`);
+        /// the one that shows already is asked again only after an error.
+        #[qinvokable]
+        fn select_chip(self: Pin<&mut WatchController>, index: i32);
         /// Searches for `text`; fewer than two characters clears the search.
         #[qinvokable]
         fn search(self: Pin<&mut WatchController>, text: &QString);
@@ -219,6 +227,8 @@ pub struct WatchControllerRust {
     refreshing: bool,
     feed_json: QString,
     feed_more: QString,
+    chips_json: QString,
+    chip: i32,
     subs_state: QString,
     subs_json: QString,
     later_json: QString,
@@ -248,6 +258,9 @@ pub struct WatchControllerRust {
     saved: u64,
     feed: Vec<Clip>,
     next: Option<String>,
+    chips: Vec<Chip>,
+    /// The first topic's feed while another one shows: going back asks nothing.
+    all: Option<Page>,
     subscriptions: Vec<Clip>,
     later: Vec<Clip>,
     /// Answers of a refresh still on their way.
@@ -255,6 +268,7 @@ pub struct WatchControllerRust {
     /// The video in the player.
     current: Option<Clip>,
     home_tickets: Tickets,
+    chip_tickets: Tickets,
     more_tickets: Tickets,
     search_tickets: Tickets,
     page_tickets: Tickets,
@@ -295,7 +309,7 @@ impl cxx_qt::Initialize for qobject::WatchController {
         self.as_mut().set_signed_in(watch.signed_in());
         self.as_mut().set_demo(watch.is_demo());
         self.as_mut().set_home_state(qs("loading"));
-        for empty in [Self::set_feed_json, Self::set_subs_json, Self::set_later_json] {
+        for empty in [Self::set_feed_json, Self::set_chips_json, Self::set_subs_json, Self::set_later_json] {
             empty(self.as_mut(), qs("[]"));
         }
         for empty in [Self::set_progress_json, Self::set_search_json, Self::set_page_json, Self::set_play_json, Self::set_details_json] {
@@ -476,14 +490,81 @@ impl qobject::WatchController {
         rust.next = page.next;
     }
 
+    /// Home's topics as YouTube has them now. The one that shows stays the
+    /// one (by its name); gone, it is the first one again. Says whether a
+    /// topic other than the first still shows.
+    fn show_chips(mut self: Pin<&mut Self>, chips: Vec<Chip>) -> bool {
+        let wanted = self.chips.get(self.chip.max(0) as usize).filter(|_| self.chip > 0).map(|c| c.title.clone());
+        let index = wanted.and_then(|title| chips.iter().position(|c| c.title == title)).unwrap_or(0);
+        let titles: Vec<Value> = chips.iter().map(|c| json!({ "title": c.title })).collect();
+        self.as_mut().set_chips_json(json_of(&titles));
+        self.as_mut().set_chip(index as i32);
+        self.as_mut().rust_mut().chips = chips;
+        index > 0
+    }
+
+    pub fn select_chip(mut self: Pin<&mut Self>, index: i32) {
+        let failed = self.home_state.to_string() == "error";
+        let Some(chip) = self.chips.get(index.max(0) as usize).cloned() else { return };
+        if !self.signed_in || !self.online || (index == self.chip && !failed) {
+            return;
+        }
+        let ticket = self.as_mut().rust_mut().chip_tickets.issue();
+        // Leaving the first one: its feed is kept as far as it was read.
+        if self.chip == 0 && index != 0 && !self.feed.is_empty() {
+            let all = Page { clips: self.feed.clone(), next: self.next.clone(), chips: Vec::new() };
+            self.as_mut().rust_mut().all = Some(all);
+        }
+        self.as_mut().set_chip(index);
+        if index == 0
+            && let Some(all) = self.as_mut().rust_mut().all.take()
+        {
+            self.show_feed(all);
+            return;
+        }
+        self.as_mut().rust_mut().more_tickets.cancel();
+        self.as_mut().set_feed_json(qs("[]"));
+        self.as_mut().set_feed_more(qs("end"));
+        self.as_mut().set_home_state(qs("loading"));
+        {
+            let mut rust = self.as_mut().rust_mut();
+            rust.feed.clear();
+            rust.next = None;
+        }
+        match chip.token.filter(|_| index > 0) {
+            Some(token) => self.ask(move |backend| backend.home(Some(&token)), move |controller, page| controller.take_chip(ticket, page)),
+            // (The first one was never read, or failed: Home is asked for again.)
+            None => self.refresh(),
+        }
+    }
+
+    fn take_chip(mut self: Pin<&mut Self>, ticket: u64, page: Result<Page, String>) {
+        if !self.chip_tickets.is_current(ticket) {
+            return;
+        }
+        match page {
+            Ok(page) => self.show_feed(page),
+            Err(e) => {
+                self.as_mut().set_home_error(qs(&e));
+                self.as_mut().set_home_state(qs("error"));
+            }
+        }
+    }
+
     /// Keeps Home as it is now for the next start, off this thread.
     fn keep(self: Pin<&mut Self>) {
         if self.saved == 0 || !self.signed_in {
             return;
         }
+        // (The first topic's feed is the one kept, whichever shows.)
+        let (feed, next) = match (&self.all, self.chip > 0) {
+            (Some(all), true) => (&all.clips, &all.next),
+            (None, true) => return,
+            _ => (&self.feed, &self.next),
+        };
         let home = Home {
             saved: self.saved,
-            feed: Page { clips: self.feed.iter().take(KEPT_FEED).cloned().collect(), next: if self.feed.len() <= KEPT_FEED { self.next.clone() } else { None } },
+            feed: Page { clips: feed.iter().take(KEPT_FEED).cloned().collect(), next: if feed.len() <= KEPT_FEED { next.clone() } else { None }, chips: self.chips.clone() },
             subscriptions: self.subscriptions.clone(),
             later: self.later.clone(),
         };
@@ -517,7 +598,9 @@ impl qobject::WatchController {
             rust.subscriptions = home.subscriptions;
             rust.later = home.later;
         }
-        self.as_mut().show_feed(home.feed);
+        let mut feed = home.feed;
+        self.as_mut().show_chips(std::mem::take(&mut feed.chips));
+        self.as_mut().show_feed(feed);
         if !fresh {
             self.refresh();
         }
@@ -554,10 +637,19 @@ impl qobject::WatchController {
             return;
         }
         match page {
-            Ok(page) => {
+            Ok(mut page) => {
                 self.as_mut().rust_mut().saved = library::now();
-                self.as_mut().show_feed(page);
+                // Another topic shows: it stays, and the first one's feed waits.
+                if self.as_mut().show_chips(std::mem::take(&mut page.chips)) {
+                    self.as_mut().rust_mut().all = Some(page);
+                } else {
+                    self.as_mut().rust_mut().chip_tickets.cancel();
+                    self.as_mut().rust_mut().all = None;
+                    self.as_mut().show_feed(page);
+                }
             }
+            // (Another topic shows: nothing to say about the first one.)
+            Err(_) if self.chip > 0 => {}
             Err(e) if self.feed.is_empty() => {
                 self.as_mut().set_home_error(qs(&e));
                 self.as_mut().set_home_state(qs("error"));

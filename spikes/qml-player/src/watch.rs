@@ -22,7 +22,7 @@ use tokio::runtime::Runtime;
 
 use crate::account::Account;
 use crate::dearrow::DeArrow;
-use crate::library::{self, friendly};
+use crate::library::{self, Chip, friendly};
 use crate::offline::{self, Offline};
 pub use crate::sponsor::Segment;
 
@@ -81,6 +81,19 @@ pub fn light_cap() -> u32 {
 pub struct Page {
     pub clips: Vec<Clip>,
     pub next: Option<String>,
+    /// Home's topics ("All", "Gaming", "News", …): only with its first page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chips: Vec<Chip>,
+}
+
+/// The topics of YouTube's Home that Watch offers: those whose feed is
+/// videos. Playlists and mixes are Music mode's, and what is live is left
+/// out of Watch's lists.
+pub fn topics(chips: Vec<Chip>) -> Vec<Chip> {
+    const NOT_VIDEOS: &[&str] = &["Mixes", "Playlists", "Live"];
+    let chips: Vec<Chip> = chips.into_iter().filter(|c| !NOT_VIDEOS.contains(&c.title.as_str())).collect();
+    // (One topic is no choice.)
+    if chips.len() > 1 { chips } else { Vec::new() }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -432,7 +445,11 @@ impl Backend for CoreBackend {
             Some(token) => self.signed(|| self.core.home_more(&account, token)),
             None => self.signed(|| self.core.home(&account, None)),
         }?;
-        Ok(Page { clips: page.videos.iter().filter(|v| v.is_live != Some(true)).map(Clip::from_video).collect(), next: page.next })
+        Ok(Page {
+            clips: page.videos.iter().filter(|v| v.is_live != Some(true)).map(Clip::from_video).collect(),
+            next: page.next,
+            chips: topics(page.chips.iter().map(|c| Chip { title: c.title.clone(), token: c.token.clone() }).collect()),
+        })
     }
 
     fn subscriptions(&self) -> Result<Vec<Clip>, String> {
@@ -560,6 +577,7 @@ pub struct DemoBackend {
 }
 
 const DEMO_PAGE: usize = 12;
+const DEMO_CHIPS: &[&str] = &["All", "Music", "Mixes", "Gaming", "News", "Live", "Podcasts", "Cooking", "Nature", "Recently uploaded", "New to you"];
 
 impl DemoBackend {
     pub fn open(dir: &Path) -> Result<Self, String> {
@@ -606,10 +624,22 @@ impl Backend for DemoBackend {
         if self.anon {
             return Err(friendly("no youtube account"));
         }
+        // A topic: some of the videos, in another order; the last one has none.
+        if let Some(topic) = token.and_then(|t| t.strip_prefix("chip:")?.parse::<usize>().ok()) {
+            let count = self.feed.clips.len();
+            let some = if topic + 1 == DEMO_CHIPS.len() { 0 } else { count.min(9) };
+            let clips = (0..some).map(|i| self.feed.clips[(topic * 5 + i * 2) % count].clip.clone()).collect();
+            return Ok(Page { clips, next: None, chips: Vec::new() });
+        }
         let from: usize = token.and_then(|t| t.parse().ok()).unwrap_or(0);
         let clips: Vec<Clip> = self.feed.clips.iter().skip(from).take(DEMO_PAGE).map(|c| c.clip.clone()).collect();
         let next = (from + DEMO_PAGE < self.feed.clips.len()).then(|| (from + DEMO_PAGE).to_string());
-        Ok(Page { clips, next })
+        let chips = if from == 0 {
+            topics(DEMO_CHIPS.iter().enumerate().map(|(i, title)| Chip { title: (*title).to_owned(), token: (i > 0).then(|| format!("chip:{i}")) }).collect())
+        } else {
+            Vec::new()
+        };
+        Ok(Page { clips, next, chips })
     }
 
     fn subscriptions(&self) -> Result<Vec<Clip>, String> {
@@ -1430,11 +1460,27 @@ mod tests {
     }
 
     #[test]
+    fn home_has_the_topics_that_are_videos() {
+        let demo = DemoBackend::open(&demo_dir_in("topics")).unwrap();
+        let home = demo.home(None).unwrap();
+        let titles: Vec<&str> = home.chips.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles[..3], ["All", "Music", "Gaming"]);
+        assert!(!titles.contains(&"Mixes") && !titles.contains(&"Live") && home.chips[0].token.is_none());
+        // A topic is a feed of its own, without the topics again.
+        let gaming = demo.home(home.chips[2].token.as_deref()).unwrap();
+        assert!(!gaming.clips.is_empty() && gaming.chips.is_empty() && gaming.next.is_none());
+        assert_ne!(gaming.clips[0].id, home.clips[0].id);
+        assert!(demo.home(home.chips.last().unwrap().token.as_deref()).unwrap().clips.is_empty());
+        // One topic alone is nothing to choose from.
+        assert!(topics(vec![Chip { title: "All".into(), token: None }, Chip { title: "Mixes".into(), token: Some("m".into()) }]).is_empty());
+    }
+
+    #[test]
     fn home_is_kept_for_the_next_start() {
         let dir = temp("home");
         let watch = Watch::with(Arc::new(Nothing), Some(dir.clone()));
         assert!(watch.kept_home().is_none());
-        let home = Home { saved: 100, feed: Page { clips: vec![clip("a")], next: Some("t".into()) }, subscriptions: vec![clip("b")], later: Vec::new() };
+        let home = Home { saved: 100, feed: Page { clips: vec![clip("a")], next: Some("t".into()), chips: vec![Chip { title: "All".into(), token: None }, Chip { title: "News".into(), token: Some("n".into()) }] }, subscriptions: vec![clip("b")], later: Vec::new() };
         watch.keep_home(&home);
         assert_eq!(watch.kept_home(), Some(home.clone()));
         assert!(home.is_fresh(100 + HOME_FRESH - 1) && !home.is_fresh(100 + HOME_FRESH));
